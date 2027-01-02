@@ -53,7 +53,21 @@ function desktopEntryContent() {
     'Icon=desegnos',
     'Terminal=false',
     'Categories=Development;WebDevelopment;',
+    'MimeType=application/x-desegnos;',
     `StartupWMClass=${APP_IDENTIFIER}`,
+    '',
+  ].join('\n');
+}
+
+function linuxMimeXmlContent() {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">',
+    '  <mime-type type="application/x-desegnos">',
+    '    <comment>Desegnos project</comment>',
+    '    <glob pattern="*.desegnos"/>',
+    '  </mime-type>',
+    '</mime-info>',
     '',
   ].join('\n');
 }
@@ -62,9 +76,11 @@ async function stageLinuxRoot(stageRoot, { launcher, editor, cefDir }) {
   const usrBin = join(stageRoot, 'usr', 'bin');
   const usrLibCef = join(stageRoot, 'usr', 'lib', PRODUCT_NAME, 'cef');
   const appsDir = join(stageRoot, 'usr', 'share', 'applications');
+  const mimeDir = join(stageRoot, 'usr', 'share', 'mime', 'packages');
   await mkdir(usrBin, { recursive: true });
   await mkdir(dirname(usrLibCef), { recursive: true });
   await mkdir(appsDir, { recursive: true });
+  await mkdir(mimeDir, { recursive: true });
 
   await copyFile(launcher, join(usrBin, 'desegnos'));
   await copyFile(editor, join(usrBin, 'desegnos-gpui'));
@@ -72,6 +88,7 @@ async function stageLinuxRoot(stageRoot, { launcher, editor, cefDir }) {
   await chmod(join(usrBin, 'desegnos-gpui'), 0o755);
   await cp(cefDir, usrLibCef, { recursive: true, verbatimSymlinks: true });
   await writeFile(join(appsDir, 'desegnos.desktop'), desktopEntryContent(), 'utf8');
+  await writeFile(join(mimeDir, 'desegnos.xml'), linuxMimeXmlContent(), 'utf8');
 
   const iconSizes = [
     ['32x32.png', '32x32'],
@@ -154,6 +171,7 @@ async function buildLinuxRpm({ version, arch, stageRoot, bundleDir, target, run,
       '/usr/bin/desegnos-gpui',
       `/usr/lib/${PRODUCT_NAME}`,
       '/usr/share/applications/desegnos.desktop',
+      '/usr/share/mime/packages/desegnos.xml',
       '/usr/share/icons/hicolor/*/apps/desegnos.png',
       '',
     ].join('\n');
@@ -288,10 +306,16 @@ async function buildWindowsBundles({ version, launcher, editor, cefDir, bundleDi
       '  SetOutPath "$INSTDIR"',
       `  File /r "${stage}\\*.*"`,
       '  !insertmacro NSIS_HOOK_POSTINSTALL',
+      '  WriteRegStr HKCR ".desegnos" "" "Desegnos.Project"',
+      '  WriteRegStr HKCR "Desegnos.Project" "" "Desegnos Project"',
+      '  WriteRegStr HKCR "Desegnos.Project\\DefaultIcon" "" "$INSTDIR\\icon.ico,0"',
+      '  WriteRegStr HKCR "Desegnos.Project\\shell\\open\\command" "" "$\\"$INSTDIR\\desegnos.exe$\\" $\\"%1$\\""',
       '  CreateShortCut "$SMPROGRAMS\\Desegnos.lnk" "$INSTDIR\\desegnos.exe" "" "$INSTDIR\\icon.ico"',
       '  WriteUninstaller "$INSTDIR\\Uninstall.exe"',
       'SectionEnd',
       'Section "Uninstall"',
+      '  DeleteRegKey HKCR ".desegnos"',
+      '  DeleteRegKey HKCR "Desegnos.Project"',
       '  Delete "$SMPROGRAMS\\Desegnos.lnk"',
       '  RMDir /r "$INSTDIR"',
       'SectionEnd',
@@ -315,12 +339,20 @@ async function buildWindowsBundles({ version, launcher, editor, cefDir, bundleDi
     <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
-        <Directory Id="INSTALLDIR" Name="${PRODUCT_NAME}" />
+        <Directory Id="INSTALLDIR" Name="${PRODUCT_NAME}">
+          <Component Id="DesegnosFileAssociation" Guid="5F3B7D91-4A2C-4E8B-9D1A-7C6E2B4F8A19" Win64="yes">
+            <RegistryValue Root="HKCR" Key=".desegnos" Value="Desegnos.Project" Type="string" KeyPath="yes" />
+            <RegistryValue Root="HKCR" Key="Desegnos.Project" Value="Desegnos Project" Type="string" />
+            <RegistryValue Root="HKCR" Key="Desegnos.Project\\DefaultIcon" Value="[INSTALLDIR]icon.ico,0" Type="string" />
+            <RegistryValue Root="HKCR" Key="Desegnos.Project\\shell\\open\\command" Value="&quot;[INSTALLDIR]desegnos.exe&quot; &quot;%1&quot;" Type="string" />
+          </Component>
+        </Directory>
       </Directory>
     </Directory>
     <Feature Id="MainFeature" Title="${PRODUCT_NAME}" Level="1">
       <ComponentGroupRef Id="DesegnosFiles" />
       <ComponentRef Id="DesegnosCefRuntimeAcl" />
+      <ComponentRef Id="DesegnosFileAssociation" />
     </Feature>
   </Product>
 </Wix>

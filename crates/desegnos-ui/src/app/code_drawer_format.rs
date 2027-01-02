@@ -23,10 +23,6 @@ pub(super) fn display_source<'a>(tab: &str, source: &'a str) -> Cow<'a, str> {
     formatted.map_or(Cow::Borrowed(source), Cow::Owned)
 }
 
-/// Extract the exact inner text of leaf elements with `data-d` / `data-desegnos-id`
-/// into opaque placeholders before running `markup_fmt`, because Desegnos elements
-/// default to `white-space: pre-wrap` and `markup_fmt` would otherwise re-indent
-/// multiline text or inject leading/trailing newlines and spaces.
 fn protect_pre_wrap_leaf_text(html: &str) -> (String, Vec<String>) {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
@@ -100,8 +96,6 @@ fn restore_pre_wrap_leaf_text(formatted: &str, saved: &[String]) -> String {
     for (idx, original) in saved.iter().enumerate() {
         let token = format!("__DESEGNOS_RAW_TEXT_{idx}__");
         if let Some(pos) = out.find(&token) {
-            // Strip any whitespace/newline that `markup_fmt` inserted directly
-            // between `>` and the placeholder, and between the placeholder and `</`.
             let mut start = pos;
             while start > 0 && matches!(out.as_bytes()[start - 1], b' ' | b'\t' | b'\n' | b'\r') {
                 start -= 1;

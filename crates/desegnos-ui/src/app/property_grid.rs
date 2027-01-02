@@ -1,5 +1,3 @@
-//! Contextual CSS Grid controls. Source is the sole editable truth; browser
-//! measurement determines whether a DOM box is actually a grid or grid item.
 use super::*;
 use super::property_fields::{FieldRule, LabeledText, NumberFieldPrefix};
 use desegnos_core::{CascadeLens, CascadeState, CascadeWriter, PageCode, SharedPageCode};
@@ -34,8 +32,6 @@ impl GridLine {
         Self { value: raw, computed: computed.to_owned(), span: span_count(computed) }
     }
     fn with_span(&self, count: u32) -> Self {
-        // Keep named lines when the existing value is a literal span. A
-        // var() resolving to a span is intentionally replaced by this edit.
         let mut parts: Vec<String> = self.value.split_whitespace().map(str::to_owned).collect();
         let value = if parts.iter().any(|part| part.eq_ignore_ascii_case("span")) {
             if let Some(index) = parts.iter().position(|part| part.parse::<u32>().is_ok()) {
@@ -66,11 +62,14 @@ impl GridAxis {
         if self.span().is_some() || self.start.computed == "auto" || self.end.computed == "auto" {
             return Some(self.with_span(1));
         }
-        // Explicit numeric range is already spanning tracks. Enabling a
-        // modifier must preserve that size, including reversed line order.
         let start = self.start.computed.parse::<i32>().ok()?;
         let end = self.end.computed.parse::<i32>().ok()?;
-        if start == 0 || end == 0 || start.signum() != end.signum() { return None; }
+        if start == 0 || end == 0 { return None; }
+        if start.signum() != end.signum() {
+            let mut next = self.clone();
+            next.end = next.end.with_span(1);
+            return Some(next);
+        }
         let count = start.abs_diff(end).max(1);
         if count > 256 { return None; }
         let ordered = if start <= end { self.clone() }
@@ -101,9 +100,6 @@ impl GridControls {
     }
 }
 
-// CSS track/gap literals are non-negative. LightningCSS accepts some
-// negative lengths as an unbounded length, even when the particular property
-// disallows them. Arithmetic/variable functions retain their CSS range semantics.
 fn negative_literal(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let mut stack = Vec::new();
@@ -127,8 +123,6 @@ fn negative_literal(raw: &str) -> bool {
     false
 }
 
-/// A whole numeric column/row count is shorthand for equal fr tracks.
-/// All CSS track expressions remain available without rebuilding the source.
 fn track_value(property: &str, raw: &str) -> Option<String> {
     let raw = raw.trim();
     if negative_literal(raw) { return None; }
@@ -149,8 +143,6 @@ fn grid_display(value: &str) -> bool {
 
 fn current_line(lens: &CascadeLens<'_>, id: Uuid, shorthand: &str, prop: &str, computed: &str) -> GridLine {
     let raw = lens.get(id, STATE, prop).map(|d| {
-        // An entire shorthand variable may resolve to two grid lines. A
-        // variable authored directly for one line is safe to retain.
         if d.var_token().is_some() && lens.get(id, STATE, shorthand).is_some_and(|sh| sh.raw_value == d.raw_value) {
             d.resolved_value
         } else { d.raw_value }
@@ -166,17 +158,13 @@ impl AppView {
         let project = self.session.project();
         let layout = project.page(hit.page).ok()?.size(hit.size)?;
         let code = layout.document_source()?;
-        let map = self.cef_canvas.inspected_document((hit.page, hit.size), hit.element.id, project.revision)
-            .and_then(|_| self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id));
+        let map = self.inspector_style((hit.page, hit.size), hit.element.id);
         let measured = |key: &str| map.and_then(|map| map.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
-        let lens = CascadeLens::from_shared(code, f64::from(layout.width));
-        let lens = if let Some(geometry) = self.cef_canvas.inspected_containers(
-            (hit.page, hit.size), hit.element.id, project.revision) {
+        let lens = CascadeLens::for_project(project, code, f64::from(layout.width));
+        let lens = if let Some(geometry) = self.inspector_containers(
+            (hit.page, hit.size), hit.element.id) {
             lens.with_container_geometry(geometry)
         } else { lens };
-        // Keep the ordinary tagged Grid controls steady while CEF repaints
-        // after a source edit. A live measured display always wins; an
-        // untagged wrapper only qualifies once the actual DOM confirms it.
         let read = |id, prop| lens.get(id, STATE, prop).map(|d| d.resolved_value);
         let static_display = || read(hit.element.id, "display").unwrap_or("block".into());
         let display = measured("display").map(str::to_owned).unwrap_or_else(static_display);
@@ -294,10 +282,6 @@ impl AppView {
         let mut code = self.code_for_layout(hit.page, hit.size);
         let original = code.css.clone();
         for (i, axis) in changes {
-            // A pre-existing local numeric range can be replaced by the
-            // modifier's shorthand. Keep its original effective lines in a
-            // CSS receipt only when a local grid declaration was owned.
-            // Shared authored ranges remain in place underneath the override.
             let id = hit.element.id;
             let owned = CascadeWriter::scoped_state_properties(&code.css,id,STATE);
             let has_local = [AXES[i].0, AXES[i].1, AXES[i].2].iter().any(|prop| owned.contains(*prop));
@@ -335,7 +319,6 @@ fn read_span_origin(css: &str, id: Uuid, axis: usize) -> Option<GridAxis> {
     let prefix = span_origin_prefix(id,axis);
     let raw = css.split_once(&prefix)?.1.split_once(" */")?.0;
     let [start,end]: [String;2] = serde_json::from_str(raw).ok()?;
-    // A hand-edited comment must never become active malformed CSS.
     if !desegnos_core::valid_css_property_value(AXES[axis].1, &start)
         || !desegnos_core::valid_css_property_value(AXES[axis].2, &end) { return None; }
     Some(GridAxis { start: GridLine::new(start.clone(), &start), end: GridLine::new(end.clone(), &end) })
@@ -362,8 +345,6 @@ fn write_grid_axis_inner(code: &mut PageCode, id: Uuid, width: f64, geometry: Op
     i: usize, axis: &GridAxis, removing: bool, restore_receipt: bool) -> bool {
     let (shorthand, start, end) = AXES[i];
     let mut css = code.css.clone();
-    // An owned explicit longhand must not mask the new shorthand. Restore
-    // the intended opposing grid line in the shorthand, leaving shared rules alone.
     for key in [start, end, shorthand] {
         css = CascadeWriter::remove_scoped_property(&css, id, STATE, key);
     }
@@ -376,10 +357,6 @@ fn write_grid_axis_inner(code: &mut PageCode, id: Uuid, width: f64, geometry: Op
         })
     };
     if removing {
-        // Reveal any underlying authored numeric/named range. Suppress only
-        // actual underlying spans, or restore an explicit opposing line that
-        // was local to the removed modifier. A receipt restores a replaced
-        // local range rather than falling back to auto.
         let read = |css: &str, prop: &str| {
             let shared = SharedPageCode::new(PageCode { html: code.html.clone(), css: css.to_owned(), js: code.js.clone() });
             let lens = CascadeLens::from_shared(&shared,width);
@@ -492,8 +469,6 @@ mod tests {
         assert!(write_grid_axis(&mut code,id,1440.,None,0,&original.initial_span().unwrap(),false));
         assert!(write_grid_axis(&mut code,id,1440.,None,0,&original.initial_span().unwrap().without_span(),true));
         assert_eq!(code.css.trim(),before);
-        // Local range replaced by the modifier must still be available
-        // after removing the scoped override.
         code.css=format!(r#"[data-d="{id}"]{{grid-column:1 / 3; color:red}}"#);
         assert!(write_grid_axis(&mut code,id,1440.,None,0,&original.initial_span().unwrap(),false));
         super::append_span_origin(&mut code.css,id,0,&original);

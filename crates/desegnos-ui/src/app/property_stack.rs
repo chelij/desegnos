@@ -1,5 +1,3 @@
-//! Contextual Stack child positioning. The live browser supplies the
-//! conversion from flow coordinates to its absolute containing block.
 use super::*;
 use super::property_fields::{FieldRule,NumberFieldPrefix};
 use desegnos_core::{CascadeLens, CascadeState, CascadeWriter, StackPin, stack_modifier_parent};
@@ -19,8 +17,7 @@ impl AppView {
         let Some(layout) = project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else {return false};
         let Some(code) = layout.document_source() else {return false};
         let Some(parent) = code.layer_index().ok().and_then(|idx|idx.get(hit.element.id)?.dom_parent) else {return false};
-        let map = self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_| self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
+        let map = self.inspector_style((hit.page,hit.size),hit.element.id);
         let measured = |key:&str| map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
         let flex = |s: &str| matches!(s,"flex"|"inline-flex"|"block flex"|"inline flex");
         if let Some(display) = measured("parent-display") {
@@ -28,7 +25,7 @@ impl AppView {
                 && matches!(measured("position"),Some("static"|"relative"))
                 && !matches!(measured("display"),Some("none"|"contents"));
         }
-        let lens = CascadeLens::from_shared(code,f64::from(layout.width));
+        let lens = CascadeLens::for_project(project,code,f64::from(layout.width));
         lens.get(parent,CascadeState::Default,"display").is_some_and(|d|flex(&d.resolved_value))
             && lens.get(hit.element.id,CascadeState::Default,"position").is_none_or(|d|matches!(d.resolved_value.as_str(),"static"|"relative"))
     }
@@ -110,9 +107,6 @@ impl StackReorder{
         let Self::Ready{parent_quad,row,slots,..}=self else{return None};
         let (x,y)=stack_local(parent_quad,world)?;
         let (main,cross)=if *row{(x,y)}else{(y,x)};
-        // Cross-line proximity matters first. On one row/column, the
-        // insertion edges remain stable regardless of pointer motion across
-        // the child's other axis.
         let score=|s:&StackSlot|{
             let cross_distance=(s.cross.0-cross).max(cross-s.cross.1).max(0.);
             cross_distance*cross_distance+(main-s.main)*(main-s.main)
@@ -131,7 +125,7 @@ impl AppView{
         let project=self.session.project();
         let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
-        let flow=self.cef_canvas.stack_flow((hit.page,hit.size),hit.element.id,project.revision);
+        let flow = self.inspector_stack_flow((hit.page, hit.size), hit.element.id);
         if flow.is_none()&&!matches!(hit.element.layout,desegnos_core::ElementLayout::Stack{..}){return None;}
         let gap=desegnos_core::negative_stack_gap(&source.css,hit.element.id).or_else(||{
             let f=flow?;
@@ -170,7 +164,7 @@ impl AppView{
         let Some(flow)=self.cef_canvas.stack_flow((hit.page,hit.size),parent,project.revision)else{
             if self.hit_for_target((hit.page,parent,hit.size)).is_some_and(|p|matches!(p.element.layout,desegnos_core::ElementLayout::Stack{..}))
                 && source.layer_index().ok().is_some_and(|_|{
-                    let lens=CascadeLens::from_shared(source,f64::from(layout.width));
+                    let lens=CascadeLens::for_project(project,source,f64::from(layout.width));
                     lens.get(hit.element.id,CascadeState::Default,"position").is_none_or(|d|matches!(d.resolved_value.as_str(),"static"|"relative"))
                 }){return blocked("Wait for the Stack layout to finish measuring, then drag again.");}
             return None;
@@ -221,7 +215,6 @@ impl AppView{
             let near=if reverse{hi}else{lo};let far=if reverse{lo}else{hi};
             let same_line=|a:&(Uuid,f64,f64,f64,f64)|flow.wrap=="nowrap"||(a.4.min(cb)-a.3.max(ca))>0.5;
             if let Some(prev)=i.checked_sub(1).and_then(|p|boxes.get(p)).filter(|p|same_line(p)){
-                // Inter-item midpoint is stable even for negative gaps.
                 let edge=if reverse{prev.1}else{prev.2};
                 slots.push(make(index,(edge+near)/2.,(ca.min(prev.3),cb.max(prev.4))));
             }else{slots.push(make(index,near,(ca,cb)));}

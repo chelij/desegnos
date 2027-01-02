@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import {copyFile,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
-// Use actual .desegnos files and edits through the native service. A backup
-// may not be open beside the original, but it may never silently activate it.
 export async function verifyFileOwnership({call,folder}) {
   const original=join(folder,'Working.desegnos');
   const backup=join(folder,'Backup.desegnos');

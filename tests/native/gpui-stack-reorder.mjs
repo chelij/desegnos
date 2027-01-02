@@ -50,7 +50,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  for(const k in base)if(k!==source(base).k)assert.equal(reordered[k],base[k],k+' isolated');
  await key('z',['Control']);await delay(500);assert.deepEqual(await save(),base,'one Undo restores source');
  await key('y',['Control']);await delay(500);assert.deepEqual(await save(),reordered,'one Redo');
- // Select the actual Stack background (padding vs painted child).
  let p=world(187,157);await click(p.x,p.y);await delay(750);
  let field;
  for(let i=0;i<7&&!field;i++){await shot('stack-gap-'+i);field=phrase(await words(join(folder,'stack-gap-'+i+'.png'),dock),'Gap');if(!field){await input({action:'wheel',point:{x:dock.left+150,y:dock.bottom-70},direction:'down',count:3});await delay(200)}}
@@ -81,7 +80,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as src,sqli
    await key('Escape');await delay(550);await click(p.x,p.y);await delay(350);
  }
  if(process.env.DES298_EXTRAS==='1'){
-   // Pin the first visible flow child after negative gap, then restore it.
    const first=center(nr.b);await click(first.x,first.y);await delay(550);
    let add;for(let i=0;i<5&&!add;i++){await shot('stack-detach-'+i);add=phrase(await words(join(folder,'stack-detach-'+i+'.png'),dock),'Add modifier');if(!add)await delay(200);}
    assert.ok(add);await click(add.left+add.width/2,add.top+add.height/2);await delay(250);await shot('stack-detach-menu');

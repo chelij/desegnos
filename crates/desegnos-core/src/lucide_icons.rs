@@ -1,5 +1,3 @@
-//! Pinned official Lucide geometry and aliases, available offline.
-//! The original ISC and Feather MIT notice accompanies every distribution.
 use std::sync::OnceLock;
 
 pub const LUCIDE_VERSION:&str="1.8.0";
@@ -18,7 +16,6 @@ impl LucideIcon{
         if let Some(first)=name.get_mut(..1){first.make_ascii_uppercase();}
         name
     }
-    /// The unmodified nominal SVG for library previews.
     pub fn preview_svg(&self)->String{
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,self.body)
     }
@@ -69,8 +66,6 @@ pub fn search_lucide_icons(query:&str)->Vec<&'static LucideIcon>{
     entries.sort_by_key(|(score,common,icon)|(*score,*common,icon.slug));
     entries.into_iter().map(|(_,_,icon)|icon).collect()
 }
-/// SVG copies (including exported website/standalone icons) carry the
-/// applicable permissions, not just a runtime-library attribution link.
 pub(crate) fn lucide_svg_notice()->&'static str{
     static NOTICE:OnceLock<String>=OnceLock::new();
     NOTICE.get_or_init(||{

@@ -91,7 +91,6 @@ impl Targets {
     }
 
     fn add_selector(&mut self, selector: String) {
-        // A malformed or huge unsaved buffer shouldn't enqueue an unbounded CEF command.
         if selector.is_empty() || selector.len() > 2048 || self.selectors.len() >= 256 {
             return;
         }
@@ -181,8 +180,6 @@ fn html_hook_offset(tag: Node<'_>, source: &str, id: Uuid) -> Option<usize> {
     if tag.start_position().row == tag.end_position().row {
         return Some(tag.start_byte());
     }
-    // The formatter may put the opening tag's name on a line by itself.
-    // Reveal the identifying attribute too, not just that bare tag name.
     let mut cursor = tag.walk();
     tag.named_children(&mut cursor)
         .find(|node| {
@@ -201,7 +198,6 @@ fn html_hook_offset(tag: Node<'_>, source: &str, id: Uuid) -> Option<usize> {
 }
 
 fn escape_identifier(text: &str) -> String {
-    // CSS hex escapes safely represent digits at the start, quotes, spaces and punctuation.
     text.chars()
         .map(|ch| format!("\\{:x} ", ch as u32))
         .collect()
@@ -270,8 +266,6 @@ fn html_selector(element: Node<'_>, source: &str) -> String {
     path.join(" > ")
 }
 
-// A range spanning children should not select every ancestor. Match a tag's
-// own tokens or text (including its closing tag), rather than its subtree.
 fn owns_html_range(element: Node<'_>, range: &Range<usize>) -> bool {
     let mut cursor = element.walk();
     element.named_children(&mut cursor).any(|node| {
@@ -364,7 +358,6 @@ fn selector_parts(source: &str, depth: usize) -> Vec<(String, bool)> {
                                         .into_iter()
                                         .filter_map(|(part, changed)| {
                                             transient |= changed;
-                                            // Negation of an interactive state is not a durable filter.
                                             (!(part.is_empty() || name == "not" && changed))
                                                 .then_some(part)
                                         })
@@ -486,7 +479,6 @@ fn owns_css_range(rule: Node<'_>, range: &Range<usize>) -> bool {
         }
         current = node.parent();
     }
-    // When a selection only partly intersects this rule, include it.
     !range.is_empty()
 }
 
@@ -515,7 +507,6 @@ fn js_literal(output: &mut Targets, source: &str, literal: Node<'_>) {
     let Some(value) = value.get(1..value.len().saturating_sub(1)) else {
         return;
     };
-    // Best effort: common escaped quotes/backslashes in selectors, not JS evaluation.
     let mut decoded = String::new();
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -626,8 +617,6 @@ fn html_element_hooks(html: &str, id: Uuid) -> (Option<String>, Vec<String>) {
         (html_id, classes)
     };
     let (mut html_id, mut classes) = collect(tag);
-    // If the hook is a single-child wrapper (e.g. `<div data-d="..."><button class="cta">`),
-    // include the child's id/classes as well.
     if html_id.is_none() && classes.is_empty() && elem_node.kind() == "element" {
         let mut cursor = elem_node.walk();
         let child_elements: Vec<_> = elem_node

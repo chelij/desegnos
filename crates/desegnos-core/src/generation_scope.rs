@@ -12,7 +12,6 @@ pub(crate) struct RequestScope {
     pub(crate) area: Option<crate::model::RequestArea>,
 }
 
-/// Only include document hooks from the explicitly owning layout.
 fn include_document_layers(layout: &crate::PageSize, allowed: &mut BTreeSet<Uuid>) {
     if let Some(index) = layout.document_source().and_then(|code| code.layer_index().ok()) {
         allowed.extend(index.document_order().iter().copied());
@@ -45,8 +44,7 @@ pub(crate) fn scope_for(
         for target in &request.targets {
             match target {
                 crate::model::RequestTarget::Element { page, size, id } => {
-                    let size = (*size).or_else(|| project.layout_owner(*id)
-                        .and_then(|(owner, size)| (owner == *page).then_some(size)));
+                    let size = project.resolve_layer_layout(*page, *size, *id).or(*size);
                     if let Some(size) = size {
                         target_sizes.entry(*page).or_default().insert(size);
                     }
@@ -55,7 +53,8 @@ pub(crate) fn scope_for(
                             allowed.extend(project.element_subtree_ids_in_layout(*page, size, *id));
                         }
                     } else {
-                        let (elements, pages) = project.editable_element_ids(*page, *id);
+                        let (elements, pages) =
+                            project.editable_element_ids_in_layout(*page, size, *id);
                         allowed.extend(elements);
                         boundary_pages.extend(pages);
                     }
@@ -64,8 +63,13 @@ pub(crate) fn scope_for(
                         .iter()
                         .find(|item| item.id == *page)
                         .is_some_and(|item| {
-                            size.and_then(|id| item.size(id))
-                                .is_some_and(|layout| layout.elements().iter().any(|el| el.id == *id))
+                            size.and_then(|sid| item.size(sid)).is_some_and(|layout| {
+                                layout.elements().iter().any(|el| el.id == *id)
+                                    || layout
+                                        .document_source()
+                                        .and_then(|code| code.layer_index().ok())
+                                        .is_some_and(|idx| idx.roots().contains(id))
+                            })
                         })
                     {
                         root_target_pages.insert(*page);
@@ -77,9 +81,28 @@ pub(crate) fn scope_for(
                         if let Some(page) = project.pages.iter().find(|item| item.id == *page) {
                             let size = size.unwrap_or_else(|| page.base_size_id());
                             target_sizes.entry(page.id).or_default().insert(size);
+                            if let Some(layout) = page.size(size) {
+                                include_document_layers(layout, &mut allowed);
+                                if let Some(doc_roots) = layout
+                                    .document_source()
+                                    .and_then(|c| c.layer_index().ok())
+                                    .map(|idx| idx.roots().to_vec())
+                                {
+                                    for root_id in doc_roots {
+                                        let (els, pgs) = project.editable_element_ids_in_layout(
+                                            page.id,
+                                            Some(size),
+                                            root_id,
+                                        );
+                                        allowed.extend(els);
+                                        boundary_pages.extend(pgs);
+                                    }
+                                }
+                            }
                             for element in page.size(size).into_iter().flat_map(|layout| layout.elements()) {
                                 allowed.extend(project.element_subtree_ids(element.id));
-                                let (_, pages) = project.editable_element_ids(page.id, element.id);
+                                let (_, pages) =
+                                    project.editable_element_ids_in_layout(page.id, Some(size), element.id);
                                 boundary_pages.extend(pages);
                             }
                         }
@@ -99,19 +122,43 @@ pub(crate) fn scope_for(
                                 element_id,
                                 size_id,
                             } => {
-                                allowed.extend(project.element_subtree_ids(*element_id));
-                                if let Some(id) = (*size_id).or_else(|| project.layout_owner(*element_id)
-                                    .and_then(|(owner, size)| (owner == *page_id).then_some(size))) {
-                                    target_sizes.entry(*page_id).or_default().insert(id);
+                                let resolved_size = project.resolve_layer_layout(
+                                    *page_id,
+                                    *size_id,
+                                    *element_id,
+                                );
+                                if let Some(sid) = resolved_size {
+                                    allowed.extend(project.element_subtree_ids_in_layout(
+                                        *page_id,
+                                        sid,
+                                        *element_id,
+                                    ));
+                                    target_sizes.entry(*page_id).or_default().insert(sid);
+                                } else {
+                                    allowed.extend(project.element_subtree_ids(*element_id));
                                 }
-                                let (_, pages) =
-                                    project.editable_element_ids(*page_id, *element_id);
+                                let (els, pages) = project.editable_element_ids_in_layout(
+                                    *page_id,
+                                    resolved_size,
+                                    *element_id,
+                                );
+                                allowed.extend(els);
                                 boundary_pages.extend(pages);
                             }
                             crate::model::PointerTarget::Boundary { page_id, size_id } => {
                                 boundary_pages.insert(*page_id);
-                                if let Some(id) = (*size_id).or_else(|| project.page(*page_id).ok().map(|page| page.base_size_id())) {
-                                    target_sizes.entry(*page_id).or_default().insert(id);
+                                if let Some(sid) = (*size_id).or_else(|| {
+                                    project.page(*page_id).ok().map(|page| page.base_size_id())
+                                }) {
+                                    target_sizes.entry(*page_id).or_default().insert(sid);
+                                    if let Ok(p) = project.page(*page_id)
+                                        && let Some(layout) = p.size(sid)
+                                    {
+                                        include_document_layers(layout, &mut allowed);
+                                        for element in layout.elements() {
+                                            allowed.extend(project.element_subtree_ids(element.id));
+                                        }
+                                    }
                                 }
                             }
                             crate::model::PointerTarget::Reference { .. }
@@ -197,8 +244,6 @@ pub(crate) fn scope_for(
         boundary_pages,
         root_target_pages,
         target_sizes,
-        // Drawn areas guide placement in the prompt; scope enforcement is controlled
-        // by Global / Page / Element rather than blocking movement outside the drawn rect.
         area: None,
     }
 }
@@ -339,14 +384,58 @@ fn selector_contains_class(selector: &str, class: &str) -> bool {
     false
 }
 
-/// Enforce Element Request scope on HTML, CSS, and JS patches: reject edits that
-/// modify, remove, or insert unrelated elements or modify rules/scripts for them.
+fn collect_leaf_css_rules(
+    css: &str,
+    scope_prefix: Option<&str>,
+    out: &mut Vec<(String, String)>,
+) {
+    for (header, full_block) in css_top_level_blocks(css) {
+        let trimmed = header.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("@keyframes")
+            || lower.starts_with("@-webkit-keyframes")
+            || lower.starts_with("@font-face")
+        {
+            continue;
+        }
+        let inner = full_block
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(full_block.as_str());
+        if lower.starts_with("@media")
+            || lower.starts_with("@container")
+            || lower.starts_with("@supports")
+            || lower.starts_with("@layer")
+        {
+            collect_leaf_css_rules(inner, scope_prefix, out);
+            continue;
+        }
+        if lower.starts_with("@scope") {
+            let next_scope = match scope_prefix {
+                Some(prev) => format!("{prev} {trimmed}"),
+                None => trimmed.to_owned(),
+            };
+            collect_leaf_css_rules(inner, Some(&next_scope), out);
+            continue;
+        }
+        let effective_header = match scope_prefix {
+            Some(scope) => format!("{scope} | {trimmed}"),
+            None => trimmed.to_owned(),
+        };
+        out.push((effective_header, full_block));
+    }
+}
+
 pub fn validate_element_scope_code_patch(
     before: &crate::PageCode,
     after: &crate::PageCode,
     allowed: &BTreeSet<Uuid>,
 ) -> std::result::Result<(), String> {
     let before_doc = dom_query::Document::from(before.html.as_str());
+    let after_doc = dom_query::Document::from(after.html.as_str());
     let mut allowed_classes: BTreeSet<String> = BTreeSet::new();
     let mut unrelated_classes: BTreeSet<String> = BTreeSet::new();
     let mut unrelated_ids: BTreeSet<String> = BTreeSet::new();
@@ -365,6 +454,16 @@ pub fn validate_element_scope_code_patch(
             .map(|c| c.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default()
     };
+    let is_inside_allowed = |node: &dom_query::Selection| -> bool {
+        let mut cur = node.clone();
+        while cur.length() > 0 {
+            if node_id(&cur).is_some_and(|pid| allowed.contains(&pid)) {
+                return true;
+            }
+            cur = cur.parent();
+        }
+        false
+    };
 
     let mut before_unrelated_html: BTreeMap<Uuid, String> = BTreeMap::new();
     for node in before_doc.select("[data-d],[data-desegnos-id]").iter() {
@@ -374,7 +473,8 @@ pub fn validate_element_scope_code_patch(
             .iter()
             .skip(1)
             .any(|child| node_id(&child).is_some_and(|cid| allowed.contains(&cid)));
-        if allowed.contains(&id) {
+        if allowed.contains(&id) || is_inside_allowed(&node) {
+            allowed_id_strings.insert(id.to_string());
             for cls in node_classes(&node) {
                 allowed_classes.insert(cls);
             }
@@ -388,12 +488,28 @@ pub fn validate_element_scope_code_patch(
             }
         }
     }
-    for cls in &allowed_classes {
-        unrelated_classes.remove(cls);
+    for node in before_doc.select("[class]").iter() {
+        if node.has_class("desegnos-page") || node.has_class("desegnos-viewport") {
+            continue;
+        }
+        if is_inside_allowed(&node) {
+            for cls in node_classes(&node) {
+                allowed_classes.insert(cls);
+            }
+        } else {
+            let contains_allowed = node
+                .select("[data-d],[data-desegnos-id]")
+                .iter()
+                .any(|child| node_id(&child).is_some_and(|cid| allowed.contains(&cid)));
+            if !contains_allowed {
+                for cls in node_classes(&node) {
+                    unrelated_classes.insert(cls);
+                }
+            }
+        }
     }
 
     if after.html != before.html {
-        let after_doc = dom_query::Document::from(after.html.as_str());
         for (id, expected_html) in &before_unrelated_html {
             let selector = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
             let found = after_doc.select(&selector);
@@ -413,40 +529,75 @@ pub fn validate_element_scope_code_patch(
             if existed_before {
                 continue;
             }
-            let mut inside_allowed = false;
-            let mut cur = node.parent();
-            while cur.length() > 0 {
-                if node_id(&cur).is_some_and(|pid| allowed.contains(&pid)) {
-                    inside_allowed = true;
-                    break;
-                }
-                cur = cur.parent();
-            }
-            if !inside_allowed {
+            if !is_inside_allowed(&node) {
                 return Err("Element Request cannot insert new HTML elements outside the targeted element.".into());
             }
+            allowed_id_strings.insert(id.to_string());
         }
     }
 
-    if after.css != before.css {
-        let before_blocks = css_top_level_blocks(&before.css);
-        let after_blocks = css_top_level_blocks(&after.css);
-        let before_set: BTreeSet<(String, String)> = before_blocks.iter().cloned().collect();
-        let after_set: BTreeSet<(String, String)> = after_blocks.iter().cloned().collect();
-        for (header, _) in before_set.symmetric_difference(&after_set) {
-            let trimmed = header.trim();
-            if trimmed.starts_with("@keyframes") {
-                continue;
+    for node in after_doc.select("[class]").iter() {
+        if is_inside_allowed(&node) {
+            for cls in node_classes(&node) {
+                allowed_classes.insert(cls);
             }
-            if unrelated_ids.iter().any(|uid| trimmed.contains(uid))
-                || unrelated_classes.iter().any(|cls| selector_contains_class(trimmed, cls))
+        }
+    }
+    // Any class also used by unrelated elements outside the allowed subtree is shared, not exclusive!
+    for shared_cls in &unrelated_classes {
+        allowed_classes.remove(shared_cls);
+    }
+
+    if after.css != before.css {
+        let mut before_rules = Vec::new();
+        let mut after_rules = Vec::new();
+        collect_leaf_css_rules(&before.css, None, &mut before_rules);
+        collect_leaf_css_rules(&after.css, None, &mut after_rules);
+        let before_set: BTreeSet<(String, String)> = before_rules.into_iter().collect();
+        let after_set: BTreeSet<(String, String)> = after_rules.into_iter().collect();
+        for (effective_header, _) in before_set.symmetric_difference(&after_set) {
+            let (scope_part, selector_part) = effective_header
+                .split_once(" | ")
+                .map_or(("", effective_header.as_str()), |(sc, sel)| (sc, sel));
+            if unrelated_ids
+                .iter()
+                .any(|uid| scope_part.contains(uid) || selector_part.contains(uid))
             {
                 return Err("Element Request cannot modify CSS rules for unrelated elements.".into());
             }
-            let targets_allowed = allowed_id_strings.iter().any(|aid| trimmed.contains(aid))
-                || allowed_classes.iter().any(|cls| selector_contains_class(trimmed, cls));
-            if !targets_allowed {
-                return Err("Element Request CSS changes must target only the selected element.".into());
+            let scope_anchors_allowed = !scope_part.is_empty()
+                && (allowed_id_strings.iter().any(|aid| scope_part.contains(aid))
+                    || allowed_classes
+                        .iter()
+                        .any(|cls| selector_contains_class(scope_part, cls)));
+            let branches = crate::css_ast::split_top_level_commas(selector_part);
+            let branches = if branches.is_empty() {
+                vec![selector_part]
+            } else {
+                branches
+            };
+            for branch in branches {
+                let branch = branch.trim();
+                if branch.is_empty() {
+                    continue;
+                }
+                if unrelated_ids.iter().any(|uid| branch.contains(uid)) {
+                    return Err("Element Request cannot modify CSS rules for unrelated elements.".into());
+                }
+                let branch_targets_exclusive_allowed = scope_anchors_allowed
+                    || allowed_id_strings.iter().any(|aid| branch.contains(aid))
+                    || allowed_classes
+                        .iter()
+                        .any(|cls| selector_contains_class(branch, cls));
+                if !branch_targets_exclusive_allowed {
+                    if unrelated_classes
+                        .iter()
+                        .any(|cls| selector_contains_class(branch, cls))
+                    {
+                        return Err("Element Request cannot modify shared CSS class rules used by unrelated elements. Scope the rule to the selected element or add a dedicated class.".into());
+                    }
+                    return Err("Element Request CSS changes must target only the selected element.".into());
+                }
             }
         }
     }
@@ -463,4 +614,215 @@ pub fn validate_element_scope_code_patch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+    use crate::{
+        Appearance, BoundaryKind, GenerationMode, PageCode, PageSize, PendingRequest, Pointer,
+        PointerKind, PointerSource, PointerTarget, Project, RequestTarget, Viewport,
+    };
+
+    #[test]
+    fn des383_element_scope_allows_new_children_and_media_but_blocks_shared_class_leak() {
+        let card1 = Uuid::from_u128(0x3830_0001);
+        let card2 = Uuid::from_u128(0x3830_0002);
+        let badge_new = Uuid::from_u128(0x3830_0003);
+        let before = PageCode {
+            html: format!(
+                r#"<main class="desegnos-page"><div data-d="{card1}" class="card"><h3>Pro</h3></div><div data-d="{card2}" class="card"><h3>Starter</h3></div></main>"#
+            ),
+            css: ".card { padding: 24px; background: #fff; }\n".into(),
+            js: String::new(),
+        };
+        let allowed = BTreeSet::from([card1]);
+
+        // 1. Mutating shared `.card` rule must be blocked so sibling card2 does not turn red
+        let shared_leak = PageCode {
+            html: before.html.clone(),
+            css: ".card { padding: 24px; background: #fee2e2; }\n".into(),
+            js: String::new(),
+        };
+        let err = validate_element_scope_code_patch(&before, &shared_leak, &allowed)
+            .expect_err("mutating shared .card class must fail closed");
+        assert!(err.contains("shared CSS class"), "unexpected err: {err}");
+
+        // 2. Adding a dedicated `.card-featured` class, a new child `[data-d]` + `.pro-badge`, and `@media` must succeed!
+        let valid_scoped = PageCode {
+            html: format!(
+                r#"<main class="desegnos-page"><div data-d="{card1}" class="card card-featured"><span data-d="{badge_new}" class="pro-badge">Popular</span><h3>Pro</h3></div><div data-d="{card2}" class="card"><h3>Starter</h3></div></main>"#
+            ),
+            css: format!(
+                ".card {{ padding: 24px; background: #fff; }}\n.card-featured {{ background: #eff6ff; }}\n.pro-badge {{ font-size: 12px; }}\n@media (max-width: 768px) {{\n  .pro-badge {{ font-size: 11px; }}\n  [data-d=\"{badge_new}\"] {{ display: inline-flex; }}\n}}\n"
+            ),
+            js: String::new(),
+        };
+        validate_element_scope_code_patch(&before, &valid_scoped, &allowed)
+            .expect("new child class, new child data-d, and @media must pass element scope");
+
+        // 3. touched_element_ids_between must include newly stamped child badge_new for sidebar normalization
+        let touched = crate::touched_element_ids_between(&before, &valid_scoped, Some(&allowed));
+        assert!(touched.contains(&card1), "root target must be in touched");
+        assert!(
+            touched.contains(&badge_new),
+            "new child inside allowed target must be normalized too"
+        );
+    }
+
+    #[test]
+    fn des399_same_id_responsive_layouts_preserve_pointer_and_request_scope() {
+        let mut project = Project::new(
+            "ResponsiveScope".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let _desktop_id = project.pages[0].base_size_id();
+        let phone_id = Uuid::from_u128(0x3990_0099);
+        let btn_id = Uuid::from_u128(0x3990_0001);
+        let drawer_id = Uuid::from_u128(0x3990_0002);
+        let drawer_link_id = Uuid::from_u128(0x3990_0003);
+
+        let shared_html = format!(
+            r#"<main class="desegnos-page"><button data-d="{btn_id}">Menu</button><aside data-d="{drawer_id}"><a data-d="{drawer_link_id}" href="/about">About</a></aside></main>"#
+        );
+        project.pages[0].sizes[0].replace_file_code(Some(
+            PageCode {
+                html: shared_html.clone(),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let mut phone = PageSize::new_document(
+            phone_id,
+            "Phone".into(),
+            390,
+            844,
+            BoundaryKind::Page,
+            1600.0,
+            0.0,
+        );
+        phone.replace_file_code(Some(
+            PageCode {
+                html: shared_html,
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        project.pages[0].sizes.push(phone);
+        project.pointers.push(Pointer {
+            id: Uuid::from_u128(0x3990_00aa),
+            from: PointerSource::Element {
+                page_id,
+                element_id: btn_id,
+                size_id: Some(phone_id),
+            },
+            to: PointerTarget::Element {
+                page_id,
+                element_id: drawer_id,
+                size_id: Some(phone_id),
+            },
+            comment: "Toggle mobile drawer".into(),
+            kind: PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+        project.generation_mode = GenerationMode::Page;
+
+        assert_eq!(project.element_subtree_ids(drawer_id).len(), 2);
+        let (editable, _) = project.editable_element_ids_in_layout(page_id, Some(phone_id), btn_id);
+        assert!(editable.contains(&btn_id));
+        assert!(editable.contains(&drawer_id));
+        assert!(editable.contains(&drawer_link_id));
+        assert_eq!(
+            project
+                .pointers_touching_in_layout(page_id, phone_id, btn_id)
+                .len(),
+            1
+        );
+        assert_eq!(project.pointers_touching(page_id, btn_id).len(), 1);
+
+        let boundary_req = PendingRequest {
+            id: Uuid::from_u128(0x3990_00bb),
+            text: "Polish spacing".into(),
+            attachments: Vec::new(),
+            targets: vec![RequestTarget::Boundary {
+                page: page_id,
+                size: Some(phone_id),
+            }],
+            area: None,
+            requested_at: "2027-01-01T00:00:00Z".into(),
+            boundary_retry_order: Vec::new(),
+        };
+        let scope = scope_for(&project, Some(&boundary_req), None);
+        assert!(scope.allowed.contains(&btn_id));
+        assert!(scope.allowed.contains(&drawer_id));
+        assert!(scope.allowed.contains(&drawer_link_id));
+        assert_eq!(
+            scope.target_sizes.get(&page_id),
+            Some(&BTreeSet::from([phone_id]))
+        );
+    }
+
+    #[test]
+    fn des390_authored_clipboard_detects_flow_vs_absolute_positioning() {
+        let mut project = Project::new(
+            "FlowClipboard".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        let grid_id = Uuid::from_u128(0x3900_0001);
+        let card_id = Uuid::from_u128(0x3900_0002);
+        let badge_abs_id = Uuid::from_u128(0x3900_0003);
+        project.pages[0].sizes[0].replace_file_code(Some(
+            PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><div data-d="{grid_id}" class="grid"><div data-d="{card_id}" class="card"><h3>Pro</h3></div></div><div data-d="{badge_abs_id}" class="floating-badge">New</div></main>"#
+                ),
+                css: r#".grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.card { position: relative; padding: 24px; }
+.floating-badge { position: absolute; left: 40px; top: 40px; }"#
+                    .into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let card_bundle = project
+            .capture_authored_copy(&[(page_id, size_id, card_id)])
+            .unwrap()
+            .unwrap();
+        assert!(
+            project.authored_clipboard_uses_flow_layout(&card_bundle),
+            "Flex/Grid/normal-flow card must use 0-offset flow layout"
+        );
+        let (cmds, new_ids) = project
+            .plan_authored_paste_at(&card_bundle, page_id, size_id, Some(grid_id), [0., 0.])
+            .unwrap();
+        let after = cmds
+            .into_iter()
+            .fold(project.clone(), |acc, cmd| acc.apply(acc.revision, cmd).unwrap());
+        let after_css = &after.pages[0].sizes[0].document_source().unwrap().css;
+        assert!(
+            !after_css.contains(&format!("{}:not(", new_ids[0])) && !after_css.contains("translate:"),
+            "flow duplicate with [0,0] offset must not inject translate: {after_css}"
+        );
+
+        let abs_bundle = project
+            .capture_authored_copy(&[(page_id, size_id, badge_abs_id)])
+            .unwrap()
+            .unwrap();
+        assert!(
+            !project.authored_clipboard_uses_flow_layout(&abs_bundle),
+            "position: absolute layer must remain out-of-flow so +16/+16 offset applies"
+        );
+    }
 }

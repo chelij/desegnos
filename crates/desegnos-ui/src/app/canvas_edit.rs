@@ -36,9 +36,6 @@ pub(super) fn overlap_area(a: Rect, b: Rect) -> f64 {
     if x > 0. && y > 0. { x * y } else { 0. }
 }
 
-/// An outside drop acts like a move to References, but only for top-level
-/// artwork dragged entirely off every layout. Judge each layer separately
-/// so a multi-selection's empty space does not pretend to overlap a layout.
 fn artwork_leaves_boundaries(origins: &[Rect], boundaries: &[Rect], dx: f64, dy: f64) -> bool {
     let overlaps = |rect| boundaries.iter().any(|&boundary| overlap_area(rect, boundary) > 0.);
     origins.iter().any(|&rect| overlaps(rect))
@@ -251,9 +248,37 @@ impl AppView {
             (d, dx, dy, resize)
         });
         let mut indices: Vec<usize> = if let Some(drag) = copies {
-            if let (Some(DocumentDragCopy::Prepared { plan, .. }), Some(origin)) =
-                (drag.document_copy.as_deref(), drag.origins.first())
-            {
+            if let (Some((plan, origins, _)), Some(origin)) = (
+                self.active_document_drag_copy(drag, self.drag_translation(drag).0),
+                drag.origins.first(),
+            ) {
+                let ((dx, dy), _) = self.drag_translation(drag);
+                let mut moved_hits: Vec<Hit> = Vec::new();
+                for &(source_id, copy_id) in plan.motion_pairs() {
+                    let hit_opt = self
+                        .hit_index
+                        .get(&(origin.page, copy_id, origin.size))
+                        .or_else(|| self.hit_index.get(&(origin.page, source_id, origin.size)))
+                        .and_then(|&idx| self.hits.get(idx))
+                        .cloned();
+                    if let Some(mut h) = hit_opt {
+                        h.editable &= !self.request_locks_layer(h.page, h.size, h.element.id);
+                        if let Some(&(_, quad)) = origins.iter().find(|&&(cid, _)| cid == copy_id) {
+                            h.rect = quad.translated(dx, dy).aabb();
+                        } else {
+                            let base = self.effective_hit_rect(&h);
+                            h.rect = Rect {
+                                x: base.x + dx,
+                                y: base.y + dy,
+                                ..base
+                            };
+                        }
+                        moved_hits.push(h);
+                    }
+                }
+                if !moved_hits.is_empty() {
+                    return moved_hits;
+                }
                 plan.roots().iter().filter_map(|&id| {
                     self.hit_index.get(&(origin.page, id, origin.size)).copied()
                 }).collect()
@@ -262,7 +287,6 @@ impl AppView {
                     self.hit_index.get(&(copy.page, copy.element.id, copy.size)).copied()
                 }).collect()
             } else {
-                // An unsupported copy never empties the original selection.
                 self.selected.into_iter().chain(self.additional.iter().copied())
                     .filter_map(|key| self.hit_index.get(&key).copied()).collect()
             }
@@ -319,6 +343,31 @@ impl AppView {
             .collect()
     }
 
+    pub(super) fn selected_ratio_locked(&self) -> bool {
+        if self.input_router.canvas_drag().is_none()
+            && let Some(released) = &self.released_selection
+            && self.selected == released.primary
+            && self.additional == released.additional
+        {
+            return !released.hits.is_empty()
+                && released
+                    .hits
+                    .iter()
+                    .all(|hit| hit.element.meta.aspect_ratio_locked);
+        }
+        let mut any = false;
+        for key in self.selected.into_iter().chain(self.additional.iter().copied()) {
+            let Some(hit) = self.hit_index.get(&key).and_then(|&idx| self.hits.get(idx)) else {
+                continue;
+            };
+            any = true;
+            if !hit.element.meta.aspect_ratio_locked {
+                return false;
+            }
+        }
+        any
+    }
+
     pub(super) fn selection_layer_count(&self) -> usize {
         self.selection()
             .iter()
@@ -352,7 +401,7 @@ impl AppView {
                 let pick=super::canvas_pane::DeepLayoutPick {
                     generation:Uuid::new_v4(), artboard, world,
                     project:self.session.project().id, revision:self.session.project().revision,
-                    epoch:self.input_router.tab_epoch(), request:None, shift:e.modifiers.shift,
+                    epoch:self.input_router.tab_epoch(), request:None, shift:e.modifiers.shift || e.modifiers.control || e.modifiers.platform,
                     previous:self.selected.into_iter().chain(self.additional.iter().copied()).collect(),
                 };
                 self.cef_canvas.clear_pending_picks();
@@ -424,8 +473,6 @@ impl AppView {
             return;
         }
         let pan = self.tool == "pan" || self.hold_pan || self.hold_zoom || middle;
-        // Camera gestures are not text edits or selection changes. A rich
-        // range lives in the active CEF document across panning/zooming.
         let rich_camera=pan&&self.inline_rich_expected.is_some()&&self.cef_inline_editing();
         if !rich_camera {self.flush_properties(cx);}
         {
@@ -437,9 +484,6 @@ impl AppView {
             }
         }
         if rich_camera || (pan && self.request_composer_has_focus(window, cx)) {
-            // GPUI's root track_focus also installs a default bubble-phase
-            // mouse-down focus transfer. Suppress that for camera-only
-            // navigation, in addition to skipping our explicit canvas focus.
             window.prevent_default();
         } else if browser_hit.is_some() || !self.point_on_handle(e.position) {
             window.focus(&self.focus);
@@ -544,15 +588,15 @@ impl AppView {
         if art && self.begin_artwork_drag(e.position, cx) {
             return;
         }
-        // A browser-authoritative captured foreign hit may have reflowed
-        // while an inline edit was committing. Never route that press into
-        // the previous selection's transform handles.
-        let foreign_browser_hit=deferred_inline_pick&&browser_hit.flatten().is_some_and(|target|self.selected!=Some(target)&&!self.additional.contains(&target));
         let resize = if pan || self.tool == "transform" || self.request_locks_selection() || deferred_inline_pick {
             None
         } else {
             self.selection_quad().and_then(|quad| {
-                quad.handle_at((wx, wy), 7. / self.camera[2], !self.selection().is_empty())
+                quad.handle_at(
+                    (wx, wy),
+                    RESIZE_HANDLE_HIT_RADIUS_PX / self.camera[2],
+                    !self.selection().is_empty(),
+                )
             })
         };
         if resize.is_none() && !pan && !deferred_inline_pick && self.begin_select_rotate_drag(e, cx) {
@@ -585,25 +629,7 @@ impl AppView {
             {
                 click_select = Some(ordinary);
             }
-            let direct = self.tool == "select" && (e.modifiers.control || e.modifiers.platform)
-                && !e.modifiers.shift;
-            if direct {
-                // Ctrl/Cmd on a selected movable group is also the established
-                // snap bypass for dragging. Retain its origins until release;
-                // only a click drills into the actual DOM leaf.
-                if let Some(target) = target {
-                    let selected = self.selection();
-                    if !foreign_browser_hit && (pointer_hits_movable_selection(&selected, (wx, wy), |hit|
-                        self.cef_canvas.live_rect((hit.page,hit.size),hit.element.id))
-                        || selected.iter().any(|hit| hit.editable && !hit.element.locked
-                            && self.auto_fit_group_quad(hit).is_some_and(|quad|quad.contains_world((wx,wy)))))
-                    {
-                        click_select = Some(target);
-                    } else {
-                        self.replace_selected(Some(target));
-                    }
-                }
-            } else if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
+            if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
                 if let Some(target) = target {
                     if self.selected == Some(target) || self.additional.contains(&target) {
                         toggle = Some(target);
@@ -684,6 +710,11 @@ impl AppView {
             dy: 0.,
         };
         super::gestures::sync_drag_copies(&mut drag);
+        if drag.modifiers.alt
+            && let Some(plan) = self.prepare_document_drag_copy_with_slop(&drag, true)
+        {
+            drag.document_copy = Some(Box::new(plan));
+        }
         self.start_gesture(e.button, super::input_router::GestureKind::Canvas(drag));
         if pan {
             self.hovered_layer = None;
@@ -697,8 +728,7 @@ impl AppView {
     }
 
     pub(super) fn drag_snap_result(&self, drag: &Drag) -> super::snap_solver::MoveSnapResult {
-        let mut dx = drag.dx / drag.camera[2];
-        let mut dy = drag.dy / drag.camera[2];
+        let (mut dx, mut dy) = transform::drag_world_delta(self.camera, drag);
         if drag.resize.is_none() && drag.modifiers.shift {
             if dx.abs() >= dy.abs() {
                 dy = 0.;
@@ -715,7 +745,13 @@ impl AppView {
             return super::snap_solver::MoveSnapResult::unsnapped((dx, dy));
         };
         let Some(bounds) = transform::bounds_rects(
-            drag.origins.iter().map(|hit| self.snap_quad_for(hit).aabb()),
+            drag.origins.iter().map(|hit| {
+                drag.document_quads
+                    .get(&(hit.page, hit.size, hit.element.id))
+                    .copied()
+                    .unwrap_or_else(|| self.snap_quad_for(hit))
+                    .aabb()
+            }),
         ) else {
             return super::snap_solver::MoveSnapResult::unsnapped((dx, dy));
         };
@@ -768,9 +804,6 @@ impl AppView {
         )
     }
 
-    /// Freeze visible sibling geometry and free-positioning identity from
-    /// the same real browser quad packet at pointer-down. The solver never
-    /// guesses CSS positioning or ancestry from the authored source.
     fn move_spacing_rects(&self, origins: &[Hit]) -> Vec<Rect> {
         let [first] = origins else { return Vec::new(); };
         let artboard = (first.page, first.size);
@@ -829,9 +862,21 @@ impl AppView {
         let grid = &self.session.project().grid_settings;
         let mut targets = super::snap_solver::SnapTargets::default();
         if grid.snap_elements {
-            if drag.resize.is_none() && drag.references.is_empty()
-                && !drag.modifiers.alt
-            { targets.spacing_rects.clone_from(&drag.spacing_rects); }
+            if drag.resize.is_none() && drag.references.is_empty() {
+                targets.spacing_rects.clone_from(&drag.spacing_rects);
+                if drag.modifiers.alt
+                    && let [only] = drag.origins.as_slice()
+                    && let Some(quad) = drag.document_quads.get(&(only.page, only.size, only.element.id))
+                    && quad.free_sibling_group.is_some()
+                    && quad.basis_exact
+                    && quad.is_axis_aligned()
+                {
+                    let rect = quad.aabb();
+                    if rect.width > 0. && rect.height > 0. {
+                        targets.spacing_rects.push(rect);
+                    }
+                }
+            }
             for hit in &self.hits {
                 if hit.painted
                     && hit.page == first.page
@@ -931,7 +976,6 @@ impl AppView {
             };
             (after, guides) = super::snap_solver::solve_resize(after, corner, &targets, &options);
         }
-        // Snapping a dragged edge must not desynchronise the coupled axis.
         if keep_ratio && (corner.0 == 0 || corner.1 == 0) && before.width > 0. && before.height > 0. {
             if corner.0 != 0 {
                 after.height = after.width * before.height / before.width;
@@ -948,8 +992,6 @@ impl AppView {
         (after, guides)
     }
 
-    /// Resizes a single non-identity-linear `SceneQuad` through `SnapSolver` so guide,
-    /// element, page, and soft-grid snapping apply identically to held preview and commit.
     pub(super) fn transformed_resize_quad(
         &self,
         drag: &Drag,
@@ -1001,7 +1043,6 @@ impl AppView {
                 keep_ratio,
                 drag.modifiers.alt,
             );
-            // Only report a snap guide if the constrained handle actually landed on it.
             let landed = snapped_quad.handle_point(corner);
             let verified_guides = [
                 raw_guides[0].filter(|&gx| (landed.0 - gx).abs() < 1e-2),
@@ -1075,10 +1116,10 @@ impl AppView {
             };
             return self.boundary_for_rect(moved);
         }
-        let [offset_x, offset_y, zoom] = drag.camera;
-        let point = (
-            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
-            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+        let point = transform::camera_world_xy(
+            self.camera,
+            f64::from(drag.start.x) + drag.dx,
+            f64::from(drag.start.y) + drag.dy,
         );
         self.boundary_at(point.0, point.1)
     }
@@ -1138,8 +1179,6 @@ impl AppView {
         moves
     }
 
-    /// Capture the painted extent of free document groups before drag preview.
-    /// Their own DOM wrapper quad is still used by the CSS placement solver.
     fn document_group_drop_bounds(&self, origins: &[Hit]) -> BTreeMap<(Uuid, Uuid, Uuid), Rect> {
         origins.iter()
             .filter(|hit| hit.parent.is_none() && hit.element.kind == ElementKind::Group
@@ -1152,9 +1191,6 @@ impl AppView {
             .collect()
     }
 
-    /// A selected descendant rides with its selected ancestor. Use the same
-    /// effective moving roots for cross-layout transfer and drop validation
-    /// as for the ordinary document movement command.
     fn top_level_document_drag_roots<'a>(&self, drag: &'a Drag) -> Option<Vec<&'a Hit>> {
         if drag.origins.is_empty() || !drag.origins.iter().all(|hit| self.is_document_hit(hit)) {
             return None;
@@ -1174,17 +1210,12 @@ impl AppView {
         let [hit]=roots.as_slice() else { return false; };
         let (page,size,layer)=(hit.page,hit.size,hit.element.id);
         let scope = self.session.project().page(page).ok().and_then(|page| page.size(size));
-        // References currently retain one standalone DOM subtree. A logical
-        // group is multiple siblings; its outside drop must remain reversible.
         if scope.and_then(|layout| layout.document_source())
             .is_some_and(|code| code.logical_groups().contains_key(&layer))
         {
             return false;
         }
         let ((dx,dy),_)=self.drag_translation(drag);
-        // A boxless document group has no usable anchor rect. Use the same
-        // painted union as boundary-drop validation, not the synthetic hit
-        // rect, before deciding that a drop is outside every artboard.
         let key = (page, size, layer);
         let bounds = drag.document_group_drop_bounds.get(&key).copied()
             .or_else(|| drag.document_quads.get(&key).map(|quad| quad.aabb()))
@@ -1268,9 +1299,6 @@ impl AppView {
         let current = self.session.project();
         let target = current.page(page_id).ok()?.size(target.id)?;
         let source = current.page(first.page).ok()?.size(first.size)?;
-        // A legacy destination cannot receive canonical source. Keep deliberate
-        // clipping in the original layout, but never lose it entirely behind a
-        // different artboard that cannot receive it.
         (target.document_source().is_none()
             && artwork_leaves_boundaries(&origins, &[source.rect()], dx, dy))
             .then_some("This layout doesn't support moved document artwork. The artwork stayed in place.")
@@ -1326,10 +1354,6 @@ impl AppView {
             .and_then(|code| code.layer_index().ok().map(|index|(code,index)))
             .map(|(_code,index)| {
                 let mut selected = layer;
-                // Physical mask wrappers are selection units: an ordinary
-                // click picks the mask, Ctrl/Cmd-click still drills into
-                // its actual editable content. Preserve existing behavior
-                // for ordinary physical groups.
                 let mut ancestor=index.get(layer).and_then(|node|node.parent);
                 while let Some(parent)=ancestor {
                     if index.get(parent).is_some_and(|entry|entry.mask_frame){selected=parent;}
@@ -1345,8 +1369,6 @@ impl AppView {
             }).unwrap_or(target)
     }
 
-    // A logical group's union quad is for selection chrome only. Each
-    // physical root is measured independently in its real containing block.
     pub(super) fn document_motion_origins<'a>(&self, origins: &'a [Hit]) -> Option<std::borrow::Cow<'a, [Hit]>> {
         let group = |hit: &Hit| {
             let layout = self.session.project().page(hit.page).ok()?.size(hit.size)?;
@@ -1369,7 +1391,6 @@ impl AppView {
                         if desegnos_core::document_hook_declares_no_box(code, id, f64::from(layout.width)) {
                             continue;
                         }
-                        // A visible anchor needs its own exact browser placement.
                         if self.cef_canvas.live_quad((hit.page, hit.size), id).filter(|quad| quad.basis_exact).is_none()
                             && self.cef_canvas.hidden_parent_basis((hit.page, hit.size), id).is_none() {
                             return None;
@@ -1421,9 +1442,6 @@ impl AppView {
         self.logical_group_resize_root(drag).is_some()
     }
 
-    // A logical group's chrome is based on the visible union, but each DOM
-    // sibling writes its own measured dimensions and parent-space placement.
-    // Never resize just the authored anchor when another part cannot follow.
     pub(super) fn logical_group_resize(&self, drag: &Drag, dx: f64, dy: f64) -> Option<LogicalGroupResize> {
         let root = self.logical_group_resize_root(drag)?;
         let corner = drag.resize?;
@@ -1438,10 +1456,6 @@ impl AppView {
         let index=code.layer_index().ok()?;
         let artboard = (root.page, root.size);
         let mut measured = Vec::new();
-        // Resolve ownership from the committed document, and dimensions
-        // exclusively from the captured gesture quads. During a draft CEF
-        // can invalidate live hits while the selection still looks correct.
-        // Re-querying those hits on mouse-up would reject the valid preview.
         for id in index.logical_paint_roots(root.element.id) {
             if index.logical_members(id).is_some()
                 && desegnos_core::document_hook_declares_no_box(code,id,f64::from(layout.width)) {
@@ -1465,12 +1479,6 @@ impl AppView {
                         || part == "0"
                 }));
             let [a,b,c,d,x,y] = quad.matrix;
-            // Cursor resize changes box dimensions (allowing text to reflow),
-            // not the visual transform used by Transform mode. General skew
-            // or an in-flow coupling cannot be represented by that edit.
-            // Independent positive axis scales on containing blocks are
-            // safe: each local size scales by the group's world ratio,
-            // and placement already uses its measured inverse parent basis.
             if !quad.basis_exact || !quad.is_axis_aligned() || a<=0. || d<=0.
                 || b.abs()>1e-3 || c.abs()>1e-3
                 || (quad.corners[2].0 - x - a*quad.local_size.0 - c*quad.local_size.1)
@@ -1519,11 +1527,24 @@ impl AppView {
     }
 
     fn prepare_document_drag_copy(&self, drag: &Drag) -> Option<DocumentDragCopy> {
+        self.prepare_document_drag_copy_with_slop(drag, false)
+    }
+
+    fn prepare_document_drag_copy_with_slop(
+        &self,
+        drag: &Drag,
+        allow_within_slop: bool,
+    ) -> Option<DocumentDragCopy> {
         let Some(DocumentDragCopy::Pending { revision }) = drag.document_copy.as_deref() else {
             return None;
         };
-        if drag.item.is_some() || !drag.modifiers.alt || drag.pan || drag.zoom || drag.marquee || drag.resize.is_some()
-            || drag.dx.abs() + drag.dy.abs() <= 2.
+        if drag.item.is_some()
+            || !drag.modifiers.alt
+            || drag.pan
+            || drag.zoom
+            || drag.marquee
+            || drag.resize.is_some()
+            || (!allow_within_slop && !transform::drag_moved_past_slop(self.camera, drag, 2.))
         {
             return None;
         }
@@ -1547,13 +1568,11 @@ impl AppView {
                 return Err(desegnos_core::Error("Alt-drag document siblings from one layout at a time.".into()));
             }
             let ids: Vec<_> = roots.iter().map(|hit| hit.element.id).collect();
-            let plan = self.session.project().prepare_document_drag_copy(first.page, first.size, first.parent, &ids)?;
-            let origins = plan.motion_pairs().iter().map(|&(source, copy)| {
-                let quad = drag.document_quads.get(&(first.page, first.size, source)).copied()
+            let resolve_quad = |source: Uuid| -> desegnos_core::Result<super::scene_quad::SceneQuad> {
+                drag.document_quads
+                    .get(&(first.page, first.size, source))
+                    .copied()
                     .filter(|quad| {
-                        // The four measured corners must agree with an affine
-                        // basis. An actual perspective cannot share a single
-                        // pointer delta across the entire copy.
                         let [a, b, c, d, x, y] = quad.matrix;
                         let (w, h) = quad.local_size;
                         let expected = (x + a * w + c * h, y + b * w + d * h);
@@ -1561,21 +1580,225 @@ impl AppView {
                         (actual.0 - expected.0).hypot(actual.1 - expected.1) < 0.01
                             && quad.parent_delta_for_world((0., 0.)).is_some()
                     })
-                    .ok_or_else(|| desegnos_core::Error("Wait for the selected artwork to settle before Alt-dragging.".into()))?;
-                Ok((copy, quad))
-            }).collect::<desegnos_core::Result<Vec<_>>>()?;
-            Ok(DocumentDragCopy::Prepared { plan, origins })
+                    .ok_or_else(|| {
+                        desegnos_core::Error(
+                            "Wait for the selected artwork to settle before Alt-dragging.".into(),
+                        )
+                    })
+            };
+            let source_quads: Vec<(Uuid, super::scene_quad::SceneQuad)> = ids
+                .iter()
+                .map(|&id| Ok((id, resolve_quad(id)?)))
+                .collect::<desegnos_core::Result<Vec<_>>>()?;
+            let layout_origin_opt = self
+                .session
+                .project()
+                .page(first.page)
+                .ok()
+                .and_then(|p| p.size(first.size))
+                .map(|l| (l.x, l.y));
+            let all_identity_with_containing = layout_origin_opt.is_some()
+                && source_quads.iter().all(|&(_, q)| {
+                    q.is_plain_identity_linear()
+                        && q.containing_origin
+                            .is_some_and(|(cx, cy)| cx.is_finite() && cy.is_finite())
+                });
+            let unhooked_non_root = first.parent.is_none()
+                && all_identity_with_containing
+                && layout_origin_opt.is_some_and(|(lx, ly)| {
+                    source_quads.iter().any(|&(_, q)| {
+                        q.containing_origin
+                            .is_some_and(|(cx, cy)| (cx - lx).abs() > 0.5 || (cy - ly).abs() > 0.5)
+                    }) || self
+                        .session
+                        .project()
+                        .page(first.page)
+                        .ok()
+                        .and_then(|p| p.size(first.size))
+                        .and_then(|l| l.document_source())
+                        .is_some_and(|code| {
+                            ids.iter().any(|&id| {
+                                !desegnos_core::Project::html_layer_is_direct_child_of_page_root(
+                                    &code.html, id,
+                                )
+                            })
+                        })
+                });
+            if unhooked_non_root
+                && let Some(layout_origin) = layout_origin_opt
+                && let Ok(rplan) = self
+                    .session
+                    .project()
+                    .prepare_document_drag_copy_to_page_root(
+                        first.page,
+                        first.size,
+                        first.parent,
+                        &ids,
+                    )
+            {
+                let mut rorigins = Vec::with_capacity(rplan.motion_pairs().len());
+                let mut origin_shifts = Vec::with_capacity(rplan.motion_pairs().len());
+                for &(source, copy) in rplan.motion_pairs() {
+                    let quad = resolve_quad(source)?;
+                    let (cx, cy) = quad.containing_origin.unwrap_or(layout_origin);
+                    rorigins.push((copy, quad));
+                    origin_shifts.push((copy, (cx - layout_origin.0, cy - layout_origin.1)));
+                }
+                let cell = std::cell::OnceCell::new();
+                let _ = cell.set(None);
+                return Ok(DocumentDragCopy::Prepared {
+                    plan: rplan,
+                    origins: rorigins,
+                    direct_shifts: Some((origin_shifts, layout_origin)),
+                    lazy_root_rehome: cell,
+                });
+            }
+
+            let plan = self.session.project().prepare_document_drag_copy(
+                first.page,
+                first.size,
+                first.parent,
+                &ids,
+            )?;
+            let origins = plan
+                .motion_pairs()
+                .iter()
+                .map(|&(source, copy)| Ok((copy, resolve_quad(source)?)))
+                .collect::<desegnos_core::Result<Vec<_>>>()?;
+            let lazy_root_rehome = std::cell::OnceCell::new();
+            if first.parent.is_none() || !all_identity_with_containing {
+                let _ = lazy_root_rehome.set(None);
+            }
+            Ok(DocumentDragCopy::Prepared {
+                plan,
+                origins,
+                direct_shifts: None,
+                lazy_root_rehome,
+            })
         };
         Some(prepare().unwrap_or_else(|error| DocumentDragCopy::Unsupported(error.to_string())))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn active_document_drag_copy<'a>(
+        &self,
+        drag: &'a Drag,
+        (dx, dy): (f64, f64),
+    ) -> Option<(
+        &'a desegnos_core::DocumentDragCopyPlan,
+        &'a [(Uuid, super::scene_quad::SceneQuad)],
+        Option<(&'a [(Uuid, (f64, f64))], (f64, f64))>,
+    )> {
+        let DocumentDragCopy::Prepared {
+            plan,
+            origins,
+            direct_shifts,
+            lazy_root_rehome,
+        } = drag.document_copy.as_deref()?
+        else {
+            return None;
+        };
+        if let Some((shifts, layout_origin)) = direct_shifts.as_ref() {
+            return Some((plan, origins, Some((shifts.as_slice(), *layout_origin))));
+        }
+        if let Some(first) = drag.origins.first()
+            && first.parent.is_some()
+            && let Some(bounds) = transform::bounds_rects(
+                origins.iter().map(|(_, q)| q.translated(dx, dy).aabb()),
+            )
+        {
+            let cx = bounds.x + bounds.width * 0.5;
+            let cy = bounds.y + bounds.height * 0.5;
+            let mut escaped_parent = false;
+            let mut cur_parent = first.parent;
+            while let Some(pid) = cur_parent {
+                let parent_rect = self
+                    .cef_canvas
+                    .live_rect((first.page, first.size), pid)
+                    .or_else(|| {
+                        self.hit_for_target((first.page, pid, first.size))
+                            .map(|h| self.effective_hit_rect(h))
+                    });
+                if let Some(pr) = parent_rect
+                    && !world_contains(pr, cx, cy)
+                {
+                    escaped_parent = true;
+                    break;
+                }
+                cur_parent = self
+                    .hit_for_target((first.page, pid, first.size))
+                    .and_then(|h| h.parent);
+            }
+            if escaped_parent {
+                let rehome_opt = lazy_root_rehome.get_or_init(|| {
+                    let roots: Vec<_> = drag
+                        .origins
+                        .iter()
+                        .filter(|hit| {
+                            !drag.origins.iter().any(|ancestor| {
+                                (ancestor.page, ancestor.size) == (hit.page, hit.size)
+                                    && transform::contains(&ancestor.element, hit.element.id)
+                            })
+                        })
+                        .collect();
+                    let ids: Vec<_> = roots.iter().map(|h| h.element.id).collect();
+                    let layout = self
+                        .session
+                        .project()
+                        .page(first.page)
+                        .ok()
+                        .and_then(|p| p.size(first.size))?;
+                    let layout_origin = (layout.x, layout.y);
+                    let rplan = self
+                        .session
+                        .project()
+                        .prepare_document_drag_copy_to_page_root(
+                            first.page,
+                            first.size,
+                            first.parent,
+                            &ids,
+                        )
+                        .ok()?;
+                    let mut rorigins = Vec::with_capacity(rplan.motion_pairs().len());
+                    let mut origin_shifts = Vec::with_capacity(rplan.motion_pairs().len());
+                    for &(source, copy) in rplan.motion_pairs() {
+                        let quad = drag
+                            .document_quads
+                            .get(&(first.page, first.size, source))
+                            .copied()?;
+                        let (qcx, qcy) = quad.containing_origin?;
+                        rorigins.push((copy, quad));
+                        origin_shifts.push((copy, (qcx - layout_origin.0, qcy - layout_origin.1)));
+                    }
+                    Some(RootDragCopyRehome {
+                        plan: rplan,
+                        origins: rorigins,
+                        origin_shifts,
+                        layout_origin,
+                    })
+                });
+                if let Some(rehome) = rehome_opt.as_ref() {
+                    return Some((
+                        &rehome.plan,
+                        &rehome.origins,
+                        Some((&rehome.origin_shifts, rehome.layout_origin)),
+                    ));
+                }
+            }
+        }
+        Some((plan, origins, None))
     }
 
     fn document_drag_copy_command(
         &self, drag: &Drag, (dx, dy): (f64, f64),
     ) -> desegnos_core::Result<Option<Command>> {
-        let (plan, origins) = match drag.document_copy.as_deref() {
-            Some(DocumentDragCopy::Prepared { plan, origins }) => (plan, origins),
+        match drag.document_copy.as_deref() {
             Some(DocumentDragCopy::Unsupported(why)) => return Err(desegnos_core::Error(why.clone())),
+            Some(DocumentDragCopy::Prepared { .. }) => {}
             _ => return Ok(None),
+        }
+        let Some((plan, origins, rehome_shifts)) = self.active_document_drag_copy(drag, (dx, dy)) else {
+            return Ok(None);
         };
         if let Some((page, layout)) = self.dragged_target_boundary(drag, dx, dy)
             && drag.origins.first().is_some_and(|origin| (origin.page, origin.size) != (page, layout.id))
@@ -1584,7 +1807,10 @@ impl AppView {
         }
         let placements = origins.iter().map(|&(id, quad)| {
             let before = quad_local_rect(&quad);
-            let (x, y) = quad.parent_delta_for_world((dx, dy))
+            let (sx, sy) = rehome_shifts
+                .and_then(|(shifts, _)| shifts.iter().find(|&&(cid, _)| cid == id).map(|&(_, s)| s))
+                .unwrap_or((0., 0.));
+            let (x, y) = quad.parent_delta_for_world((dx + sx, dy + sy))
                 .ok_or_else(|| desegnos_core::Error("This layer cannot be copied at the dragged position.".into()))?;
             Ok(desegnos_core::DocumentPlacement { id, before, after: Rect { x, y, ..before } })
         }).collect::<desegnos_core::Result<_>>()?;
@@ -1623,8 +1849,6 @@ impl AppView {
                     return self.logical_group_resize(drag, dx, dy).map(|plan| plan.command)
                         .into_iter().collect();
                 }
-                // The first box is the actual Blink border box, captured
-                // before any preview frames are sent to the renderer.
                 if let [hit] = drag.origins.as_slice()
                     && let Some(quad) = drag.document_quads.get(&(hit.page, hit.size, hit.element.id))
                 {
@@ -1647,8 +1871,6 @@ impl AppView {
                 && let Some(roots) = self.top_level_document_drag_roots(drag)
                 && let Some(first) = roots.first()
                 && (page_id, target.id) != (first.page, first.size)
-                // A compatibility destination is accepted only if the
-                // command can convert that exact layout without losing paint.
                 && self.session.project().page(page_id).ok()
                     .and_then(|page| page.size(target.id)).is_some()
                 && roots.iter().all(|hit| hit.editable && (hit.page, hit.size) == (first.page, first.size))
@@ -1725,9 +1947,6 @@ impl AppView {
             return commands;
         }
         let mut pages: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
-        // Single transformed/nested element resize: project world drag delta into the
-        // element's SceneQuad local basis so the opposite edge stays anchored and live
-        // preview matches committed CSS identically.
         if let Some(corner) = drag.resize
             && drag.origins.len() == 1
             && drag.references.is_empty()
@@ -1915,8 +2134,6 @@ impl AppView {
             return false;
         }
         let (x, y) = transform::camera_world(self.camera, position);
-        // The live browser can put artwork anywhere on the artboard. Don't
-        // use model bounds to decide if a guide can take a click there.
         let project = self.canvas_project();
         let pad = 7. / self.camera[2];
         let title = BOUNDARY_LABEL_HEIGHT / self.camera[2];
@@ -2182,12 +2399,10 @@ impl AppView {
     ) {
         if self.input_router.artwork_drag().is_some() {
             if !e.dragging() {
-                self.input_router.take_gesture();
-                self.artwork_hover = None;
-                cx.notify();
+                self.cancel_active_gesture(window, cx);
                 return;
             }
-            if self.move_artwork_drag(e.position, e.modifiers.shift, cx) {
+            if self.move_artwork_drag(e.position, e.modifiers.shift, e.modifiers.alt, cx) {
                 return;
             }
         }
@@ -2212,9 +2427,9 @@ impl AppView {
                     self.guide_hover = next_guide_hover;
                     cx.notify();
                 }
-                if self.cursor_tool_icon().is_some() {
-                    cx.notify();
-                }
+            }
+            if self.active_custom_canvas_cursor().is_some() || self.custom_cursor_painted.get() {
+                cx.notify();
             }
         }
         if self.input_router.ruler_guide_drag().is_some() {
@@ -2356,6 +2571,90 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn modifiers_changed(
+        &mut self,
+        e: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (changed_alt, past_slop) = if let Some(drag) = self.input_router.canvas_drag_mut()
+            && drag.modifiers != e.modifiers
+        {
+            let changed_alt = drag.modifiers.alt != e.modifiers.alt;
+            drag.modifiers = e.modifiers;
+            super::gestures::sync_drag_copies(drag);
+            let past_slop = !drag.zoom
+                && !drag.pan
+                && !drag.marquee
+                && !matches!(
+                    drag.item,
+                    Some(DragItem::Draw(_) | DragItem::DeepLayoutPick(_) | DragItem::StackReorder(_))
+                )
+                && drag.dx.abs() + drag.dy.abs() > 2.;
+            (changed_alt, past_slop)
+        } else {
+            return;
+        };
+        if let Some(plan) = self
+            .input_router
+            .canvas_drag()
+            .and_then(|drag| self.prepare_document_drag_copy_with_slop(drag, true))
+            && let Some(drag) = self.input_router.canvas_drag_mut()
+        {
+            drag.document_copy = Some(Box::new(plan));
+        }
+        if changed_alt && past_slop {
+            let live_preview = self
+                .input_router
+                .canvas_drag()
+                .is_some_and(|drag| self.cef_canvas.can_preview(drag));
+            if live_preview {
+                if self.display_project.is_some() {
+                    self.display_project = None;
+                    self.drag_preview_page = None;
+                    self.refresh_canvas_current();
+                }
+            } else {
+                self.queue_drag_preview(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_active_drag_after_camera_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let should_preview = self.input_router.canvas_drag().is_some_and(|drag| {
+            !drag.zoom
+                && !drag.pan
+                && !drag.marquee
+                && !matches!(
+                    drag.item,
+                    Some(DragItem::Draw(_) | DragItem::DeepLayoutPick(_) | DragItem::StackReorder(_))
+                )
+                && transform::drag_moved_past_slop(self.camera, drag, 2.)
+        });
+        if let Some(plan) = self
+            .input_router
+            .canvas_drag()
+            .and_then(|drag| self.prepare_document_drag_copy(drag))
+            && let Some(drag) = self.input_router.canvas_drag_mut()
+        {
+            drag.document_copy = Some(Box::new(plan));
+        }
+        if should_preview {
+            let live_preview = self
+                .input_router
+                .canvas_drag()
+                .is_some_and(|drag| self.cef_canvas.can_preview(drag));
+            if !live_preview || self.display_project.is_some() {
+                self.queue_drag_preview(window, cx);
+            }
+        }
+    }
+
     fn queue_drag_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag_preview_queued {
             return;
@@ -2396,8 +2695,6 @@ impl AppView {
 
     pub(super) fn up_out(&mut self,e:&MouseUpEvent,window:&mut Window,cx:&mut Context<Self>){
         if self.play.is_some(){
-            // Chrome owns this release, even when the mouse is over the
-            // artwork coordinate behind an occluding HUD.
             self.cef_cancel_play_pointer();
             return;
         }
@@ -2426,7 +2723,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if e.button == MouseButton::Left
-            && self.finish_artwork_drag(e.position, e.modifiers.shift, window, cx)
+            && self.finish_artwork_drag(e.position, e.modifiers.shift, e.modifiers.alt, window, cx)
         {
             return;
         }
@@ -2541,9 +2838,7 @@ impl AppView {
             if self.selected.is_none() {
                 self.selected = self.additional.pop_first();
             }
-        } else if !drag.pan && drag.dx.abs() + drag.dy.abs() > 2. {
-            // Capture the actual artwork first. A failed capture or changed
-            // owner cancels the move without deleting the only source.
+        } else if !drag.pan && transform::drag_moved_past_slop(self.camera, &drag, 2.) {
             if self.capture_document_reference_drop(&drag,cx) { return; }
             if let Some(notice) = self.document_drop_rejection(&drag) {
                 self.refresh();
@@ -2554,9 +2849,16 @@ impl AppView {
                 let (delta, _) = self.drag_translation(&drag);
                 let keep_preview = match self.document_drag_copy_command(&drag, delta) {
                     Ok(Some(command)) => {
-                        if let (Some(DocumentDragCopy::Prepared { plan, .. }), Some(origin)) =
-                            (drag.document_copy.as_deref(), drag.origins.first())
-                        {
+                        if let (Some((plan, origins, rehome_info)), Some(origin)) = (
+                            self.active_document_drag_copy(&drag, delta),
+                            drag.origins.first(),
+                        ) {
+                            self.cef_canvas.seed_copied_live_quads(
+                                (origin.page, origin.size),
+                                origins,
+                                delta,
+                                rehome_info.map(|(_, layout_origin)| layout_origin),
+                            );
                             let mut ids = plan.roots().iter().copied().map(|id| (origin.page, id, origin.size));
                             self.selected = ids.next();
                             self.additional = ids.collect();
@@ -2670,7 +2972,7 @@ impl AppView {
         commands: Vec<Command>,
         history_boundary: bool,
         destinations: SelectionDestinations,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let [first, rest @ ..] = commands.as_slice() else {
@@ -2690,9 +2992,6 @@ impl AppView {
                 return;
             }
         };
-        // Do not move the selection to a destination that failed preflight.
-        // If the backend later rejects the edit, restore it unless the user
-        // has selected something else in the meantime.
         let before_move = if destinations.is_empty() {
             None
         } else {
@@ -2729,17 +3028,14 @@ impl AppView {
                 self.cef_canvas.project_document_placements((*page_id, *size_id), &index, placements);
             }
         }
-        // The fast tile path already rebuilt the hits. For nested or broader
-        // edits, hold just the projected selection without rebuilding tiles.
         let mut released = if let Some(page) = preview_page {
             self.show_preview(preview, Some(page));
             self.released_geometry_preview = Some(page);
             ReleasedSelection::capture(self, self.canvas_project(), true)
-        } else if matches!(commands.as_slice(), [Command::DuplicateDocumentLayers { .. }]) {
-            // Keep the final document copy visible while the backend adopts
-            // it. Switching to the original here would flash the copy away.
-            self.show_preview(preview, None);
-            ReleasedSelection::capture(self, self.canvas_project(), false)
+        } else if let [Command::DuplicateDocumentLayers { page_id, .. }] = commands.as_slice() {
+            self.show_preview(preview, Some(*page_id));
+            self.released_geometry_preview = Some(*page_id);
+            ReleasedSelection::capture(self, self.canvas_project(), true)
         } else {
             ReleasedSelection::capture(self, &preview, false)
         };
@@ -2750,6 +3046,8 @@ impl AppView {
     }
 }
 
+const RESIZE_HANDLE_HIT_RADIUS_PX: f64 = 10.;
+const RESIZE_EDGE_HIT_HALF_PX: f64 = 7.;
 const LAYER_CORNERS: [(i8, i8); 8] = [
     (-1, -1),
     (0, -1),
@@ -2790,9 +3088,8 @@ fn layer_handle_shown(corner: (i8, i8), elements: bool) -> bool {
     elements || (corner.0 != 0 && corner.1 != 0)
 }
 
+#[cfg(test)]
 fn layer_handle_at(rect: Rect, point: (f64, f64), tolerance: f64, elements: bool) -> Option<(i8, i8)> {
-    // When a small layer's handles overlap its center at low zoom, clicking
-    // near the center should drag the layer instead of grabbing a resize handle.
     if rect.width > 0. && rect.height > 0. {
         let cx = rect.x + rect.width / 2.;
         let cy = rect.y + rect.height / 2.;
@@ -2800,8 +3097,6 @@ fn layer_handle_at(rect: Rect, point: (f64, f64), tolerance: f64, elements: bool
             return None;
         }
     }
-    // A short/wide layer at Fit zoom can have overlapping edge and corner
-    // targets. Use the closest visible handle, not the first one drawn.
     LAYER_CORNERS
         .into_iter()
         .filter(|&corner| layer_handle_shown(corner, elements))
@@ -2841,14 +3136,11 @@ mod handle_tests {
             width: 100.,
             height: 80.,
         };
-        // Inside the box or on the resize handle must not trigger rotation.
         assert_eq!(select_rotate_corner_at(rect, (150., 140.), 1.), None);
         assert_eq!(select_rotate_corner_at(rect, (100., 100.), 1.), None);
         assert_eq!(select_rotate_corner_at(rect, (96., 96.), 1.), None);
-        // Just outside the top-left and bottom-right corners triggers rotation.
         assert_eq!(select_rotate_corner_at(rect, (88., 88.), 1.), Some((-1, -1)));
         assert_eq!(select_rotate_corner_at(rect, (212., 192.), 1.), Some((1, 1)));
-        // Far away does not trigger rotation.
         assert_eq!(select_rotate_corner_at(rect, (60., 60.), 1.), None);
     }
 }
@@ -3069,7 +3361,7 @@ impl AppView {
                     .and_then(|page| page.size(hit.size))
                     .and_then(|size| Some((f64::from(size.width), size.code()?)))
                 {
-                    style = desegnos_core::CascadeLens::from_shared(code, size_width)
+                    style = desegnos_core::CascadeLens::for_project(project, code, size_width)
                         .element_style(hit.element.id, &style);
                 }
                 super::properties::resolve_pinned_colour_styles(&mut style,&project.styles,
@@ -3127,6 +3419,9 @@ impl AppView {
             let hover = crate::theme::tokens(cx);
             button = button
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(hover.accent))
                 .hover(move |d| d.bg(hover.surface_muted))
                 .active(move |d| d.bg(hover.surface_sunken))
                 .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
@@ -3161,6 +3456,19 @@ impl AppView {
             (0, _) => gpui::CursorStyle::ResizeUpDown,
             (_, 0) => gpui::CursorStyle::ResizeLeftRight,
             _ if x == y => gpui::CursorStyle::ResizeUpLeftDownRight,
+            _ => gpui::CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+
+    pub(super) fn resize_cursor_for_angle((x, y): (i8, i8), angle_rad: f64) -> gpui::CursorStyle {
+        if angle_rad.abs() < 1e-4 {
+            return Self::resize_cursor((x, y));
+        }
+        let base = f64::from(y).atan2(f64::from(x));
+        match (((base + angle_rad).to_degrees() / 45.).round() as i32).rem_euclid(4) {
+            0 => gpui::CursorStyle::ResizeLeftRight,
+            1 => gpui::CursorStyle::ResizeUpLeftDownRight,
+            2 => gpui::CursorStyle::ResizeUpDown,
             _ => gpui::CursorStyle::ResizeUpRightDownLeft,
         }
     }
@@ -3263,6 +3571,44 @@ impl AppView {
             }
             let edges = !self.selection().is_empty();
             let ai_locked = self.request_locks_selection() || self.inline_text.is_some();
+            if edges && !ai_locked && quad.is_axis_aligned() {
+                let (tl_x, tl_y) = to_screen(quad.corners[0]);
+                let (br_x, br_y) = to_screen(quad.corners[2]);
+                let left = tl_x.min(br_x);
+                let top = tl_y.min(br_y);
+                let width = (br_x - tl_x).abs();
+                let height = (br_y - tl_y).abs();
+                let inset = RESIZE_HANDLE_HIT_RADIUS_PX;
+                let band = RESIZE_EDGE_HIT_HALF_PX * 2.;
+                if width > inset * 2. + 2. {
+                    for (name, ey) in [("n", top), ("s", top + height)] {
+                        chrome = chrome.child(
+                            div()
+                                .id(SharedString::from(format!("layer-edge-{name}")))
+                                .absolute()
+                                .left(px((left + inset) as f32))
+                                .top(px((ey - RESIZE_EDGE_HIT_HALF_PX) as f32))
+                                .w(px((width - inset * 2.) as f32))
+                                .h(px(band as f32))
+                                .cursor(CursorStyle::ResizeUpDown),
+                        );
+                    }
+                }
+                if height > inset * 2. + 2. {
+                    for (name, ex) in [("w", left), ("e", left + width)] {
+                        chrome = chrome.child(
+                            div()
+                                .id(SharedString::from(format!("layer-edge-{name}")))
+                                .absolute()
+                                .left(px((ex - RESIZE_EDGE_HIT_HALF_PX) as f32))
+                                .top(px((top + inset) as f32))
+                                .w(px(band as f32))
+                                .h(px((height - inset * 2.) as f32))
+                                .cursor(CursorStyle::ResizeLeftRight),
+                        );
+                    }
+                }
+            }
             for (index, corner) in LAYER_CORNERS.into_iter().enumerate() {
                 if ai_locked || !layer_handle_shown(corner, edges) {
                     continue;
@@ -3270,7 +3616,8 @@ impl AppView {
                 let handle = self.layer_handles[index].clone();
                 let focused = handle.is_focused(window);
                 let (hx, hy) = to_screen(quad.handle_point(corner));
-                let cursor = Self::resize_cursor(corner);
+                let cursor = Self::resize_cursor_for_angle(corner, quad.top_edge_angle_rad());
+                let hit_size = RESIZE_HANDLE_HIT_RADIUS_PX * 2.;
                 chrome = chrome.child(
                     div()
                         .id(SharedString::from(format!(
@@ -3278,18 +3625,15 @@ impl AppView {
                             LAYER_NAMES[index]
                         )))
                         .absolute()
-                        .left(px((hx - 6.) as f32))
-                        .top(px((hy - 6.) as f32))
-                        .w(px(12.))
-                        .h(px(12.))
+                        .left(px((hx - RESIZE_HANDLE_HIT_RADIUS_PX) as f32))
+                        .top(px((hy - RESIZE_HANDLE_HIT_RADIUS_PX) as f32))
+                        .w(px(hit_size as f32))
+                        .h(px(hit_size as f32))
                         .cursor(cursor)
                         .flex()
                         .items_center()
                         .justify_center()
                         .track_focus(&handle)
-                        .when(focused, |d| {
-                            d.rounded(px(2.)).border_1().border_color(t.canvas_selection)
-                        })
                         .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
                             if let Some((dx, dy)) =
                                 arrow_delta(&e.keystroke.key, e.keystroke.modifiers.shift)
@@ -3300,12 +3644,23 @@ impl AppView {
                         }))
                         .child(
                             div()
-                                .w(px(8.))
-                                .h(px(8.))
-                                .bg(rgb(0xffffff))
-                                .border_1()
-                                .border_color(t.canvas_selection)
-                                .rounded(px(1.)),
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(focused, |d| {
+                                    d.rounded(px(2.)).border_1().border_color(t.canvas_selection)
+                                })
+                                .child(
+                                    div()
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .bg(rgb(0xffffff))
+                                        .border_1()
+                                        .border_color(t.canvas_selection)
+                                        .rounded(px(1.)),
+                                ),
                         ),
                 );
             }
@@ -3337,21 +3692,16 @@ impl AppView {
                         )))
                         .absolute()
                         .left(px(
-                            (screen.x + if hx < 0 { 0. } else { screen.width } - 5.) as f32
+                            (screen.x + if hx < 0 { 0. } else { screen.width } - RESIZE_HANDLE_HIT_RADIUS_PX) as f32
                         ))
                         .top(px(
-                            (screen.y + if hy < 0 { 0. } else { screen.height } - 5.) as f32,
+                            (screen.y + if hy < 0 { 0. } else { screen.height } - RESIZE_HANDLE_HIT_RADIUS_PX) as f32,
                         ))
-                        .w(px(10.))
-                        .h(px(10.))
-                        .bg(rgb(0xffffff))
-                        .border_1()
-                        .border_color(if focused {
-                            t.canvas_selection
-                        } else {
-                            t.annotation
-                        })
-                        .rounded(px(2.))
+                        .w(px((RESIZE_HANDLE_HIT_RADIUS_PX * 2.) as f32))
+                        .h(px((RESIZE_HANDLE_HIT_RADIUS_PX * 2.) as f32))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor(cursor)
                         .track_focus(&handle)
                         .on_mouse_down(
@@ -3383,7 +3733,20 @@ impl AppView {
                                 );
                                 cx.stop_propagation();
                             }
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .w(px(10.))
+                                .h(px(10.))
+                                .bg(rgb(0xffffff))
+                                .border_1()
+                                .border_color(if focused {
+                                    t.canvas_selection
+                                } else {
+                                    t.annotation
+                                })
+                                .rounded(px(2.)),
+                        ),
                 );
             }
         }
@@ -3560,7 +3923,7 @@ impl AppView {
             .any(|(left, top, right, bottom)| (left..=right).contains(&mx) && (top..=bottom).contains(&my))
     }
 
-    fn clear_canvas_hover_over_toolbar(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_canvas_hover_over_toolbar(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         if self.hovered_layer.take().is_some() {
             changed = true;
@@ -3652,7 +4015,7 @@ impl AppView {
             None => {
                 let state = cx.new(|cx| ColorPickerState::new(window, cx));
                 cx.subscribe_in(&state, window, |s, _, event: &ColorPickerEvent, _, cx| {
-                    if s.properties_busy() {
+                    if s.properties_busy() && !matches!(event, ColorPickerEvent::Hover(None)) {
                         return;
                     }
                     match event {
@@ -4046,7 +4409,7 @@ impl AppView {
         let keep_ratio = transform::resize_keeps_ratio(
             (hx, hy),
             self.aspect_ratio_locked(),
-            false, // Shift changes the keyboard step, not the aspect constraint.
+            false,
             selection.len() > 1,
             selection.iter().any(|hit| hit.element.kind == ElementKind::Image),
         );
@@ -4317,7 +4680,12 @@ impl AppView {
             && let Some(quad) = self.selection_quad()
             && {
                 let world = transform::camera_world(self.camera, position);
-                quad.handle_at(world, 7. / zoom, !self.selection().is_empty()).is_some()
+                quad.handle_at(
+                    world,
+                    RESIZE_HANDLE_HIT_RADIUS_PX / zoom,
+                    !self.selection().is_empty(),
+                )
+                .is_some()
                     || (self.tool == "select"
                         && !self.selection().is_empty()
                         && quad.rotate_corner_at(world, zoom).is_some())
@@ -4488,8 +4856,6 @@ impl AppView {
 
     fn open_layer_stack(&mut self, position: Point<Pixels>, world: (f64,f64),
         artboard: (Uuid,Uuid), window: &mut Window, cx: &mut Context<Self>) {
-        // The browser only has one live layout. Right-clicking another
-        // artboard activates it first; never guess its CSS paint order.
         if self.active_layout_in(self.canvas_project()).map(|(p,s)|(p.id,s.id)) != Some(artboard) {
             self.activate_boundary_without_selection(artboard.0,artboard.1);
             self.refresh();
@@ -4515,7 +4881,7 @@ impl AppView {
         cx.spawn_in(window, async move |app,cx| {
             for _ in 0..100 {
                 Timer::after(std::time::Duration::from_millis(30)).await;
-                let pending = app.update_in(cx, |view,_,cx| {
+                let pending = app.update_in(cx, |view,_,_| {
                     let matches = view.input_router.overlays.canvas_context_menu()
                         .and_then(|m|m.stack.as_ref()).is_some_and(|s|
                             s.loading && s.generation==generation);
@@ -4541,8 +4907,6 @@ impl AppView {
             || stack.revision != self.session.project().revision
         { return; }
         if revision.is_some_and(|r| r != stack.revision) {
-            // The browser may have just reloaded the newly activated layout.
-            // Reissue against a coherent scope, never accept a stale stack.
             if let Some(stack)=self.input_router.overlays.canvas_context_menu_mut().and_then(|m|m.stack.as_mut()) {
                 stack.request=None;
             }
@@ -4554,8 +4918,6 @@ impl AppView {
             if !seen.insert(id) { return None; }
             let target = (artboard.0,id,artboard.1);
             let hit = self.hit_for_target(target)?;
-            // The stack response is browser-authoritative for visibility and
-            // hit order. Cached hidden flags may lag a script-driven reveal.
             (!self.is_dormant_hit(hit)).then_some(target)
         }).collect::<Vec<_>>();
         if let Some(stack) = self.input_router.overlays.canvas_context_menu_mut().and_then(|m|m.stack.as_mut()) {
@@ -4610,7 +4972,11 @@ impl AppView {
             .canvas_context_menu()
             .is_some_and(|menu| menu.artwork)
         {
-            return artwork_transform::Mode::ALL.into_iter().map(|mode| (mode.label(), true)).collect();
+            let crop_ok = self.artwork_crop_target().is_some();
+            return artwork_transform::Mode::ALL
+                .into_iter()
+                .map(|mode| (mode.label(), mode != artwork_transform::Mode::Crop || crop_ok))
+                .collect();
         }
         if self
             .cache
@@ -4630,8 +4996,10 @@ impl AppView {
         }
         let selection = self.selection();
         let copyable = !selection.is_empty() || self.has_copyable_items();
-        let same_page =
-            !selection.is_empty() && selection.iter().all(|hit| hit.page == selection[0].page);
+        let same_page = !selection.is_empty()
+            && selection
+                .iter()
+                .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size);
         let ungroup = self.ungroup_target().is_some();
         let focused_boundary = self.boundary.is_some();
         let mut entries=vec![
@@ -4746,8 +5114,12 @@ impl AppView {
         window.focus(&self.focus);
         if artwork {
             if let Some(mode) = artwork_transform::Mode::ALL.into_iter().find(|mode| mode.label() == action) {
-                self.artwork_mode = mode;
-                self.update_artwork_hover(window.mouse_position(), cx);
+                if mode == artwork_transform::Mode::Crop && self.artwork_crop_target().is_none() {
+                    self.set_notice("Select a single unlocked image to crop.", false, cx);
+                } else {
+                    self.artwork_mode = mode;
+                    self.update_artwork_hover(window.mouse_position(), cx);
+                }
             }
         } else if let Some(op)=match action{
             "boolean-union"=>Some(desegnos_core::BooleanCombine::Union),
@@ -4804,6 +5176,8 @@ impl AppView {
                 .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle,|_,_,cx|cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation())
+                .occlude()
+                .on_scroll_wheel(|_,_,cx|cx.stop_propagation())
                 .on_key_down(cx.listener(Self::context_key));
             let mut rows=div().id("canvas-layer-stack-rows").flex_1().min_h(px(0.)).w_full()
                 .flex().flex_col().gap(px(1.)).overflow_y_scroll().track_scroll(&stack.scroll);
@@ -4858,7 +5232,6 @@ impl AppView {
         let mut menu = popup_surface(frame, crate::theme::RADIUS_LG, cx)
             .track_focus(&self.context_handles[0])
             .on_mouse_down_out(cx.listener(|s, _, window, cx| {
-                // Dismiss during capture so another control can still receive the click.
                 if s.input_router.overlays.close_canvas_context_menu() {
                     s.cache.remove("ruler-menu");
                     s.cache.remove("context-menu-cursor");
@@ -4908,8 +5281,10 @@ impl AppView {
     }
 }
 
+#[cfg(test)]
 const SELECT_ROTATE_REACH: f64 = 25.;
 
+#[cfg(test)]
 pub(super) fn select_rotate_corner_at(
     bounds: Rect,
     world: (f64, f64),
@@ -5071,7 +5446,6 @@ impl AppView {
                     page: hit.page, size: hit.size, id: hit.element.id,
                     rotation, next_rotation: rotation,
                     flip_x: hit.element.style.flip_x, flip_y: hit.element.style.flip_y,
-                    artwork_matrix: hit.element.style.artwork_transform.map(|m| m.css()),
                     document_quad,
                 })
             })
@@ -5241,7 +5615,6 @@ impl AppView {
         let rad = (world.1 - py).atan2(world.0 - px) + 3. * std::f64::consts::FRAC_PI_4;
         self.artwork_hover = Some(artwork_transform::Pointer::Rotate(rad));
         if cef_handles_all {
-            // Live CEF applies the CSS transform overlay directly at frame rate without recompiling.
         } else if !commands.is_empty() {
             let page = geometry_command_page(&commands);
             if let Some(preview) = Self::preview_project(self.session.project(), commands) {
@@ -5613,8 +5986,6 @@ impl AppView {
         let mut layer = div().absolute().inset_0();
         for corner in transform::CornerRadiusHandle::ALL {
             let current_r = corner.value(radii);
-            // Keep the radius dot a consistent ~14 screen px inside the corner at any zoom
-            // so its hit region never steals clicks aimed at the outer resize corner square.
             let ux_scale = (quad.corners[1].0 - quad.corners[0].0)
                 .hypot(quad.corners[1].1 - quad.corners[0].1)
                 / lw.max(1.);
@@ -5659,7 +6030,6 @@ impl AppView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, _w, cx| {
-                            // Never steal clicks aimed closer to a resize corner/edge handle.
                             let click_screen = (
                                 f64::from(e.position.x) - LEFT,
                                 f64::from(e.position.y) - TOP,
@@ -5670,7 +6040,7 @@ impl AppView {
                                 let world = transform::camera_world(s.camera, e.position);
                                 if let Some(handle_corner) = sel_quad.handle_at(
                                     world,
-                                    7. / s.camera[2].max(0.01),
+                                    RESIZE_HANDLE_HIT_RADIUS_PX / s.camera[2].max(0.01),
                                     !s.selection().is_empty(),
                                 ) {
                                     let (hwx, hwy) = sel_quad.handle_point(handle_corner);
@@ -6176,8 +6546,6 @@ fn document_motion_placements(
     dx: f64,
     dy: f64,
 ) -> Vec<Command> {
-    // A mixed selection can't be partially moved. A hidden member can
-    // follow a measured parent translation, but has no resize dimensions.
     let mut layouts = BTreeMap::<_, Vec<_>>::new();
     for hit in origins {
         if origins.iter().any(|parent| parent.page == hit.page && parent.size == hit.size
@@ -6189,8 +6557,6 @@ fn document_motion_placements(
             let Some(delta) = quad.parent_delta_for_world((dx,dy)) else { return vec![]; };
             (quad_local_rect(quad), delta)
         } else if let Some(&[a,b,c,d]) = hidden_bases.get(&key) {
-            // Equal zero dimensions are a delta-only placement, never a
-            // width/height edit or a fabricated visible box.
             (Rect {x:0.,y:0.,width:0.,height:0.}, (a*dx+c*dy,b*dx+d*dy))
         } else { return vec![]; };
         if !x.is_finite() || !y.is_finite() { return vec![]; }
@@ -6211,10 +6577,6 @@ pub(super) fn resolve_canvas_hit_target_with(
     live_rect_for: impl Fn(&Hit) -> Option<Rect>,
     is_invisible: impl Fn(&Hit) -> bool,
 ) -> Option<(Uuid, Uuid, Uuid)> {
-    // When Chromium answered with a DOM pick (`Some(...)`), treat it as the
-    // single authoritative point-pick result so invisible overlays of any size
-    // (`opacity: 0; pointer-events: none`), unselected passive layers, and
-    // lower-z-index higher-DOM siblings never override the browser's hit test.
     if let Some(browser_hit) = browser_hit {
         return browser_hit.filter(|bh| {
             hits.iter()
@@ -6275,6 +6637,7 @@ fn context_action_label(action: &str) -> (String, String) {
     })
 }
 
+#[cfg(test)]
 pub(super) fn drag_button_held(pressed_button: Option<MouseButton>, is_pan: bool) -> bool {
     if is_pan {
         matches!(
@@ -6286,6 +6649,7 @@ pub(super) fn drag_button_held(pressed_button: Option<MouseButton>, is_pan: bool
     }
 }
 
+#[cfg(test)]
 pub(super) fn captured_canvas_move_lost_release(
     window_active: bool,
     pressed_button: Option<MouseButton>,
@@ -6305,6 +6669,7 @@ pub(super) fn captured_canvas_move_lost_release(
     }
 }
 
+#[cfg(test)]
 pub(super) fn marquee_hit_keys(
     hits: &[Hit],
     drag: &Drag,
@@ -6369,14 +6734,10 @@ mod tests {
         let first = rect(20., 20., 15., 15.);
         assert!(super::artwork_leaves_boundaries(&[first], &layouts, 100., 0.));
         assert!(super::artwork_leaves_boundaries(&[first], &layouts, -35., 0.));
-        // Some artwork still overlaps the source, so clipping remains available.
         assert!(!super::artwork_leaves_boundaries(&[first], &layouts, -30., 0.));
         assert!(!super::artwork_leaves_boundaries(&[first], &layouts, 160., 0.));
         assert!(!super::artwork_leaves_boundaries(&[first], &layouts, 130., 0.));
-        // Do not undo deliberate authoring that started entirely outside a layout.
         assert!(!super::artwork_leaves_boundaries(&[rect(120., 20., 15., 15.)], &layouts, 10., 0.));
-        // A union spanning the source is not an overlap when its members moved
-        // outside both artboards independently.
         assert!(super::artwork_leaves_boundaries(
             &[first, rect(185., 20., 15., 15.)], &layouts, -80., 0.,
         ));
@@ -6441,43 +6802,36 @@ mod tests {
         assert!(drag_button_held(Some(MouseButton::Left), true));
         assert!(drag_button_held(Some(MouseButton::Middle), true));
 
-        // DES-255: middle-button pan must not be cancelled when X11 primary
-        // button is up and GPUI reports Middle as the pressed button.
         assert!(!super::captured_canvas_move_lost_release(
             true,
             Some(MouseButton::Middle),
             Some(false),
             true,
         ));
-        // Pan tool / Space-pan with Left button held stays active.
         assert!(!super::captured_canvas_move_lost_release(
             true,
             Some(MouseButton::Left),
             Some(true),
             true,
         ));
-        // Off-window release of middle-button pan ends cleanly.
         assert!(super::captured_canvas_move_lost_release(
             true,
             None,
             Some(false),
             true,
         ));
-        // Normal Left drag ends when Left is released off-window.
         assert!(super::captured_canvas_move_lost_release(
             true,
             None,
             Some(false),
             false,
         ));
-        // Normal Left drag stays active while Left is held.
         assert!(!super::captured_canvas_move_lost_release(
             true,
             Some(MouseButton::Left),
             Some(true),
             false,
         ));
-        // Inactive window always ends an active gesture.
         assert!(super::captured_canvas_move_lost_release(
             false,
             Some(MouseButton::Middle),
@@ -6509,9 +6863,7 @@ mod tests {
             vec![(visible.page, visible.element.id, visible.size)]
         );
 
-        // Editable layer hidden in DOM (display: none -> painted=false) must be excluded.
         let dom_hidden = hit(rect, None, false, true, false);
-        // Layer whose saved hit.rect is outside the marquee but live CSS rect is inside.
         let css_moved = hit(
             Rect {
                 x: 500.,
@@ -6609,9 +6961,6 @@ mod tests {
         let button = hit(button_rect, Some(parent_id), true, true, false);
         let button_key = (button.page, button.element.id, button.size);
 
-        // Smaller (140x50), equal-size (180x80), and larger (620x310) invisible
-        // (`opacity: 0; pointer-events: none`) siblings above Action Button in
-        // layer order must never override Chromium's hit on Action Button.
         let overlay_rects = [
             Rect { x: 575., y: 388., width: 140., height: 50. },
             button_rect,
@@ -6633,9 +6982,6 @@ mod tests {
             );
         }
 
-        // Visible CSS-stacked sibling (earlier in layer order, higher z-index)
-        // returned by browser_hit must not be overridden by a smaller sibling
-        // later in layer order.
         let smaller_behind = hit(
             Rect { x: 575., y: 388., width: 80., height: 40. },
             Some(parent_id),
@@ -6649,9 +6995,6 @@ mod tests {
             Some(button_key),
         );
 
-        // When Chromium reports no DOM hit (`Some(None)`, e.g. empty canvas
-        // covered only by an opacity:0 pointer-events:none overlay), do not
-        // fall back to Rust geometry hits.
         assert_eq!(
             resolve_canvas_hit_target(&hits_z, (615., 408.), Some(None), None),
             None,
@@ -6739,7 +7082,6 @@ mod tests {
             visual: None,
         };
         let mut hits = vec![parent_hit, child_hit];
-        // Live CEF DOM reports the child at (140, 140) while its model rect is still (10, 10).
         let mut cef = CefCanvas::default();
         let mut dom_bounds = BTreeMap::new();
         dom_bounds.insert(parent_id.to_string(), [0., 0., 240., 240.]);
@@ -6765,7 +7107,6 @@ mod tests {
         let child_target = (page_id, child_id, size_id);
         let parent_target = (page_id, parent_id, size_id);
 
-        // Over the child's live CEF DOM rect (160, 160): both hover and click resolve to the child.
         let hover_live =
             resolve_canvas_hit_target(&hits, (160., 160.), None, Some(&live_bounds));
         let click_live_cef = resolve_canvas_hit_target(
@@ -6780,7 +7121,6 @@ mod tests {
         assert_eq!(click_live_cef, Some(child_target));
         assert_eq!(click_live_fallback, Some(child_target));
 
-        // Over the child's stale model rect (25, 25): both hover and click resolve to the parent.
         let hover_stale =
             resolve_canvas_hit_target(&hits, (25., 25.), None, Some(&live_bounds));
         let click_stale_cef = resolve_canvas_hit_target(
@@ -6847,8 +7187,6 @@ mod tests {
             visual: None,
         }];
 
-        // Simulate runtime `target.style.transform = 'translate(280px, 240px)'`
-        // reported from the live DOM in artboard-relative coordinates.
         let mut cef = CefCanvas::default();
         let mut dom_bounds = BTreeMap::new();
         dom_bounds.insert(target_id.to_string(), [40. + 280., 60. + 240., 120., 80.]);
@@ -6896,8 +7234,6 @@ mod tests {
             "stale model bounds must not register a hover hit"
         );
 
-        // Both hover outline (hits[0].rect) and selection outline (effective_hit_rect)
-        // must match the exact shifted live rect.
         let hover_outline_rect = hits[0].rect;
         let selection_outline_rect = cef
             .live_rect((page_id, size_id), target_id)
@@ -6999,7 +7335,6 @@ mod tests {
         assert_eq!(fit.as_deref(), Some("cover"));
         assert_eq!(pos.as_deref(), Some("30% 75%"));
 
-        // Undo reverts the crop focal point in one step.
         session.undo().unwrap();
         let css_after_undo = session
             .project()
@@ -7019,7 +7354,6 @@ mod tests {
     fn selection_bar_compacts_and_stays_within_narrow_canvas_at_760px_window() {
         use super::selection_bar_layout;
 
-        // 760px window with Code + Properties open leaves a 200px canvas.
         let view_width = 200.;
         let view_height = 600.;
         let min_left = 78.;
@@ -7049,7 +7383,6 @@ mod tests {
             assert!(layout.max_width <= canvas_right - min_left);
         }
 
-        // Wide canvas keeps full single-row layout.
         let wide_layout = selection_bar_layout(
             Rect {
                 x: 400.,
@@ -7134,13 +7467,11 @@ mod tests {
             &hidden_for,
             &BTreeSet::from([a, b]),
         ));
-        // Pressing Escape switches tool back to select.
         assert!(!should_hide_selection_bar_for_transform(
             "select",
             &hidden_for,
             &BTreeSet::from([a, b]),
         ));
-        // Deselecting one element or all elements reveals the toolbar again.
         assert!(!should_hide_selection_bar_for_transform(
             "transform",
             &hidden_for,
@@ -7157,17 +7488,12 @@ mod tests {
     fn ruler_guides_snap_to_whole_pixels_and_10px_shift_steps_relative_to_origin() {
         use super::snap_guide_position;
 
-        // Odd height (901px) base layout at origin 0: + Horizontal midpoint 450.5 -> 451.
         assert_eq!(snap_guide_position(0., 901. / 2., 1.), 451.);
-        // Odd width (1441px) base layout at non-zero origin 120: + Vertical midpoint 120 + 720.5 -> 841 (relative 721).
         assert_eq!(snap_guide_position(120., 120. + 1441. / 2., 1.), 841.);
-        // Typing 450.5 or loading a pre-existing fractional guide rounds to 451.
         assert_eq!(snap_guide_position(0., 450.5, 1.), 451.);
         assert_eq!(snap_guide_position(37., 37. + 450.5, 1.), 488.);
-        // Shift-drag snaps to 10px steps relative to the ruler zero.
         assert_eq!(snap_guide_position(37., 37. + 44.6, 10.), 77.);
         assert_eq!(snap_guide_position(37., 37. + 45.1, 10.), 87.);
-        // Signed zero normalizes to +0.0.
         assert!(snap_guide_position(0., -0.2, 1.).is_sign_positive());
     }
 
@@ -7180,17 +7506,12 @@ mod tests {
         let locked = hit(Rect { x: 100., y: 100., width: 200., height: 100. }, None, true, false, true);
         let hidden = hit(Rect { x: 100., y: 100., width: 200., height: 100. }, None, false, true, false);
 
-        // Inside selected layer A (even when another layer covers that point).
         assert!(pointer_hits_movable_selection(&[a.clone()], (150., 150.), |_| None));
-        // Outside selected layer A.
         assert!(!pointer_hits_movable_selection(&[a.clone()], (350., 150.), |_| None));
-        // Multi-select: hitting either member qualifies.
         assert!(pointer_hits_movable_selection(&[a.clone(), b.clone()], (450., 140.), |_| None));
         assert!(!pointer_hits_movable_selection(&[a.clone(), b], (350., 140.), |_| None));
-        // Locked or un-painted selections are never treated as movable.
         assert!(!pointer_hits_movable_selection(&[locked], (150., 150.), |_| None));
         assert!(!pointer_hits_movable_selection(&[hidden], (150., 150.), |_| None));
-        // Live DOM rect overrides model rect for authored CEF layers.
         let live = Rect { x: 500., y: 500., width: 100., height: 50. };
         assert!(pointer_hits_movable_selection(&[a.clone()], (550., 525.), |_| Some(live)));
         assert!(!pointer_hits_movable_selection(&[a], (150., 150.), |_| Some(live)));
@@ -7198,55 +7519,29 @@ mod tests {
 
     #[test]
     fn soft_grid_snap_pulls_near_grid_lines_and_allows_small_movements_between_them() {
-        use super::soft_snap_to_grid;
+        use super::super::snap_solver::soft_snap_to_grid;
 
-        // 64px grid, 6px threshold: near 64 -> snaps to 64.
         assert_eq!(soft_snap_to_grid(61.0, 64.0, 0.0, 6.0), Some(64.0));
         assert_eq!(soft_snap_to_grid(69.5, 64.0, 0.0, 6.0), Some(64.0));
-        // Small movement 12px away from 0 or 64 -> does NOT snap, allowing fine positioning.
         assert_eq!(soft_snap_to_grid(12.0, 64.0, 0.0, 6.0), None);
         assert_eq!(soft_snap_to_grid(32.0, 64.0, 0.0, 6.0), None);
         assert_eq!(soft_snap_to_grid(52.0, 64.0, 0.0, 6.0), None);
-        // Respects non-zero origin (e.g. percent grid anchored to layout origin).
         assert_eq!(soft_snap_to_grid(118.0, 64.0, 50.0, 6.0), Some(114.0));
         assert_eq!(soft_snap_to_grid(130.0, 64.0, 50.0, 6.0), None);
-        // Small 8px grid clamps threshold to < half step (3.6px) so midpoints stay free.
         assert_eq!(soft_snap_to_grid(10.0, 8.0, 0.0, 6.0), Some(8.0));
         assert_eq!(soft_snap_to_grid(12.0, 8.0, 0.0, 6.0), None);
     }
 
     #[test]
     fn soft_grid_span_snap_matches_left_and_right_sides_without_center_hijacking_thin_elements() {
-        use super::soft_snap_span_to_grid;
+        use super::super::snap_solver::soft_snap_span_to_grid;
 
-        // 100px wide box on 64px grid, 6px threshold:
-        // Left edge at 61 -> snaps +3 to 64.
         assert_eq!(soft_snap_span_to_grid(61.0, 100.0, 64.0, 0.0, 6.0), Some(3.0));
-        // Right edge at 23 + 100 = 123 (5px from 128) -> snaps +5 so right edge hits 128.
         assert_eq!(soft_snap_span_to_grid(23.0, 100.0, 64.0, 0.0, 6.0), Some(5.0));
-        // Thin 16px box straddling a grid line at x=56 (left=56, center=64, right=72):
-        // neither side is within 6px of 64 -> must NOT snap its center onto 64.
         assert_eq!(soft_snap_span_to_grid(56.0, 16.0, 64.0, 0.0, 6.0), None);
-        // Moving thin 16px box so its right edge is at 61 (x=45) -> snaps right edge to 64 (+3).
         assert_eq!(soft_snap_span_to_grid(45.0, 16.0, 64.0, 0.0, 6.0), Some(3.0));
-        // None of left (35) or right (135) are within 6px of 0/64/128/192 -> free.
         assert_eq!(soft_snap_span_to_grid(35.0, 100.0, 64.0, 0.0, 6.0), None);
     }
-}
-
-pub(super) fn soft_snap_to_grid(value: f64, step: f64, origin: f64, tolerance: f64) -> Option<f64> {
-    super::snap_solver::soft_snap_to_grid(value, step, origin, tolerance)
-}
-
-/// Soft-snaps either outer side (start or end) of a bounding-box span to the closest grid line.
-pub(super) fn soft_snap_span_to_grid(
-    start: f64,
-    length: f64,
-    step: f64,
-    origin: f64,
-    tolerance: f64,
-) -> Option<f64> {
-    super::snap_solver::soft_snap_span_to_grid(start, length, step, origin, tolerance)
 }
 
 pub(super) fn snap_guide_position(origin: f64, coordinate: f64, step: f64) -> f64 {

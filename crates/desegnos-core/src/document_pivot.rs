@@ -1,5 +1,3 @@
-//! A document-owned transform origin. The HTML flag records that the optional
-//! modifier is enabled even at CSS's default center; geometry stays in CSS.
 use crate::{ArtworkTransform, BrowserLayerContainers, CascadeLens, CascadeState, CascadeWriter, Error, LayerAffine, PageCode, Result};
 use uuid::Uuid;
 
@@ -78,10 +76,6 @@ impl DocumentPivot {
     }
 }
 
-/// Changing origin from O to N leaves the existing visual transform fixed
-/// if an appended local translation T equals (N-O) - L^-1(N-O), where L is
-/// the measured own linear transform (including individual rotate/scale).
-/// The parent transform cancels out of this local equation.
 pub fn pivot_compensation(old: (f64,f64), new: (f64,f64), linear: [f64;4]) -> Option<ArtworkTransform> {
     let [a,b,c,d] = linear;
     let inverse = ArtworkTransform::from(LayerAffine([a,b,c,d,0.,0.])).inverse()?;
@@ -92,9 +86,6 @@ pub fn pivot_compensation(old: (f64,f64), new: (f64,f64), linear: [f64;4]) -> Op
 }
 
 impl CascadeWriter {
-    /// Set or remove the optional modifier without changing shared authored
-    /// declarations. Use a caller-measured local compensation to change pivot
-    /// without a jump of already-rotated/scaled art.
     pub fn set_document_pivot(
         code: &mut PageCode, id: Uuid, width: f64, pivot: Option<DocumentPivot>,
         compensation: ArtworkTransform, geometry: Option<&BrowserLayerContainers>,
@@ -103,8 +94,6 @@ impl CascadeWriter {
         if !compensation.is_identity() {
             let lens = CascadeLens::new(&next.html, &next.css, width);
             let lens = if let Some(geometry) = geometry { lens.with_container_geometry(geometry) } else { lens };
-            // An inherited or state-dependent transform cannot be silently
-            // flattened into a resting override.
             let raw = lens.get(id, CascadeState::Default, "transform").map(|d|d.raw_value).unwrap_or_default();
             if matches!(raw.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
                 return Err(Error("This layer inherits its transform. Edit it in Code first.".into()));

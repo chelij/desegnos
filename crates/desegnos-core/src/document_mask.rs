@@ -1,7 +1,109 @@
-//! Non-destructive marker-backed text paint and shape masking.
 use crate::{CascadeLens,CascadeState,Error,PageCode,PathNode,Rect,Result,SharedPageCode,VectorPath};
 use dom_query::Document;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipMaskPreset {
+    None,
+    Circle,
+    Rounded,
+    Pill,
+    Diamond,
+    Hexagon,
+}
+
+impl ClipMaskPreset {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Circle,
+        Self::Rounded,
+        Self::Pill,
+        Self::Diamond,
+        Self::Hexagon,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Circle => "circle",
+            Self::Rounded => "rounded",
+            Self::Pill => "pill",
+            Self::Diamond => "diamond",
+            Self::Hexagon => "hexagon",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Circle => "Circle",
+            Self::Rounded => "Rounded",
+            Self::Pill => "Pill",
+            Self::Diamond => "Diamond",
+            Self::Hexagon => "Hexagon",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "circle" => Self::Circle,
+            "rounded" => Self::Rounded,
+            "pill" => Self::Pill,
+            "diamond" => Self::Diamond,
+            "hexagon" => Self::Hexagon,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn to_css(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Circle => Some("circle(50% at 50% 50%)"),
+            Self::Rounded => Some("inset(0 round 16px)"),
+            Self::Pill => Some("inset(0 round 9999px)"),
+            Self::Diamond => Some("polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%)"),
+            Self::Hexagon => Some("polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%)"),
+        }
+    }
+
+    pub fn from_css(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Self::None;
+        }
+        for preset in [
+            Self::Circle,
+            Self::Rounded,
+            Self::Pill,
+            Self::Diamond,
+            Self::Hexagon,
+        ] {
+            if let Some(canonical) = preset.to_css()
+                && crate::css_ast::css_values_equivalent("clip-path", trimmed, canonical)
+            {
+                return preset;
+            }
+        }
+        let norm = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        match norm.as_str() {
+            "circle(50%)"
+            | "circle(50% at 50% 50%)"
+            | "circle(50% at center)"
+            | "circle(50% at center center)" => Self::Circle,
+            "inset(0 round 16px)" | "inset(0px round 16px)" => Self::Rounded,
+            "inset(0 round 9999px)" | "inset(0px round 9999px)" => Self::Pill,
+            "polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%)"
+            | "polygon(50% 0, 100% 50%, 50% 100%, 0 50%)" => Self::Diamond,
+            "polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%)"
+            | "polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%)" => Self::Hexagon,
+            _ => Self::None,
+        }
+    }
+}
 
 const TEXT_CLIP_ATTR:&str="data-d-text-clip";
 const TEXT_CLIP_LAYER:&str="@layer desegnos-text-clip;";
@@ -10,11 +112,6 @@ const MASK_ATTR:&str="data-d-mask";
 const MASK_SOURCE_ATTR:&str="data-d-mask-source";
 const MASK_LAYER:&str="@layer desegnos-shape-mask;";
 const LEGACY_MASK_RULE:&str="\n[data-d-mask]>[data-d-mask-source]{visibility:hidden!important;pointer-events:none!important}\n";
-// Opacity composites the entire source subtree, unlike inherited visibility.
-// Keep the real layout box: releasing/reframing requires its browser quad.
-// Disable transitioning opacity on the source itself (transition outranks
-// even important declarations). Important descendants may not intercept
-// the photo or peer's native browser events.
 const MASK_RULE:&str="\n@layer desegnos-shape-mask{[data-d-mask]>[data-d-mask-source]{opacity:0!important;interactivity:inert!important;visibility:hidden!important;pointer-events:none!important;transition:none!important}[data-d-mask]>[data-d-mask-source] *,[data-d-mask]>[data-d-mask-source]::before,[data-d-mask]>[data-d-mask-source]::after,[data-d-mask]>[data-d-mask-source] *::before,[data-d-mask]>[data-d-mask-source] *::after{pointer-events:none!important;transition-property:none!important}}\n";
 fn strip_mask_rules(css:&str)->String{
     css.replacen(MASK_RULE,"",1).replacen(LEGACY_MASK_RULE,"",1).replacen(&format!("{MASK_LAYER}\n"),"",1)
@@ -23,9 +120,6 @@ fn install_mask_rule(css:&mut String){
     if !css.contains(MASK_LAYER){*css=crate::page_code::prepend_layer_declaration(css,MASK_LAYER);}
     if !css.contains(MASK_RULE){*css=css.replacen(LEGACY_MASK_RULE,"",1);css.push_str(MASK_RULE);}
 }
-/// Inline important declarations beat our earliest author layer. Do not
-/// claim a non-interactive hidden subtree if its winning pointer or transition
-/// cannot be suppressed. Leave the source and history untouched on refusal.
 pub(crate) fn verify_mask_source(code:&PageCode,id:Uuid,width:f64)->Result<()>{
     let doc=Document::from(code.html.as_str());
     let selection=doc.select(&format!("[data-d='{id}'],[data-desegnos-id='{id}']"));
@@ -48,7 +142,7 @@ pub(crate) fn verify_mask_source(code:&PageCode,id:Uuid,width:f64)->Result<()>{
 }
 
 fn attr(html:&str,id:Uuid,key:&str)->Option<String>{
-    let doc=Document::from(html);
+    let doc=crate::page_code::cached_dom_for_html(html);
     let found=doc.select(&format!("[data-d='{id}'],[data-desegnos-id='{id}']"));
     let [node]=found.nodes() else{return None};
     node.attr(key).map(|s|s.to_string())
@@ -61,15 +155,12 @@ pub fn is_mask_group(code:&PageCode,id:Uuid)->bool{
 }
 pub fn mask_source(code:&PageCode,id:Uuid)->Option<Uuid>{
     if !is_mask_group(code,id){return None;}
-    let doc=Document::from(code.html.as_str());
+    let doc=crate::page_code::cached_dom_for_html(code.html.as_str());
     let selection=doc.select(&format!("[data-d='{id}']>[data-d-mask-source],[data-desegnos-id='{id}']>[data-d-mask-source]"));
     let [child]=selection.nodes() else{return None};
     child.attr("data-d").or_else(||child.attr("data-desegnos-id")).and_then(|s|Uuid::parse_str(&s).ok())
 }
 
-/// Keep the underlying colour binding intact using WebKit's text-fill
-/// paint, which CEF supports, rather than overwriting the authored color.
-/// The glyph clip declaration is independent of the editable background list.
 pub fn set_text_clip(code:&PageCode,id:Uuid,width:f64,enabled:bool)->Result<PageCode>{
     if has_text_clip(code,id)==enabled{return Ok(code.clone());}
     let doc=Document::from(code.html.as_str());
@@ -78,8 +169,6 @@ pub fn set_text_clip(code:&PageCode,id:Uuid,width:f64,enabled:bool)->Result<Page
     if enabled{
         crate::validation::ensure((node.attr("data-d-kind").is_some_and(|v|&*v=="text")||node.node_name().is_some_and(|v|matches!(&*v,"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"p"|"span"|"label"))) && !node.text().trim().is_empty(),
            "Choose a text layer with visible text.")?;
-        // Rich nested text can carry a separate background and independent
-        // text-fill rule. Do not silently hide or recolour nested layers.
         crate::validation::ensure(node.children().iter().all(|child|!child.is_element()||child.node_name().is_some_and(|tag|&*tag=="br")),
             "Clip to text currently supports a plain text layer. Use Code for nested rich text.")?;
         if let Some(style)=node.attr("style"){
@@ -109,8 +198,6 @@ pub fn set_text_clip(code:&PageCode,id:Uuid,width:f64,enabled:bool)->Result<Page
     Ok(next)
 }
 
-/// Temporarily remove only our paint override when editing the underlying
-/// background stack. The real document retains the marker and declaration.
 pub(crate) fn unclipped_background(code:&SharedPageCode,id:Uuid)->Option<SharedPageCode>{
     if !has_text_clip(code,id){return None;}
     let mut next=(**code).clone();
@@ -121,9 +208,6 @@ pub(crate) fn unclip_text_html(html:&str,id:Uuid,enabled:bool)->Result<String>{
     crate::code_index::patch_layer_attributes(html,id,&[(TEXT_CLIP_ATTR,enabled.then_some(""))])
 }
 
-/// The shape source and text clip receipt travel in the copied DOM, not
-/// stale source-scoped CSS. Install their shared owned rules in the target
-/// layout, and remove only unused owned rules after deletion.
 pub(crate) fn strip_modifier_rules_for_copy(css:&str)->String{
     strip_mask_rules(css).replacen(TEXT_CLIP_RULE,"",1)
         .replacen(&format!("{TEXT_CLIP_LAYER}\n"),"",1)
@@ -171,8 +255,6 @@ pub fn release_shape_mask(code:&PageCode,group:Uuid)->Result<PageCode>{
     Ok(next)
 }
 
-/// Rounded rectangle (ellipse if all radii are half the measured box).
-/// Cubic arcs use the same normalized geometry as Clip Shape's node editor.
 pub fn mask_rectangle(rect:Rect,radii:crate::CornerRadii,ellipse:bool)->VectorPath{
     let w=rect.width.max(0.001);let h=rect.height.max(0.001);
     let r=radii.as_array();
@@ -180,11 +262,33 @@ pub fn mask_rectangle(rect:Rect,radii:crate::CornerRadii,ellipse:bool)->VectorPa
     rounded_mask(rx,ry)
 }
 
-/// Resolve CSS border radius axes without flattening percentage ellipses
-/// into circular corners. Unsupported length expressions refuse rather
-/// than guessing a contour.
 pub fn document_mask_rectangle(code:&SharedPageCode,id:Uuid,width:f64,rect:Rect,ellipse:bool)->Result<VectorPath>{
-    let lens=CascadeLens::from_shared(code,width);
+    document_mask_rectangle_with_styles(code, None, id, width, rect, ellipse)
+}
+
+pub fn document_mask_rectangle_for_project(
+    project: &crate::Project,
+    code: &SharedPageCode,
+    id: Uuid,
+    width: f64,
+    rect: Rect,
+    ellipse: bool,
+) -> Result<VectorPath> {
+    document_mask_rectangle_with_styles(code, Some(&project.styles), id, width, rect, ellipse)
+}
+
+fn document_mask_rectangle_with_styles(
+    code: &SharedPageCode,
+    styles: Option<&crate::ProjectStyles>,
+    id: Uuid,
+    width: f64,
+    rect: Rect,
+    ellipse: bool,
+) -> Result<VectorPath> {
+    let mut lens = CascadeLens::from_shared(code, width);
+    if let Some(styles) = styles {
+        lens = lens.with_project_styles(styles);
+    }
     for prop in ["clip-path","mask-image","-webkit-mask-image"]{
         crate::validation::ensure(lens.get(id,CascadeState::Default,prop).is_none_or(|d|d.resolved_value.trim()=="none"),
             "This shape already uses a custom CSS clip or mask. Use Code for its contour.")?;
@@ -192,14 +296,18 @@ pub fn document_mask_rectangle(code:&SharedPageCode,id:Uuid,width:f64,rect:Rect,
     if ellipse{return Ok(mask_rectangle(rect,crate::CornerRadii::uniform(0.),true));}
     let mut rx=[0.;4];let mut ry=[0.;4];
     let length=|v:&str,basis:f64|->Option<f64>{
-        let v=v.trim();
+        let simplified = crate::cascade::simplify_desegnos_unit_calc(v.trim());
+        let v = simplified.trim();
         if v=="0"{return Some(0.);}
         if let Some(v)=v.strip_suffix('%'){return v.parse::<f64>().ok().map(|x|x/100.);}
+        if let Some(v)=v.strip_suffix("rem"){return v.parse::<f64>().ok().map(|x|(x*16.)/basis);}
+        if let Some(v)=v.strip_suffix("em"){return v.parse::<f64>().ok().map(|x|(x*16.)/basis);}
         v.strip_suffix("px").and_then(|v|v.parse::<f64>().ok()).map(|x|x/basis)
     };
     for (i,prop) in ["border-top-left-radius","border-top-right-radius","border-bottom-right-radius","border-bottom-left-radius"].into_iter().enumerate(){
         let Some(decl)=lens.get(id,CascadeState::Default,prop)else{continue;};
-        let parts=decl.resolved_value.split_whitespace().collect::<Vec<_>>();
+        let simplified = crate::cascade::simplify_desegnos_unit_calc(&decl.resolved_value);
+        let parts=simplified.split_whitespace().collect::<Vec<_>>();
         let err=||Error("This shape has a radius that cannot be measured safely. Use a pixel or percentage radius.".into());
         let Some(x)=parts.first()else{return Err(err());};
         if parts.len()>2{return Err(err());}

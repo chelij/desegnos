@@ -12,6 +12,8 @@ pub(super) struct Draft {
     matrix: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     compose: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    copy: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children_to_move: Vec<Uuid>,
 }
@@ -44,6 +46,7 @@ impl AppView {
                     order: None,
                     matrix: Some(matrix),
                     compose,
+                    copy: false,
                     children_to_move: vec![],
                 })
                 .collect()
@@ -59,6 +62,7 @@ impl AppView {
                     order: None,
                     matrix: Some(matrix),
                     compose: true,
+                    copy: false,
                     children_to_move: vec![],
                 })
                 .collect()
@@ -97,9 +101,34 @@ impl AppView {
     }
 
     fn web_draft(&self, (page, size): (Uuid, Uuid), drag: &Drag) -> Vec<Draft> {
-        // Adding authored DOM is a document preview, not a style overlay.
         if drag.modifiers.alt && drag.resize.is_none() && drag.document_copy.is_some() {
-            return vec![];
+            let (world_delta, _) = self.drag_translation(drag);
+            let Some((plan, origins, _)) = self.active_document_drag_copy(drag, world_delta) else {
+                return vec![];
+            };
+            if !drag.origins.first().is_some_and(|o| (o.page, o.size) == (page, size)) {
+                return vec![];
+            }
+            return plan
+                .motion_pairs()
+                .iter()
+                .filter_map(|&(source_id, copy_id)| {
+                    let &(_, quad) = origins.iter().find(|&&(cid, _)| cid == copy_id)?;
+                    let (dx, dy) = quad.parent_delta_for_world(world_delta)?;
+                    Some(Draft {
+                        id: source_id,
+                        dx,
+                        dy,
+                        width: None,
+                        height: None,
+                        order: None,
+                        matrix: None,
+                        compose: false,
+                        copy: true,
+                        children_to_move: vec![],
+                    })
+                })
+                .collect();
         }
         let commands = self.gesture_commands(drag, false);
         let [command] = commands.as_slice() else {
@@ -109,9 +138,6 @@ impl AppView {
             Command::PlaceDocumentLayers { page_id, size_id, placements }
                 if (*page_id, *size_id) == (page, size) =>
             {
-                // The document command already measures placement in the
-                // containing block's axes. Preview that same delta while
-                // waiting for the commit; the browser moves DOM descendants.
                 placements.iter().map(|change| Draft {
                     id: change.id,
                     dx: change.after.x - change.before.x,
@@ -121,6 +147,7 @@ impl AppView {
                     order: None,
                     matrix: None,
                     compose: false,
+                    copy: false,
                     children_to_move: vec![],
                 }).collect()
             }
@@ -128,7 +155,6 @@ impl AppView {
                 let Some((_, patches)) = elements.iter().find(|(id, _)| *id == page) else {
                     return vec![];
                 };
-                // The gesture froze the size-specific authored rectangles on pointer down.
                 let mut originals = BTreeMap::new();
                 fn collect(elements: &[Element], rects: &mut BTreeMap<Uuid, Rect>) {
                     for element in elements {
@@ -149,8 +175,6 @@ impl AppView {
                     .filter_map(|patch| {
                         let rect = patch.rect?;
                         let original = originals.get(&patch.id)?;
-                        // Groups in saved HTML can be flat. Let the live DOM
-                        // decide which of these children inherit the move.
                         fn child_ids(children: &[Element], ids: &mut Vec<Uuid>) {
                             for child in children {
                                 ids.push(child.id);
@@ -172,6 +196,7 @@ impl AppView {
                             order: None,
                             matrix: None,
                             compose: false,
+                            copy: false,
                             children_to_move,
                         })
                     })
@@ -208,6 +233,7 @@ impl AppView {
                         order: Some(index),
                         matrix: None,
                         compose: false,
+                        copy: false,
                         children_to_move: vec![],
                     })
                     .collect()

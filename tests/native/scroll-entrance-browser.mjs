@@ -1,5 +1,3 @@
-// Actual compiled Website fixture via private headless Chromium. Run after
-// DES292_EXPORT_DIR=<dir> cargo test -p desegnos-core --test export viewport_entrances_compile_only
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -46,15 +44,12 @@ await test(true,900,false,async({read,scroll,scrollTop,scoped,call})=>{
  await scroll(1);let replayRun=await poll(async()=>{let s=await read(1);return s.animations.some(a=>a.duration===700)?s:null},'Replay actually enters again');evidence.replay=replayRun;
  await poll(async()=>shown(await read(1)),'Replay settles');
  await scrollTop();await delay(250);
- // Focus reveals an offscreen pending/appearing focusable target without
- // trapping or disabling the author's link; the browser scrolls naturally.
  await scoped('d.querySelector("#entrance-0 a").focus();return true');
  await call("Input.dispatchKeyEvent",{type:"keyDown",key:"Tab",code:"Tab",windowsVirtualKeyCode:9,nativeVirtualKeyCode:9});
  await call("Input.dispatchKeyEvent",{type:"keyUp",key:"Tab",code:"Tab",windowsVirtualKeyCode:9,nativeVirtualKeyCode:9});
  await poll(async()=>shown(await read(1)),'keyboard-focused entrance immediately visible');
  assert.equal(await scoped('return d.activeElement.closest("section")?.id'),'entrance-1');
  assert.equal(await scoped('return d.activeElement.getAttribute("href")'),'#peer');
- // Nested target must not finish behind its still-hidden parent.
  await scoped('d.activeElement.blur();return true');
  await scroll('outer');
  let parentRunning=await poll(async()=>{let s=await read('outer');return s.animations.some(a=>a.duration===700)?s:null},'outer enters');
@@ -63,19 +58,14 @@ await test(true,900,false,async({read,scroll,scrollTop,scoped,call})=>{
  await poll(async()=>{let s=await read('inner');return s.animations.some(a=>a.duration===700)?s:null},'child enters after outer');
  await poll(async()=>{let s=await read('inner');return s.filter==='none'&&!s.animations.length;},'child settled');
  evidence.nested={parentRunning,childWaiting};
- // The author's hidden state is not rewritten, and a real author
- // interaction can reveal it before the very first viewport entrance.
  assert.equal((await read('dynamic')).display,'none');
  await scoped('d.querySelector("#reveal-dynamic").click();return true');await scroll('dynamic');
  await poll(async()=>{let s=await read('dynamic');return s.animations.some(a=>a.duration===700)?s:null},'dynamic target enters');
  await poll(async()=>shown(await read('dynamic')),'dynamic target settles');
- // CSSAnimation stays active throughout the browser additive effect.
  await scroll('animated');
  const animationStart=await poll(async()=>{let s=await read('animated');return s.animations.some(a=>a.duration===700)?s:null},'animated target enters');assert.equal(animationStart.animation,'authorPulse');
  assert.ok(animationStart.animations.some(a=>a.duration===2000));
  await poll(async()=>{let s=await read('animated');return s.filter==='brightness(1.15)'&&s.animations.some(a=>a.duration===2000)&&!s.animations.some(a=>a.duration===700)},'author animation survives');
- // Authored dynamic important paint takes priority. Never leave a hidden
- // target or write a competing style declaration.
  await scoped('d.querySelector("#make-conflict").click();return true');
  await scroll('conflict');await delay(1500);const conflict=await read('conflict');
  assert.equal(conflict.inlineFilter,'grayscale(0.5)');assert.equal(conflict.filter,'grayscale(0.5)');assert.ok(!conflict.animations.length);

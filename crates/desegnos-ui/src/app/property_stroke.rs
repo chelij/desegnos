@@ -1,4 +1,3 @@
-//! Stroke geometry edits use the same canonical document and one atomic edit.
 use super::*;
 use super::property_fields::{FieldRule,NumberFieldPrefix,LabeledText};
 use desegnos_core::{DocumentStrokeEdit,DocumentStrokeGeometry};
@@ -46,9 +45,22 @@ impl AppView{
         let boxes=values.iter().all(|v|!v.vector);
         if boxes||vector&&values.iter().all(|v|v.closed){
             let targets=hits.to_vec();
-            if authored(&["align","stroke","stroke-width","fill","opacity","fill-opacity","clip-path","mask","d","transform"]){body=body.child(authored_row("Align","property-stroke-align-authored",cx));}else{body=body.child(self.field_select(LabeledText{key:"property-stroke-align",label:"Align",value:same(|g|&g.align),placeholder:"Mixed"},
-                &[("inside","Inside"),("center","Center"),("outside","Outside")],
-                move|s,v,cx|s.edit_document_stroke(&targets,DocumentStrokeEdit::Align(v),cx),window,cx));}
+            let partial_box_sides = boxes && hits.iter().any(|h| !self.box_border_sides(h).is_all());
+            if authored(&["align","stroke","stroke-width","fill","opacity","fill-opacity","clip-path","mask","d","transform"]){
+                body=body.child(authored_row("Align","property-stroke-align-authored",cx));
+            }else if partial_box_sides{
+                let t=crate::theme::tokens(cx);
+                body=body.child(crate::ui::property_row("Align",None,
+                    div().id("property-stroke-align-partial").min_h(px(crate::theme::PROPS_FIELD)).flex().items_center()
+                        .text_size(px(crate::theme::TEXT_XS)).text_color(t.muted)
+                        .child("Inside")
+                        .tooltip(crate::ui::tip("Center and Outside require the same border on all four sides.")),
+                    px(92.),cx));
+            }else{
+                body=body.child(self.field_select(LabeledText{key:"property-stroke-align",label:"Align",value:same(|g|&g.align),placeholder:"Mixed"},
+                    &[("inside","Inside"),("center","Center"),("outside","Outside")],
+                    move|s,v,cx|s.edit_document_stroke(&targets,DocumentStrokeEdit::Align(v),cx),window,cx));
+            }
         }
         if !vector{return body;}
         let targets=hits.to_vec();

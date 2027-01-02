@@ -1,4 +1,3 @@
-// Real equal-gap move, computed positioning, hidden alignment regression, and held-only measurement chrome.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -31,8 +30,6 @@ export async function verifySmartSpacing({path,input,shot,key,pixelBounds,visibl
   const zoom=(a.width/200+b.width/180+c.width/190)/3;
   const target=b.x+b.width+24*zoom;
   const from={x:Math.round(c.x+c.width/2),y:Math.round(c.y+c.height/2)};
-  // Pointer over the unsnapped position closer to the invisible decoy x542
-  // than the intended equal-gap x538. No other snap family is enabled.
   const to={x:Math.round(from.x+target-c.x+Math.max(3,Math.round(8*zoom))),y:from.y};
   const readCss=async()=>{
     await key('s',['Control']);await delay(350);

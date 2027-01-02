@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -36,6 +36,7 @@ struct CapturePage {
     path: String,
     size: (u32, u32),
     scale: u32,
+    dark: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ struct CaptureTarget {
     size: (u32, u32),
     scale: u32,
     hide_tagged: bool,
+    dark: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +159,7 @@ fn validate_viewport_allocation(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct CaptureReadyMessage {
     token: String,
@@ -164,52 +167,12 @@ struct CaptureReadyMessage {
     height: u32,
 }
 
+#[cfg(test)]
 fn parse_ready_message(body: &str, expected_token: &str) -> Option<(u32, u32)> {
     let parsed: CaptureReadyMessage = serde_json::from_str(body).ok()?;
     (parsed.token == expected_token).then_some((parsed.width, parsed.height))
 }
 
-fn host_html(route_url: &str, token: &str, size: (u32, u32), scale: u32) -> String {
-    let source = json!(route_url);
-    let secret = json!(token);
-    let frame_css = if scale > 1 {
-        let lw = size.0 / scale;
-        let lh = size.1 / scale;
-        format!(
-            "html,body{{display:block;border:0;margin:0;width:100%;height:100%;overflow:hidden}}iframe{{display:block;border:0;margin:0;width:{lw}px;height:{lh}px;transform:scale({scale});transform-origin:top left;overflow:hidden}}"
-        )
-    } else {
-        "html,body,iframe{display:block;border:0;margin:0;width:100%;height:100%;overflow:hidden}"
-            .to_owned()
-    };
-    format!(
-        r#"<!doctype html><meta charset="utf-8"><style>{frame_css}</style>
-<iframe sandbox="allow-scripts" title="Export page"></iframe><script>
-const frame = document.querySelector("iframe");
-let sent = false;
-function notifyReady() {{
-    if (sent) return;
-    sent = true;
-    requestAnimationFrame(() => requestAnimationFrame(() => {{
-        window.ipc.postMessage(JSON.stringify({{ token: {secret}, width: window.innerWidth, height: window.innerHeight }}));
-    }}));
-}}
-addEventListener("message", event => {{
-    if (event.source === frame.contentWindow && event.data === "capture-ready") {{
-        notifyReady();
-    }}
-}});
-frame.addEventListener("load", () => {{
-    setTimeout(notifyReady, 120);
-}}, {{ once: true }});
-frame.src = {source};
-</script>"#
-    )
-}
-
-// Chromium's print compositor does not preserve -webkit-cross-fade
-// opacity or background blend composition. Keep ordinary pages vector;
-// capture affected slide artwork with the same screen compositor as PNG.
 use desegnos_core::layered_print_paint;
 
 pub(super) fn deck_needs_layered_print(project:&Project,plan:&ExportPlan)->bool{
@@ -228,11 +191,6 @@ addEventListener("load",()=>parent.postMessage("capture-ready","*"));
 </script>"#)
 }
 
-// Chromium omits the propagated canvas background when printing an
-// opaque-origin sandboxed iframe. A trusted parent can paint the missing
-// *solid* canvas colour behind the frame without loosening its sandbox or
-// changing the vector content/text. Resolve the winning colour using the
-// actual browser inside that same sandbox, rather than guessing CSS cascade.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 struct PdfCanvasColor([f64; 4]);
 
@@ -263,18 +221,19 @@ struct PdfDeckReady {
     missing_raster: Vec<usize>,
 }
 
-// Install only in the transient capture document. Register before authored
-// scripts run where possible, remove the tag immediately, and report after
-// load/fonts/paint. Numeric RGB/alpha is the positive safe proof; root/body
-// images (including gradients), unusual containment or unknown colour spaces
-// must use the exact screen raster, not an incorrectly positioned gradient.
 fn with_pdf_canvas_color_report(html: &str, token: &str) -> String {
     let token = json!(token);
     let script = format!(r#"<script>
 (() => {{
     const tag = document.currentScript;
     if (tag) tag.remove();
-    const send = color => parent.postMessage({{kind:"desegnos-pdf-canvas-color",token:{token},color}}, "*");
+    const send = color => {{
+        let scheme = "";
+        let prefersDark = false;
+        try {{ scheme = (getComputedStyle(document.documentElement).colorScheme || "").trim(); }} catch {{}}
+        try {{ prefersDark = !!matchMedia("(prefers-color-scheme: dark)").matches; }} catch {{}}
+        parent.postMessage({{kind:"desegnos-pdf-canvas-color",token:{token},color,scheme,prefersDark}}, "*");
+    }};
     const parseColor = value => {{
         if (value === "transparent") return [0,0,0,0];
         const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d*\.?\d+))?\s*\)$/.exec(value);
@@ -327,8 +286,6 @@ fn with_pdf_canvas_color_report(html: &str, token: &str) -> String {
     else addEventListener("load", ready, {{once:true}});
 }})();
 </script>"#);
-    // CanvasDocument is compiled HTML. Prefer its head so registering the
-    // listener does not change the body child list (even transiently).
     let lower = html.to_ascii_lowercase();
     if let Some(head) = lower.find("<head>") {
         let pos = head + "<head>".len();
@@ -344,9 +301,6 @@ fn with_pdf_canvas_color_report(html: &str, token: &str) -> String {
     }
 }
 
-// The underlay is sampled in screen media. Explicit media-type changes
-// can alter propagation or foreground paint when CEF switches to print;
-// preserve those pages as their screen pixels instead. Include linked CSS.
 fn has_print_sensitive_css(document: &CanvasDocument) -> bool {
     fn media_type(source: &str) -> bool {
         let lower = source.to_ascii_lowercase();
@@ -385,15 +339,25 @@ frame.src = {route};
 </script>"#)
 }
 
-// Vector slides report again from the actual deck frame. This protects a
-// dynamic document that computed a different colour during preflight: do not
-// print a silent stale underlay. Raster slides already include the artwork.
+fn has_prefers_color_scheme_css(document: &CanvasDocument) -> bool {
+    fn uses_pref(source: &str) -> bool {
+        let lower = source.to_ascii_lowercase();
+        lower.contains("prefers-color-scheme") || lower.contains("light-dark(")
+    }
+    uses_pref(&document.html)
+        || uses_pref(&document.css)
+        || document.assets.iter().any(|(name, bytes)| {
+            name.to_ascii_lowercase().ends_with(".css")
+                && std::str::from_utf8(bytes.as_slice()).is_ok_and(uses_pref)
+        })
+}
+
 struct StagedPdfSlide {
     url: String,
     size: (u32, u32),
+    dark: bool,
+    uses_prefers_color_scheme: bool,
     backdrop_token: Option<String>,
-    // Preserve the original uninstrumented document only until printing.
-    // Assets remain Arc-shared with the capture source.
     vector_source: Option<(CanvasDocument, CaptureTarget)>,
 }
 
@@ -404,6 +368,7 @@ fn deck_host_html(slides: &[StagedPdfSlide], token: &str) -> String {
     );
     let mut frames = String::new();
     let mut tokens = Vec::with_capacity(slides.len());
+    let mut expected_prefers_dark = Vec::with_capacity(slides.len());
     for (idx, slide) in slides.iter().enumerate() {
         let (w, h) = slide.size;
         let w_pt = f64::from(w) * 0.75;
@@ -414,12 +379,15 @@ fn deck_host_html(slides: &[StagedPdfSlide], token: &str) -> String {
             "<div class=\"slide\" style=\"page:slide{idx};width:{w}px;height:{h}px\"><iframe sandbox=\"allow-scripts\" data-src=\"{escaped_url}\" title=\"Slide {idx}\"></iframe></div>"
         ));
         tokens.push(slide.backdrop_token.as_deref());
+        expected_prefers_dark.push(slide.uses_prefers_color_scheme.then_some(slide.dark));
     }
     let tokens = json!(tokens);
+    let expected_prefers_dark = json!(expected_prefers_dark);
     format!(
         r#"<!doctype html><meta charset="utf-8"><style>{page_rules}</style>{frames}<script>
 const frames = Array.from(document.querySelectorAll("iframe"));
 const tokens = {tokens};
+const expectedPrefersDark = {expected_prefers_dark};
 const ready = new Set();
 const unsupported = new Set();
 let sent = false;
@@ -446,6 +414,15 @@ function rgb(value) {{
         || typeof value[3] !== "number" || !Number.isFinite(value[3]) || value[3] < 0 || value[3] > 1) return null;
     return "rgba(" + value.join(",") + ")";
 }}
+function sanitizeScheme(raw) {{
+    if (typeof raw !== "string") return null;
+    const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length || tokens.length > 3) return null;
+    if (!tokens.every(t => t === "normal" || t === "light" || t === "dark" || t === "only")) return null;
+    if (tokens.includes("normal")) return tokens.length === 1 ? "light" : null;
+    if (tokens.includes("only") && !tokens.includes("light") && !tokens.includes("dark")) return null;
+    return tokens.join(" ");
+}}
 addEventListener("message", event => {{
     if (sent) return;
     const idx = frames.findIndex(f => f.contentWindow === event.source);
@@ -455,6 +432,18 @@ addEventListener("message", event => {{
         return;
     }}
     if (event.data?.kind !== "desegnos-pdf-canvas-color" || event.data.token !== tokens[idx]) return;
+    const matched = sanitizeScheme(event.data.scheme);
+    const wantDark = expectedPrefersDark[idx];
+    const schemeForcesConflict = wantDark !== null && (
+        (matched === "dark" || matched === "only dark") && !wantDark
+        || (matched === "light" || matched === "only light") && wantDark
+    );
+    if (wantDark !== null && (event.data.prefersDark !== wantDark || schemeForcesConflict)) {{
+        unsupported.add(idx + 1);
+        mark(idx);
+        return;
+    }}
+    if (matched) frames[idx].style.colorScheme = matched;
     const color = rgb(event.data.color);
     if (color === null) unsupported.add(idx + 1);
     else frames[idx].parentElement.style.backgroundColor = color;
@@ -516,6 +505,7 @@ fn plan_page(page: &Page) -> Result<CaptureTarget, String> {
         size,
         scale: 1,
         hide_tagged: false,
+        dark: page.color_scheme() == "dark",
     })
 }
 
@@ -601,6 +591,7 @@ pub(super) fn render(
                                     size: scaled_size,
                                     scale,
                                     hide_tagged: false,
+                                    dark: target.dark,
                                 },
                             ));
                         }
@@ -637,13 +628,314 @@ pub(super) fn render(
     (files, warnings)
 }
 
+fn write_worker_asset(
+    root: &std::path::Path,
+    manifest: &mut Map<String, Value>,
+    mount_path: &str,
+    rel_file: &str,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<(), String> {
+    let disk_path = root.join(rel_file);
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create capture folder: {e}"))?;
+    }
+    fs::write(&disk_path, bytes).map_err(|e| format!("Could not write capture asset: {e}"))?;
+    manifest.insert(
+        mount_path.to_owned(),
+        json!({ "file": rel_file, "mime": mime }),
+    );
+    Ok(())
+}
+
+pub(crate) fn presenter_notes_manifest(
+    root: &std::path::Path,
+    html: &str,
+) -> Result<(String, Map<String, Value>), String> {
+    let route_url = format!("{}/notes.html", CanvasDocument::ORIGIN);
+    let mut manifest = Map::new();
+    write_worker_asset(
+        root,
+        &mut manifest,
+        "/notes.html",
+        "notes.html",
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+    )?;
+    Ok((route_url, manifest))
+}
+
+pub(crate) fn capture_website_import_cef(
+    view: &crate::website_import::WebsiteImportView,
+    selected_routes: Option<&[String]>,
+) -> Result<(Vec<desegnos_core::WebCapture>, Vec<String>), String> {
+    let pages: Vec<Value> = view
+        .pages
+        .iter()
+        .filter(|page| {
+            selected_routes.is_none_or(|routes| {
+                routes
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&page.route))
+            })
+        })
+        .take(desegnos_core::limits::MAX_IMPORT_PAGES)
+        .filter_map(|page| serde_json::to_value(page).ok())
+        .collect();
+    if pages.is_empty() {
+        return Err("Select at least one page to import.".into());
+    }
+    let without_query = view
+        .extractor_url
+        .split(['?', '#'])
+        .next()
+        .ok_or("The website import server address is invalid.")?;
+    let slash = without_query
+        .rfind('/')
+        .ok_or("The website import server address is invalid.")?;
+    let site_base = &without_query[..=slash];
+    if !site_base.starts_with("http://127.0.0.1:") && !site_base.starts_with("http://localhost:") {
+        return Err("Website import capture only allows local loopback origins.".into());
+    }
+    let token = Uuid::new_v4().to_string();
+    let source_json = serde_json::to_value(view).map_err(|e| e.to_string())?;
+    let config = json!({
+        "token": token,
+        "source": source_json,
+        "pages": pages,
+    })
+    .to_string()
+    .replace('<', "\\u003c");
+    let mut session = CefCaptureSession::start_preview((1440, 900), site_base)?;
+    let host_url = format!("{site_base}__desegnos_import.html");
+    session.send(json!({
+        "cmd": "load",
+        "url": host_url,
+        "width": 1440,
+        "height": 900,
+        "scale": 1.0,
+    }))?;
+    let mut started = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Website import capture timed out.".into());
+        }
+        match session.events.recv_timeout(remaining) {
+            Ok(WorkerEvent::Ipc(body)) => {
+                let Ok(value) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                if value["event"] == "import-host-ready" && !started {
+                    started = true;
+                    session.send(json!({
+                        "cmd": "script",
+                        "source": format!("window.startImport({config})"),
+                    }))?;
+                    continue;
+                }
+                if value["token"].as_str() != Some(token.as_str()) {
+                    continue;
+                }
+                if value["event"] == "import-captured" {
+                    let captures: Vec<desegnos_core::WebCapture> =
+                        serde_json::from_value(value["captures"].clone())
+                            .map_err(|e| format!("Invalid captured page data: {e}"))?;
+                    let warnings: Vec<String> = value["warnings"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Ok((captures, warnings));
+                }
+            }
+            Ok(WorkerEvent::Error(e)) => return Err(format!("Website import failed: {e}")),
+            Ok(WorkerEvent::Closed) | Err(_) => {
+                return Err("The browser closed before finishing website import.".into());
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+pub(crate) fn decode_avif_to_png_cef(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.is_empty()
+        || bytes.len() > desegnos_core::limits::MAX_WEBSITE_FILE_BYTES
+        || !desegnos_core::limits::is_valid_avif_bytes(bytes)
+    {
+        return Err("An AVIF image is invalid or exceeds the import size limit.".into());
+    }
+    let size = (32u32, 32u32);
+    let mut session = CefCaptureSession::start(size)?;
+    session.set_dark(false)?;
+    let token = Uuid::new_v4().to_string();
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><script>\
+        const img = new Image();\
+        img.onload = () => {{\
+          try {{\
+            const w = img.naturalWidth, h = img.naturalHeight;\
+            if (!w || !h || w > {max_edge} || h > {max_edge} || w * h > {max_px}) {{\
+              window.ipc.postMessage('{token}:err:AVIF image dimensions exceed limit.');\
+              return;\
+            }}\
+            const c = document.createElement('canvas');\
+            c.width = w; c.height = h;\
+            const ctx = c.getContext('2d');\
+            ctx.drawImage(img, 0, 0, w, h);\
+            window.ipc.postMessage('{token}:ok:' + c.toDataURL('image/png'));\
+          }} catch (e) {{\
+            window.ipc.postMessage('{token}:err:' + String(e));\
+          }}\
+        }};\
+        img.onerror = () => window.ipc.postMessage('{token}:err:AVIF image could not be decoded.');\
+        img.src = '/asset.avif';\
+        </script></body></html>",
+        max_edge = desegnos_core::limits::MAX_RENDER_EDGE,
+        max_px = desegnos_core::limits::MAX_IMAGE_PIXELS,
+    );
+    let mut manifest = Map::new();
+    write_worker_asset(
+        &session.root,
+        &mut manifest,
+        "/__editor_canvas__",
+        "decode.html",
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+    )?;
+    write_worker_asset(
+        &session.root,
+        &mut manifest,
+        "/asset.avif",
+        "asset.avif",
+        bytes,
+        "image/avif",
+    )?;
+    session.send(json!({ "cmd": "files", "files": manifest }))?;
+    session.generation += 1;
+    let generation = session.generation;
+    let route_url = format!("{}/__editor_canvas__", CanvasDocument::ORIGIN);
+    session.send(json!({
+        "cmd": "load",
+        "url": route_url,
+        "width": size.0,
+        "height": size.1,
+        "scale": 1.0,
+        "dark": false,
+        "generation": generation,
+    }))?;
+    let ok_prefix = format!("{token}:ok:");
+    let err_prefix = format!("{token}:err:");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("AVIF image decode timed out.".into());
+        }
+        match session.events.recv_timeout(remaining) {
+            Ok(WorkerEvent::Ipc(body)) => {
+                if let Some(uri) = body.strip_prefix(&ok_prefix) {
+                    let (_, png) = desegnos_core::limits::decode_image_data_uri(uri)
+                        .map_err(|e| e.0)?;
+                    return Ok(png);
+                }
+                if let Some(err) = body.strip_prefix(&err_prefix) {
+                    return Err(err.to_owned());
+                }
+            }
+            Ok(WorkerEvent::Error(e)) => return Err(e),
+            Ok(WorkerEvent::Closed) | Err(_) => {
+                return Err("The browser closed before finishing AVIF decode.".into());
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+pub(crate) fn print_html_to_pdf_cef(html: &str) -> Result<Vec<u8>, String> {
+    let size = (816u32, 1056u32);
+    let mut session = CefCaptureSession::start(size)?;
+    session.set_dark(false)?;
+    let (route_url, manifest) = presenter_notes_manifest(&session.root, html)?;
+    session.send(json!({ "cmd": "files", "files": manifest }))?;
+    session.generation += 1;
+    let generation = session.generation;
+    session.send(json!({
+        "cmd": "load",
+        "url": route_url,
+        "width": size.0,
+        "height": size.1,
+        "scale": 1.0,
+        "dark": false,
+        "generation": generation,
+    }))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Presenter notes page did not finish loading.".into());
+        }
+        match session.events.recv_timeout(remaining) {
+            Ok(WorkerEvent::LoadEnd(url)) if url == route_url => break,
+            Ok(WorkerEvent::Error(e)) => return Err(e),
+            Ok(WorkerEvent::Closed) | Err(_) => {
+                return Err("The browser closed before presenter notes loaded.".into());
+            }
+            Ok(_) => {}
+        }
+    }
+    let pdf_id = Uuid::new_v4().to_string();
+    let pdf_path = session.root.join(format!("notes-{pdf_id}.pdf"));
+    session.send(json!({
+        "cmd": "print_pdf",
+        "id": pdf_id,
+        "path": pdf_path,
+        "width": 8.5,
+        "height": 11.0,
+        "preferCssPageSize": true,
+    }))?;
+    let deadline = Instant::now() + TIMEOUT * 2;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Presenter notes PDF export timed out.".into());
+        }
+        match session.events.recv_timeout(remaining) {
+            Ok(WorkerEvent::Pdf { id, ok, path }) if id == pdf_id => {
+                if !ok {
+                    return Err("CEF PrintToPDF failed for presenter notes.".into());
+                }
+                let target = if path.is_empty() {
+                    pdf_path
+                } else {
+                    PathBuf::from(path)
+                };
+                return fs::read(&target)
+                    .map_err(|e| format!("Could not read generated presenter notes PDF: {e}"));
+            }
+            Ok(WorkerEvent::Error(e)) => return Err(e),
+            Ok(WorkerEvent::Closed) | Err(_) => {
+                return Err("The browser closed before finishing presenter notes PDF.".into());
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
 pub(crate) fn capture_dom_vector_svg(
     document: &CanvasDocument,
     path: &str,
     size: (u32, u32),
     fallback_bg: &str,
+    dark: bool,
 ) -> Result<Vec<u8>, String> {
     let mut session = CefCaptureSession::start(size)?;
+    session.set_dark(dark)?;
     let raw_json = session.eval_isolated_page(
         document,
         path,
@@ -668,6 +960,7 @@ pub(super) async fn preview(
     tokio::task::spawn_blocking(move || {
         let page = prepare_editor_layout(&project, page_id, size_id)?;
         let mut session = CefCaptureSession::start(page.size)?;
+        session.set_dark(page.dark)?;
         session.capture_png_page(page.document, &page.path, page.size, page.scale)
     })
     .await
@@ -689,9 +982,6 @@ pub(super) async fn preview_geometry(
     .map_err(|error| format!("The browser capture stopped: {error}"))?
 }
 
-/// Measure the selected layer's resting CSS query-container ancestors in a
-/// private CEF page. The values are geometry only; CascadeLens resolves the
-/// actual declarations (not transient animated computed styles).
 pub(super) async fn preview_layer_containers(
     project: Project,
     page_id: Uuid,
@@ -735,9 +1025,6 @@ fn parse_container_geometry(raw: &str) -> Result<LayerContainers, String> {
     Ok(geometry)
 }
 
-/// Read the rendered visible layer boxes and all of their query-container chains
-/// from one isolated CEF page, after animations and transitions have settled.
-/// Shared ancestors are measured once. No computed animated CSS values escape.
 pub(super) async fn preview_canvas_state(
     project: Project, page_id: Uuid, size_id: Uuid, measure_containers: bool,
 ) -> Result<(PlacementGeometry, LayerContainers), String> {
@@ -802,19 +1089,16 @@ fn prepare_editor_layout(
         path: desegnos_core::page_file(page).to_lowercase(),
         size,
         scale: 1,
+        dark: page.color_scheme() == "dark",
     })
 }
 
-/// Render the selected document subtree without rebuilding it as a model
-/// Element. The loaded page is a private capture, never the live editor DOM.
 pub fn document_selection_png(
     project: &Project, page_id: Uuid, size_id: Uuid, layer: Uuid, scale: u8,
 ) -> Result<Vec<u8>,String> {
     document_selection_capture(project,page_id,size_id,layer,scale,false).map(|result|result.0)
 }
 
-/// Standalone editable vector for supported SVG selections; callers receive
-/// explicit raster provenance for all other document paint.
 pub fn document_selection_svg(
     project: &Project, page_id: Uuid, size_id: Uuid, layer: Uuid, scale: u8,
 ) -> Result<(Vec<u8>,bool),String> {
@@ -909,8 +1193,6 @@ fn document_selection_capture(
         SelectionBounds::Error { error } => return Err(error),
         SelectionBounds::Rect { rect,svg } => (rect,svg),
     };
-    // Request a fresh compositor copy after isolation instead of accepting
-    // a dimension-matching OSR paint that may still show the old neighbors.
     let frame=session.selection_surface_rgba(pixels)?;
     let (png,[left,top,width,height])=crop_selection_rgba_with_bounds(&frame,pixels,rect,scale)?;
     let factor=f64::from(scale);
@@ -918,8 +1200,6 @@ fn document_selection_capture(
     Ok((png,vector))
 }
 
-/// Preserve the browser paint when a selection cannot be serialized as
-/// editable vector markup. UI callers must label this as raster-backed SVG.
 pub fn document_selection_raster_svg(
     project: &Project, page_id: Uuid, size_id: Uuid, layer: Uuid, scale: u8,
 ) -> Result<Vec<u8>,String> {
@@ -929,6 +1209,7 @@ pub fn document_selection_raster_svg(
     Ok(crate::browser_capture::wrap_png_as_svg(&png,width,height))
 }
 
+#[cfg(test)]
 fn crop_selection_rgba(frame:&[u8],pixels:(u32,u32),rect:Rect,scale:u32) -> Result<Vec<u8>,String> {
     crop_selection_rgba_with_bounds(frame,pixels,rect,scale).map(|v|v.0)
 }
@@ -964,8 +1245,6 @@ fn crop_selection_rgba_with_bounds(frame:&[u8],pixels:(u32,u32),rect:Rect,scale:
         let start=(y as usize)*row+(min_x as usize)*4;
         output.extend_from_slice(&frame[start..start+(w as usize)*4]);
     }
-    // PNG screenshots already carry straight RGBA, unlike CEF OnPaint's
-    // premultiplied BGRA buffer. Do not unpremultiply a second time.
     let mut png=Vec::new();
     PngEncoder::new(&mut png).write_image(&output,w,h,ColorType::Rgba8.into())
         .map_err(|e|format!("Could not encode selection PNG: {e}"))?;
@@ -1014,8 +1293,11 @@ fn capture_batch(
     (results,warnings)
 }
 
-fn cef_worker_executable() -> Option<PathBuf> {
+pub(crate) fn cef_worker_executable() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("DESEGNOS_CEF_WORKER") {
+        if explicit == "none" {
+            return None;
+        }
         let path = PathBuf::from(explicit);
         if path.is_file() {
             return Some(path);
@@ -1048,7 +1330,6 @@ enum WorkerEvent {
     Pdf { id: String, ok: bool, path: String },
     Snapshot { id: String, ok: bool, error: String },
     Eval { id: String, ok: bool, value: String, error: String },
-    Paint { width: u32, height: u32, bgra: Vec<u8> },
     Error(String),
     Closed,
 }
@@ -1060,12 +1341,6 @@ struct WorkerHeader {
     message: String,
     #[serde(default)]
     bytes: usize,
-    #[serde(default)]
-    width: usize,
-    #[serde(default)]
-    height: usize,
-    #[serde(default)]
-    rects: Vec<[usize; 4]>,
 }
 
 fn read_header(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
@@ -1112,7 +1387,6 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<WorkerEvent
         .name("desegnos-cef-capture-read".into())
         .spawn(move || {
             let mut reader = BufReader::with_capacity(256 * 1024, stdout);
-            let mut current_frame: Option<(usize, usize, Vec<u8>)> = None;
             while let Ok(Some(line)) = read_header(&mut reader) {
                 let Ok(header) = serde_json::from_str::<WorkerHeader>(&line) else {
                     let _ = tx.send(WorkerEvent::Error("Invalid CEF worker header".into()));
@@ -1181,61 +1455,10 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<WorkerEvent
                             let _ = tx.send(WorkerEvent::Error("CEF paint frame exceeded limit".into()));
                             break;
                         }
-                        let mut bytes = vec![0u8; header.bytes];
-                        if reader.read_exact(&mut bytes).is_err() {
-                            break;
-                        }
-                        let expected_full = header.width.saturating_mul(header.height).saturating_mul(4);
-                        if expected_full == 0 || expected_full > MAX_PAINT_BYTES {
-                            continue;
-                        }
-                        if header.rects.as_slice() == [[0, 0, header.width, header.height]]
-                            && bytes.len() == expected_full
-                        {
-                            current_frame = Some((header.width, header.height, bytes.clone()));
-                            let _ = tx.send(WorkerEvent::Paint {
-                                width: header.width as u32,
-                                height: header.height as u32,
-                                bgra: bytes,
-                            });
-                        } else {
-                            let (fw, fh, canvas) = match current_frame {
-                                Some((fw, fh, ref mut c))
-                                    if fw == header.width && fh == header.height =>
-                                {
-                                    (fw, fh, c)
-                                }
-                                _ => {
-                                    current_frame =
-                                        Some((header.width, header.height, vec![0u8; expected_full]));
-                                    let Some((fw, fh, ref mut c)) = current_frame else {
-                                        unreachable!()
-                                    };
-                                    (fw, fh, c)
-                                }
-                            };
-                            let mut offset = 0usize;
-                            for [rx, ry, rw, rh] in header.rects {
-                                let row_bytes = rw.saturating_mul(4);
-                                let rect_bytes = row_bytes.saturating_mul(rh);
-                                if offset + rect_bytes > bytes.len() {
-                                    break;
-                                }
-                                for y in 0..rh {
-                                    let src = offset + y * row_bytes;
-                                    let dst = ((ry + y) * fw + rx) * 4;
-                                    if dst + row_bytes <= canvas.len() {
-                                        canvas[dst..dst + row_bytes]
-                                            .copy_from_slice(&bytes[src..src + row_bytes]);
-                                    }
-                                }
-                                offset += rect_bytes;
-                            }
-                            let _ = tx.send(WorkerEvent::Paint {
-                                width: fw as u32,
-                                height: fh as u32,
-                                bgra: canvas.clone(),
-                            });
+                        let mut limited = (&mut reader).take(header.bytes as u64);
+                        match std::io::copy(&mut limited, &mut std::io::sink()) {
+                            Ok(copied) if copied == header.bytes as u64 => {}
+                            _ => break,
                         }
                     }
                     _ => {}
@@ -1246,12 +1469,587 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<WorkerEvent
         .ok();
 }
 
+static WARM_CEF_POOL: OnceLock<Mutex<Option<CefCaptureSession>>> = OnceLock::new();
+
+pub(super) fn shutdown_warm_cef_pool() {
+    if let Some(pool) = WARM_CEF_POOL.get()
+        && let Ok(mut guard) = pool.lock()
+    {
+        let _ = guard.take();
+    }
+}
+
+fn with_warm_cef_session<T>(
+    initial_size: (u32, u32),
+    mut f: impl FnMut(&mut CefCaptureSession) -> Result<T, String>,
+) -> Result<T, String> {
+    let pool = WARM_CEF_POOL.get_or_init(|| Mutex::new(None));
+    let mut guard = pool
+        .lock()
+        .map_err(|_| "CEF verification session lock poisoned.".to_owned())?;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            match CefCaptureSession::start(initial_size) {
+                Ok(session) => *guard = Some(session),
+                Err(err) => {
+                    if attempt == 1 {
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+        }
+        let result = f(guard.as_mut().expect("warm CEF session"));
+        match result {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                *guard = None;
+                if attempt == 1 {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("CEF verification session failed.".into())
+}
+
+#[derive(Deserialize)]
+struct BrowserLockedNodeSnap {
+    r: [f64; 4],
+    s: BTreeMap<String, String>,
+    b: BTreeMap<String, String>,
+    a: BTreeMap<String, String>,
+    #[serde(default)]
+    d: Vec<BrowserLockedDescSnap>,
+}
+
+#[derive(Deserialize)]
+struct BrowserLockedDescSnap {
+    r: [f64; 4],
+    s: BTreeMap<String, String>,
+}
+
+fn locked_probe_js(ids: &[Uuid]) -> String {
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    format!(
+        r#"(async (ids) => {{
+            await document.fonts.ready;
+            for (const a of document.getAnimations()) {{
+                if (a.playState === 'running') {{ try {{ a.pause(); a.currentTime = 0; }} catch (_) {{}} }}
+            }}
+            const props = [
+                'backgroundColor','backgroundImage','color','opacity','filter','backdropFilter',
+                'transform','rotate','scale','translate','clipPath','visibility','display',
+                'fontFamily','fontSize','fontWeight','fontStyle','lineHeight','letterSpacing',
+                'borderTopColor','borderTopWidth','borderTopStyle','borderRightColor','borderRightWidth',
+                'borderBottomColor','borderBottomWidth','borderLeftColor','borderLeftWidth',
+                'borderRadius','outlineColor','outlineWidth','boxShadow','mixBlendMode','fill','stroke'
+            ];
+            const pprops = ['content','backgroundColor','backgroundImage','color','opacity','transform','width','height'];
+            const readStyle = (cs, list) => {{
+                const o = {{}};
+                for (const p of list) o[p] = cs[p] || '';
+                return o;
+            }};
+            const out = {{}};
+            for (const id of ids) {{
+                const el = document.querySelector(`[data-d="${{id}}"],[data-desegnos-id="${{id}}"]`);
+                if (!el) {{ out[id] = null; continue; }}
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                const pb = getComputedStyle(el, '::before');
+                const pa = getComputedStyle(el, '::after');
+                const desc = [];
+                let count = 0;
+                for (const child of el.querySelectorAll('*')) {{
+                    if (child.hasAttribute('data-d') || child.hasAttribute('data-desegnos-id')) continue;
+                    if (++count > 32) break;
+                    const cr = child.getBoundingClientRect();
+                    desc.push({{ r: [cr.x, cr.y, cr.width, cr.height], s: readStyle(getComputedStyle(child), props) }});
+                }}
+                out[id] = {{
+                    r: [r.x, r.y, r.width, r.height],
+                    s: readStyle(cs, props),
+                    b: readStyle(pb, pprops),
+                    a: readStyle(pa, pprops),
+                    d: desc
+                }};
+            }}
+            return JSON.stringify(out);
+        }})({})"#,
+        json!(id_strings)
+    )
+}
+
+fn rects_match(a: [f64; 4], b: [f64; 4]) -> bool {
+    (0..4).all(|i| (a[i] - b[i]).abs() <= 0.5)
+}
+
+fn locked_snaps_equal(
+    before: &BTreeMap<String, Option<BrowserLockedNodeSnap>>,
+    after: &BTreeMap<String, Option<BrowserLockedNodeSnap>>,
+    ids: &[Uuid],
+) -> Result<(), String> {
+    for id in ids {
+        let key = id.to_string();
+        match (before.get(&key).and_then(|v| v.as_ref()), after.get(&key).and_then(|v| v.as_ref())) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("Unlock the affected layer before making an edit that removes or hides it.".into());
+            }
+            (Some(b), Some(a)) => {
+                if !rects_match(b.r, a.r) {
+                    return Err("Unlock the affected layer before making an edit that moves or resizes it.".into());
+                }
+                if b.s != a.s || b.b != a.b || b.a != a.a {
+                    return Err("Unlock the affected layer before making an edit that restyles it.".into());
+                }
+                if b.d.len() != a.d.len()
+                    || b.d.iter().zip(&a.d).any(|(bd, ad)| !rects_match(bd.r, ad.r) || bd.s != ad.s)
+                {
+                    return Err("Unlock the affected layer before making an edit that changes its contents.".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_locked_layers_in_browser(
+    before: &Project,
+    after: &Project,
+) -> Result<(), String> {
+    if cef_worker_executable().is_none() {
+        return Ok(());
+    }
+    let styles_changed = before.styles != after.styles;
+    let mut checks: Vec<(Uuid, Uuid, Vec<Uuid>, bool)> = Vec::new();
+    for b_page in &before.pages {
+        let Ok(a_page) = after.page(b_page.id) else { continue; };
+        for b_size in &b_page.sizes {
+            let Some(a_size) = a_page.size(b_size.id) else { continue; };
+            let (Some(b_code), Some(a_code)) = (b_size.document_source(), a_size.document_source()) else {
+                continue;
+            };
+            if !styles_changed && b_code == a_code {
+                continue;
+            }
+            let has_lock = b_code.html.contains("data-d-locked")
+                || b_code.html.contains("data-desegnos-editor-lock")
+                || b_code.private_layer_metadata().values().any(|m| m.locked == Some(true));
+            if !has_lock {
+                continue;
+            }
+            let (Ok(b_idx), Ok(a_idx)) = (b_code.layer_index(), a_code.layer_index()) else {
+                continue;
+            };
+            let locked_ids: Vec<Uuid> = b_idx
+                .document_order()
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    !b_idx.get(id).is_some_and(|e| e.virtual_group)
+                        && b_idx.locked_by_ancestry(id)
+                        && a_idx.locked_by_ancestry(id)
+                })
+                .collect();
+            if locked_ids.is_empty() {
+                continue;
+            }
+            let check_dark = b_code.css.to_ascii_lowercase().contains("prefers-color-scheme")
+                || a_code.css.to_ascii_lowercase().contains("prefers-color-scheme")
+                || !before.styles.tokens.dark_colours.is_empty()
+                || !after.styles.tokens.dark_colours.is_empty();
+            checks.push((b_page.id, b_size.id, locked_ids, check_dark));
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+    for (page_id, size_id, locked_ids, check_dark) in checks {
+        let b_page = prepare_editor_layout(before, page_id, size_id)?;
+        let a_page = prepare_editor_layout(after, page_id, size_id)?;
+        let js = locked_probe_js(&locked_ids);
+        let b_path = b_page.path.trim_start_matches('/').to_owned();
+        let a_path = a_page.path.trim_start_matches('/').to_owned();
+        let both_modes = check_dark || b_page.dark != a_page.dark;
+        let single_mode = [b_page.dark];
+        let modes: &[bool] = if both_modes { &[false, true] } else { &single_mode };
+        let result = with_warm_cef_session(b_page.size, |session| {
+            for &dark in modes {
+                session.set_dark(dark)?;
+                let b_raw = session.eval_isolated_page(&b_page.document, &b_path, b_page.size, &js)?;
+                let a_raw = session.eval_isolated_page(&a_page.document, &a_path, a_page.size, &js)?;
+                let b_snap: BTreeMap<String, Option<BrowserLockedNodeSnap>> =
+                    serde_json::from_str(&b_raw)
+                        .map_err(|_| "Could not parse browser lock verification snapshot.".to_owned())?;
+                let a_snap: BTreeMap<String, Option<BrowserLockedNodeSnap>> =
+                    serde_json::from_str(&a_raw)
+                        .map_err(|_| "Could not parse browser lock verification snapshot.".to_owned())?;
+                locked_snaps_equal(&b_snap, &a_snap, &locked_ids)?;
+            }
+            Ok(())
+        });
+        result?;
+    }
+    Ok(())
+}
+
+pub(crate) fn capture_layout_screenshot_and_geometry(
+    project: &Project,
+    page_id: Uuid,
+    size_id: Uuid,
+    dark: Option<bool>,
+) -> Result<(Vec<u8>, Value), String> {
+    let page = prepare_editor_layout(project, page_id, size_id)?;
+    let path = page.path.trim_start_matches('/').to_owned();
+    let use_dark = dark.unwrap_or(page.dark);
+    with_warm_cef_session(page.size, |session| {
+        session.set_dark(use_dark)?;
+        let route_url = session.load_isolated_page(&page.document, &path, page.size, 1.0)?;
+        let settle = "(async () => { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); return 'ok'; })()";
+        let _ = session.eval_loaded_page(&route_url, settle)?;
+        let png = session.snapshot_surface_png(page.size)?;
+        let source = format!(
+            "({})({}, {MAX_PLACEMENT_BOXES})",
+            include_str!("canvas_placement.js"),
+            json!(route_url),
+        );
+        let placement = session
+            .eval_loaded_page(&route_url, &source)
+            .ok()
+            .and_then(|raw| placement_geometry(&raw).ok());
+        let boxes: BTreeMap<String, Value> = placement
+            .map(|geom| {
+                geom.tracked
+                    .into_iter()
+                    .map(|(id, rect)| {
+                        (
+                            id.to_string(),
+                            json!({
+                                "x": rect.x,
+                                "y": rect.y,
+                                "width": rect.width,
+                                "height": rect.height,
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((
+            png,
+            json!({
+                "pageId": page_id,
+                "sizeId": size_id,
+                "width": page.size.0,
+                "height": page.size.1,
+                "dark": use_dark,
+                "layers": boxes,
+            }),
+        ))
+    })
+}
+
+const NORM_SNAPSHOT_HELPER_JS: &str = r#"
+const props = [
+    'backgroundColor','backgroundImage','backgroundPosition','backgroundSize',
+    'backgroundRepeat','backgroundOrigin','backgroundClip','backgroundAttachment',
+    'backgroundBlendMode','color','opacity','filter','backdropFilter',
+    'transform','rotate','scale','translate','clipPath','visibility','display',
+    'position','zIndex','boxSizing','paddingTop','paddingRight','paddingBottom','paddingLeft',
+    'marginTop','marginRight','marginBottom','marginLeft','fontFamily','fontSize',
+    'fontWeight','fontStyle','lineHeight','letterSpacing','textAlign',
+    'borderTopColor','borderTopWidth','borderTopStyle','borderRightColor','borderRightWidth',
+    'borderBottomColor','borderBottomWidth','borderLeftColor','borderLeftWidth',
+    'borderTopLeftRadius','borderTopRightRadius','borderBottomRightRadius','borderBottomLeftRadius',
+    'outlineColor','outlineWidth','outlineStyle','boxShadow','mixBlendMode','fill','stroke','strokeWidth'
+];
+const pprops = ['content','backgroundColor','backgroundImage','backgroundSize','backgroundClip','color','opacity','transform','width','height'];
+const readStyle = (cs, list) => {
+    const o = {};
+    for (const p of list) o[p] = cs[p] || '';
+    return o;
+};
+const snapElement = (el) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const pb = getComputedStyle(el, '::before');
+    const pa = getComputedStyle(el, '::after');
+    const desc = [];
+    let count = 0;
+    for (const child of el.querySelectorAll('*')) {
+        if (child.hasAttribute('data-d') || child.hasAttribute('data-desegnos-id')) continue;
+        if (++count > 32) break;
+        const cr = child.getBoundingClientRect();
+        desc.push({ r: [cr.x, cr.y, cr.width, cr.height], s: readStyle(getComputedStyle(child), props) });
+    }
+    return {
+        r: [r.x, r.y, r.width, r.height],
+        s: readStyle(cs, props),
+        b: readStyle(pb, pprops),
+        a: readStyle(pa, pprops),
+        d: desc
+    };
+};
+"#;
+
+fn norm_initial_probe_js(ids: &[Uuid]) -> String {
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    format!(
+        r#"(async (ids) => {{
+            if (!window.__desegnosNormGuardInstalled) {{
+                window.__desegnosNormGuardInstalled = true;
+                const prevent = e => {{ e.preventDefault(); }};
+                window.addEventListener('click', prevent, true);
+                window.addEventListener('auxclick', prevent, true);
+                window.addEventListener('submit', prevent, true);
+                const blockNativePicker = e => {{
+                    const t = e.target;
+                    if (t && t.closest && t.closest('select,input[type="color"],input[type="date"],input[type="datetime-local"],input[type="month"],input[type="week"],input[type="time"],input[type="file"]')) {{
+                        e.preventDefault();
+                    }}
+                }};
+                window.addEventListener('mousedown', blockNativePicker, true);
+                window.addEventListener('pointerdown', blockNativePicker, true);
+            }}
+            await document.fonts.ready;
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            for (const a of document.getAnimations()) {{
+                if (a.playState === 'running') {{ try {{ a.pause(); a.currentTime = 0; }} catch (_) {{}} }}
+            }}
+            if (document.activeElement && document.activeElement.blur) {{
+                try {{ document.activeElement.blur(); }} catch (_) {{}}
+            }}
+            try {{ window.scrollTo(0, 0); }} catch (_) {{}}
+            {NORM_SNAPSHOT_HELPER_JS}
+            const snaps = {{}};
+            for (const id of ids) {{
+                const el = document.querySelector(`[data-d="${{id}}"],[data-desegnos-id="${{id}}"]`);
+                snaps[id] = el ? snapElement(el) : null;
+            }}
+            return JSON.stringify(snaps);
+        }})({})"#,
+        json!(id_strings)
+    )
+}
+
+fn norm_parity_probe_after_input_js(ids: &[Uuid]) -> String {
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    format!(
+        r#"(async (ids) => {{
+            await new Promise(r => requestAnimationFrame(r));
+            {NORM_SNAPSHOT_HELPER_JS}
+            const out = {{}};
+            for (const id of ids) {{
+                const el = document.querySelector(`[data-d="${{id}}"],[data-desegnos-id="${{id}}"]`);
+                out[id] = el ? snapElement(el) : null;
+            }}
+            return JSON.stringify(out);
+        }})({})"#,
+        json!(id_strings)
+    )
+}
+
+fn norm_batch_focus_probe_js(ids: &[Uuid]) -> String {
+    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    format!(
+        r#"((ids) => {{
+            {NORM_SNAPSHOT_HELPER_JS}
+            const results = [];
+            for (const id of ids) {{
+                const el = document.querySelector(`[data-d="${{id}}"],[data-desegnos-id="${{id}}"]`);
+                if (!el) {{
+                    results.push([`focus:${{id}}`, {{ [id]: null }}]);
+                    continue;
+                }}
+                const target = el.matches('a,button,input,select,textarea,[tabindex]')
+                    ? el
+                    : (el.querySelector('a,button,input,select,textarea,[tabindex]') || el);
+                try {{ target.focus({{ preventScroll: true }}); }} catch (_) {{}}
+                results.push([`focus:${{id}}`, {{ [id]: snapElement(el) }}]);
+                if (document.activeElement && document.activeElement.blur) {{
+                    try {{ document.activeElement.blur(); }} catch (_) {{}}
+                }}
+            }}
+            return JSON.stringify(results);
+        }})({})"#,
+        json!(id_strings)
+    )
+}
+
+type NormStateSnap = (
+    BTreeMap<String, Option<BrowserLockedNodeSnap>>,
+    Vec<(String, BTreeMap<String, Option<BrowserLockedNodeSnap>>)>,
+);
+
+fn norm_snap_maps_equal(
+    before: &BTreeMap<String, Option<BrowserLockedNodeSnap>>,
+    after: &BTreeMap<String, Option<BrowserLockedNodeSnap>>,
+    ids: &[Uuid],
+) -> bool {
+    locked_snaps_equal(before, after, ids).is_ok()
+}
+
+fn capture_norm_states(
+    session: &mut CefCaptureSession,
+    doc: &CanvasDocument,
+    path: &str,
+    size: (u32, u32),
+    ids: &[Uuid],
+) -> Result<NormStateSnap, String> {
+    let css_lower = doc.css.to_ascii_lowercase();
+    let html_lower = doc.html.to_ascii_lowercase();
+    let has_hover = css_lower.contains(":hover") || html_lower.contains(":hover");
+    let has_active = css_lower.contains(":active") || html_lower.contains(":active");
+    let has_focus = css_lower.contains(":focus") || html_lower.contains(":focus");
+
+    let route_url = session.load_isolated_page(doc, path, size, 1.0)?;
+    session.send(json!({"cmd": "move", "x": -1, "y": -1, "modifiers": 0, "leave": true}))?;
+    let probe_initial = norm_initial_probe_js(ids);
+    let resting_raw = session.eval_loaded_page(&route_url, &probe_initial)?;
+    let resting: BTreeMap<String, Option<BrowserLockedNodeSnap>> =
+        serde_json::from_str(&resting_raw)
+            .map_err(|_| "Could not parse normalization resting snapshot.".to_owned())?;
+
+    let mut interactive = Vec::new();
+    let probe_ids: Vec<Uuid> = ids
+        .iter()
+        .copied()
+        .filter(|id| matches!(resting.get(&id.to_string()), Some(Some(_))))
+        .take(32)
+        .collect();
+
+    if (has_hover || has_active) && !probe_ids.is_empty() {
+        session.send(json!({"cmd": "focus", "focused": true}))?;
+        for &id in &probe_ids {
+            let key = id.to_string();
+            let Some(Some(node)) = resting.get(&key) else {
+                continue;
+            };
+            let [x, y, w, h] = node.r;
+            if w <= 0.5 || h <= 0.5 {
+                continue;
+            }
+            let cx = (x + w * 0.5).round() as i32;
+            let cy = (y + h * 0.5).round() as i32;
+            if cx < 0 || cy < 0 || (cx as u32) >= size.0 || (cy as u32) >= size.1 {
+                continue;
+            }
+            let single_probe = norm_parity_probe_after_input_js(&[id]);
+            session.send(json!({"cmd": "move", "x": cx, "y": cy, "modifiers": 0, "leave": false}))?;
+            if has_hover {
+                let hover_raw = session.eval_loaded_page(&route_url, &single_probe)?;
+                let hover_snap: BTreeMap<String, Option<BrowserLockedNodeSnap>> =
+                    serde_json::from_str(&hover_raw)
+                        .map_err(|_| "Could not parse normalization hover snapshot.".to_owned())?;
+                interactive.push((format!("hover:{key}"), hover_snap));
+            }
+            if has_active {
+                session.send(json!({"cmd": "button", "x": cx, "y": cy, "button": "left", "up": false, "count": 1, "modifiers": 0}))?;
+                let active_raw = session.eval_loaded_page(&route_url, &single_probe)?;
+                let active_snap: BTreeMap<String, Option<BrowserLockedNodeSnap>> =
+                    serde_json::from_str(&active_raw)
+                        .map_err(|_| "Could not parse normalization active snapshot.".to_owned())?;
+                interactive.push((format!("active:{key}"), active_snap));
+                session.send(json!({"cmd": "button", "x": cx, "y": cy, "button": "left", "up": true, "count": 1, "modifiers": 0}))?;
+            }
+            session.send(json!({"cmd": "move", "x": -1, "y": -1, "modifiers": 0, "leave": true}))?;
+        }
+    }
+
+    if has_focus && !probe_ids.is_empty() {
+        session.send(json!({"cmd": "focus", "focused": true}))?;
+        let focus_raw =
+            session.eval_loaded_page(&route_url, &norm_batch_focus_probe_js(&probe_ids))?;
+        let focus_snaps: Vec<(String, BTreeMap<String, Option<BrowserLockedNodeSnap>>)> =
+            serde_json::from_str(&focus_raw)
+                .map_err(|_| "Could not parse normalization focus snapshot.".to_owned())?;
+        interactive.extend(focus_snaps);
+    }
+
+    Ok((resting, interactive))
+}
+
+pub(super) fn verify_normalization_parity_in_browser(
+    project: &Project,
+    page_id: Uuid,
+    size_id: Uuid,
+    before_code: &desegnos_core::PageCode,
+    after_code: &desegnos_core::PageCode,
+    affected_ids: &[Uuid],
+) -> Result<bool, String> {
+    if affected_ids.is_empty() || cef_worker_executable().is_none() {
+        return Ok(true);
+    }
+    let before_proj = project
+        .apply(
+            project.revision,
+            desegnos_core::Command::SetLayoutCode {
+                page_id,
+                size_id,
+                code: before_code.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let after_proj = before_proj
+        .apply(
+            before_proj.revision,
+            desegnos_core::Command::SetLayoutCode {
+                page_id,
+                size_id,
+                code: after_code.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let b_page = prepare_editor_layout(&before_proj, page_id, size_id)?;
+    let a_page = prepare_editor_layout(&after_proj, page_id, size_id)?;
+    let b_path = b_page.path.trim_start_matches('/').to_owned();
+    let a_path = a_page.path.trim_start_matches('/').to_owned();
+    let check_dark = before_code.css.to_ascii_lowercase().contains("prefers-color-scheme")
+        || after_code.css.to_ascii_lowercase().contains("prefers-color-scheme")
+        || !project.styles.tokens.dark_colours.is_empty();
+    let both_modes = check_dark || b_page.dark != a_page.dark;
+    let single_mode = [b_page.dark];
+    let modes: &[bool] = if both_modes { &[false, true] } else { &single_mode };
+    with_warm_cef_session(b_page.size, |session| {
+        for &dark in modes {
+            session.set_dark(dark)?;
+            let (b_rest, b_inter) =
+                capture_norm_states(session, &b_page.document, &b_path, b_page.size, affected_ids)?;
+            let (a_rest, a_inter) =
+                capture_norm_states(session, &a_page.document, &a_path, a_page.size, affected_ids)?;
+            if !norm_snap_maps_equal(&b_rest, &a_rest, affected_ids) {
+                return Ok(false);
+            }
+            if b_inter.len() != a_inter.len() {
+                return Ok(false);
+            }
+            for ((bk, bs), (ak, as_snap)) in b_inter.iter().zip(&a_inter) {
+                if bk != ak {
+                    return Ok(false);
+                }
+                let check_ids: Vec<Uuid> = bk
+                    .split_once(':')
+                    .and_then(|(_, raw)| Uuid::parse_str(raw).ok())
+                    .into_iter()
+                    .collect();
+                if !norm_snap_maps_equal(bs, as_snap, &check_ids) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })
+}
+
 struct CefCaptureSession {
     child: Child,
     stdin: ChildStdin,
     events: mpsc::Receiver<WorkerEvent>,
     root: PathBuf,
     generation: i32,
+    dark: bool,
     staged_pdf_slides: Option<(Vec<StagedPdfSlide>, Map<String, Value>)>,
     rasterized_pdf_slides: Vec<usize>,
 }
@@ -1275,6 +2073,17 @@ impl Drop for CefCaptureSession {
 
 impl CefCaptureSession {
     fn start(initial_size: (u32, u32)) -> Result<Self, String> {
+        Self::start_with_preview(initial_size, None)
+    }
+
+    fn start_preview(initial_size: (u32, u32), preview_origin: &str) -> Result<Self, String> {
+        Self::start_with_preview(initial_size, Some(preview_origin))
+    }
+
+    fn start_with_preview(
+        initial_size: (u32, u32),
+        preview_origin: Option<&str>,
+    ) -> Result<Self, String> {
         validate_size(initial_size)?;
         let exe = cef_worker_executable().ok_or_else(|| {
             "The bundled CEF worker executable (desegnos-cef-worker) was not found.".to_owned()
@@ -1307,10 +2116,16 @@ impl CefCaptureSession {
         let (tx, events) = mpsc::channel();
         spawn_reader(stdout, tx);
 
-        let init = json!({
+        let csp = match preview_origin {
+            Some(origin) => format!(
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src {origin};"
+            ),
+            None => CanvasDocument::CSP.to_owned(),
+        };
+        let mut init = json!({
             "cmd": "init",
             "root": root,
-            "csp": CanvasDocument::CSP,
+            "csp": csp,
             "width": initial_size.0,
             "height": initial_size.1,
             "scale": 1.0,
@@ -1319,6 +2134,10 @@ impl CefCaptureSession {
             "noFence": true,
             "shm": false,
         });
+        if let Some(origin) = preview_origin {
+            init["previewOrigin"] = json!(origin);
+            init["previewToken"] = json!("");
+        }
         if writeln!(stdin, "{init}").and_then(|_| stdin.flush()).is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1332,11 +2151,20 @@ impl CefCaptureSession {
             events,
             root,
             generation: 0,
+            dark: false,
             staged_pdf_slides: None,
             rasterized_pdf_slides: Vec::new(),
         };
         session.wait_ready()?;
         Ok(session)
+    }
+
+    fn set_dark(&mut self, dark: bool) -> Result<(), String> {
+        if self.dark != dark {
+            self.send(json!({ "cmd": "appearance", "dark": dark }))?;
+            self.dark = dark;
+        }
+        Ok(())
     }
 
     fn send(&mut self, command: Value) -> Result<(), String> {
@@ -1371,16 +2199,7 @@ impl CefCaptureSession {
         bytes: &[u8],
         mime: &str,
     ) -> Result<(), String> {
-        let disk_path = self.root.join(rel_file);
-        if let Some(parent) = disk_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create capture folder: {e}"))?;
-        }
-        fs::write(&disk_path, bytes).map_err(|e| format!("Could not write capture asset: {e}"))?;
-        manifest.insert(
-            mount_path.to_owned(),
-            json!({ "file": rel_file, "mime": mime }),
-        );
-        Ok(())
+        write_worker_asset(&self.root, manifest, mount_path, rel_file, bytes, mime)
     }
 
     fn mount_document(
@@ -1449,28 +2268,6 @@ impl CefCaptureSession {
         Ok(())
     }
 
-    fn wait_ipc_ready(&mut self, token: &str) -> Result<(u32, u32), String> {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("load: The export page did not finish loading.".into());
-            }
-            match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Ipc(body)) => {
-                    if let Some(viewport) = parse_ready_message(&body, token) {
-                        return Ok(viewport);
-                    }
-                }
-                Ok(WorkerEvent::Error(e)) => return Err(format!("load: {e}")),
-                Ok(WorkerEvent::Closed) | Err(_) => {
-                    return Err("load: The browser closed before the page was ready.".into());
-                }
-                Ok(_) => {}
-            }
-        }
-    }
-
     fn pdf_backdrop(
         &mut self,
         document: &CanvasDocument,
@@ -1505,7 +2302,7 @@ impl CefCaptureSession {
         let generation = self.generation;
         self.send(json!({
             "cmd": "load", "url": EDITOR_URL, "width": width, "height": height,
-            "scale": 1.0, "generation": generation,
+            "scale": 1.0, "dark": self.dark, "generation": generation,
         }))?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -1536,62 +2333,26 @@ impl CefCaptureSession {
         scale: u32,
     ) -> Result<Vec<u8>, String> {
         validate_size((width, height))?;
-        let token = Uuid::new_v4().to_string();
-        let route_url = format!("{}/{path}", CanvasDocument::ORIGIN);
-        let host = host_html(&route_url, &token, (width, height), scale);
-
-        let mut manifest = Map::new();
-        self.mount_document(&mut manifest, "", path, &document)?;
-        self.write_asset(
-            &mut manifest,
-            "/__editor_canvas__",
-            "host.html",
-            host.as_bytes(),
-            "text/html; charset=utf-8",
+        let scale_factor = scale.max(1);
+        let logical = (
+            (width / scale_factor).max(1),
+            (height / scale_factor).max(1),
+        );
+        let clean_path = path.trim_start_matches('/');
+        let settle = "(async () => { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); return JSON.stringify([window.innerWidth, window.innerHeight]); })()";
+        let dims_raw = self.eval_isolated_page_scaled(
+            &document,
+            clean_path,
+            logical,
+            f64::from(scale_factor),
+            settle,
         )?;
-        self.send(json!({ "cmd": "files", "files": manifest }))?;
-
-        self.generation += 1;
-        let generation = self.generation;
-        self.send(json!({
-            "cmd": "load",
-            "url": EDITOR_URL,
-            "width": width,
-            "height": height,
-            "scale": 1.0,
-            "generation": generation,
-        }))?;
-
-        let reported = self.wait_ipc_ready(&token)?;
-        validate_viewport_allocation((width, height), (width as i32, height as i32), Some(reported))
+        let reported: (u32, u32) = serde_json::from_str(&dims_raw)
+            .map_err(|e| format!("resize: invalid viewport dimensions: {e}"))?;
+        validate_viewport_allocation(logical, (logical.0 as i32, logical.1 as i32), Some(reported))
             .map_err(|e| format!("resize: {e}"))?;
 
-        // Drain stale paints and request a fresh frame after ready.
-        while self.events.try_recv().is_ok() {}
-        self.send(json!({ "cmd": "invalidate" }))?;
-
-        let deadline = Instant::now() + TIMEOUT;
-        let mut bgra = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("snapshot: The browser snapshot timed out.".into());
-            }
-            match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Paint {
-                    width: pw,
-                    height: ph,
-                    bgra,
-                    ..
-                }) if pw == width && ph == height => break bgra,
-                Ok(WorkerEvent::Error(e)) => return Err(format!("snapshot: {e}")),
-                Ok(WorkerEvent::Closed) | Err(_) => {
-                    return Err("snapshot: The browser closed before painting.".into());
-                }
-                Ok(_) => {}
-            }
-        };
-
-        encode_bgra_png(&mut bgra, width, height)
+        self.snapshot_surface_png((width, height))
     }
 
     fn eval_isolated_page(
@@ -1601,10 +2362,10 @@ impl CefCaptureSession {
         self.eval_isolated_page_scaled(document,path,size,1.,source_fn)
     }
 
-    fn eval_isolated_page_scaled(
+    fn load_isolated_page(
         &mut self, document: &CanvasDocument, path: &str,
-        (width,height): (u32,u32), scale: f64, source_fn: &str,
-    ) -> Result<String,String> {
+        (width,height): (u32,u32), scale: f64,
+    ) -> Result<String, String> {
         validate_size((width, height))?;
         let clean_path = path.trim_start_matches('/');
         let route_url = format!("{}/{clean_path}", CanvasDocument::ORIGIN);
@@ -1621,6 +2382,7 @@ impl CefCaptureSession {
             "width": width,
             "height": height,
             "scale": scale,
+            "dark": self.dark,
             "generation": generation,
         }))?;
 
@@ -1631,7 +2393,7 @@ impl CefCaptureSession {
                 return Err("load: The export page did not finish loading.".into());
             }
             match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::LoadEnd(url)) if url == route_url => break,
+                Ok(WorkerEvent::LoadEnd(url)) if url == route_url => return Ok(route_url),
                 Ok(WorkerEvent::Error(e)) => return Err(format!("load: {e}")),
                 Ok(WorkerEvent::Closed) | Err(_) => {
                     return Err("load: The browser closed before the page was ready.".into());
@@ -1639,7 +2401,11 @@ impl CefCaptureSession {
                 Ok(_) => {}
             }
         }
+    }
 
+    fn eval_loaded_page(
+        &mut self, route_url: &str, source_fn: &str,
+    ) -> Result<String, String> {
         let eval_id = Uuid::new_v4().to_string();
         self.send(json!({
             "cmd": "measure_placement",
@@ -1679,32 +2445,77 @@ impl CefCaptureSession {
         }
     }
 
-    fn selection_surface_rgba(&mut self,pixels:(u32,u32)) -> Result<Vec<u8>,String> {
-        let id=Uuid::new_v4().to_string();
-        let name=format!("snapshot-{id}.png");
-        let path=self.root.join(&name);
-        self.send(json!({"cmd":"snapshot_png","id":id,"name":name}))?;
-        let deadline=Instant::now()+TIMEOUT*2;
+    fn eval_isolated_page_scaled(
+        &mut self, document: &CanvasDocument, path: &str,
+        (width,height): (u32,u32), scale: f64, source_fn: &str,
+    ) -> Result<String,String> {
+        let route_url = self.load_isolated_page(document, path, (width, height), scale)?;
+        self.eval_loaded_page(&route_url, source_fn)
+    }
+
+    fn snapshot_surface_png(&mut self, pixels: (u32, u32)) -> Result<Vec<u8>, String> {
+        let id = Uuid::new_v4().to_string();
+        let name = format!("snapshot-{id}.png");
+        let path = self.root.join(&name);
+        self.send(json!({"cmd": "snapshot_png", "id": id, "name": name}))?;
+        let deadline = Instant::now() + TIMEOUT * 2;
         loop {
-            let remaining=deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { return Err("The current selection snapshot timed out.".into()); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = fs::remove_file(&path);
+                return Err("snapshot: The compositor screenshot timed out.".into());
+            }
             match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Snapshot {id:got,ok,error}) if got==id => {
-                    if !ok { return Err(if error.is_empty() {"The browser could not capture the current selection.".into()}else{error}); }
-                    let info=fs::metadata(&path).map_err(|e|format!("Could not read the selection snapshot: {e}"))?;
-                    if info.len()>MAX_PAINT_BYTES as u64 { return Err("The selection screenshot exceeded the capture size limit.".into()); }
-                    let png=fs::read(&path).map_err(|e|format!("Could not read the selection screenshot: {e}"))?;
-                    let dims=image::ImageReader::with_format(std::io::Cursor::new(&png),image::ImageFormat::Png)
-                        .into_dimensions().map_err(|e|e.to_string())?;
-                    if dims!=pixels { return Err(format!("The compositor screenshot size {dims:?} did not match {pixels:?}.")); }
-                    let decoded=image::load_from_memory_with_format(&png,image::ImageFormat::Png).map_err(|e|e.to_string())?.to_rgba8();
-                    return Ok(decoded.into_raw());
+                Ok(WorkerEvent::Snapshot { id: got, ok, error }) if got == id => {
+                    if !ok {
+                        let _ = fs::remove_file(&path);
+                        return Err(if error.is_empty() {
+                            "snapshot: The browser could not capture the compositor surface.".into()
+                        } else {
+                            format!("snapshot: {error}")
+                        });
+                    }
+                    let info = fs::metadata(&path)
+                        .map_err(|e| format!("snapshot: Could not read compositor screenshot: {e}"))?;
+                    if info.len() > MAX_PAINT_BYTES as u64 {
+                        let _ = fs::remove_file(&path);
+                        return Err("snapshot: The compositor screenshot exceeded the capture size limit.".into());
+                    }
+                    let png = fs::read(&path)
+                        .map_err(|e| format!("snapshot: Could not read compositor screenshot: {e}"))?;
+                    let _ = fs::remove_file(&path);
+                    let dims = image::ImageReader::with_format(
+                        std::io::Cursor::new(&png),
+                        image::ImageFormat::Png,
+                    )
+                    .into_dimensions()
+                    .map_err(|e| format!("snapshot: Invalid PNG screenshot: {e}"))?;
+                    if dims != pixels {
+                        return Err(format!(
+                            "snapshot: The compositor screenshot size {dims:?} did not match {pixels:?}."
+                        ));
+                    }
+                    return Ok(png);
                 }
-                Ok(WorkerEvent::Error(error))=>return Err(error),
-                Ok(WorkerEvent::Closed)|Err(_)=>return Err("The browser closed before capturing the selection.".into()),
-                Ok(_)=>{}
+                Ok(WorkerEvent::Error(error)) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("snapshot: {error}"));
+                }
+                Ok(WorkerEvent::Closed) | Err(_) => {
+                    let _ = fs::remove_file(&path);
+                    return Err("snapshot: The browser closed before capturing the compositor surface.".into());
+                }
+                Ok(_) => {}
             }
         }
+    }
+
+    fn selection_surface_rgba(&mut self, pixels: (u32, u32)) -> Result<Vec<u8>, String> {
+        let png = self.snapshot_surface_png(pixels)?;
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?
+            .to_rgba8();
+        Ok(decoded.into_raw())
     }
 
     fn capture_placement_page(
@@ -1735,6 +2546,7 @@ impl CefCaptureSession {
     ) -> Result<(), String> {
         let prefix = format!("slide-{idx}");
         let (width, height) = target.size;
+        self.set_dark(target.dark)?;
         let png = self.capture_png_page(document, &target.path, target.size, 1)?;
         let image_mount = format!("/{prefix}/__composition.png");
         self.write_asset(manifest, &image_mount, &format!("{prefix}/__composition.png"), &png, "image/png")?;
@@ -1753,6 +2565,17 @@ impl CefCaptureSession {
         manifest: &mut Map<String, Value>,
     ) -> Result<PdfDeckReady, String> {
         let (width,height) = slides[0].size;
+        let deck_dark = if slides.iter().any(|slide| {
+            slide.backdrop_token.is_some() && !slide.dark && slide.uses_prefers_color_scheme
+        }) {
+            false
+        } else {
+            slides
+                .iter()
+                .find(|slide| slide.backdrop_token.is_some())
+                .map_or(slides[0].dark, |slide| slide.dark)
+        };
+        self.set_dark(deck_dark)?;
         let token = Uuid::new_v4().to_string();
         let host = deck_host_html(slides, &token);
         self.write_asset(manifest, "/__editor_canvas__", "deck.html", host.as_bytes(), "text/html; charset=utf-8")?;
@@ -1760,7 +2583,7 @@ impl CefCaptureSession {
         self.generation += 1;
         let generation = self.generation;
         self.send(json!({ "cmd": "load", "url": EDITOR_URL, "width": width, "height": height,
-            "scale": 1.0, "generation": generation }))?;
+            "scale": 1.0, "dark": deck_dark, "generation": generation }))?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1804,7 +2627,12 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
             target.path.trim_start_matches('/')
         );
         let token = Uuid::new_v4().to_string();
-        let vector_safe = if layered_print_paint(&document.html, &document.css) || has_print_sensitive_css(&document) {
+        self.set_dark(target.dark)?;
+        let uses_prefers_color_scheme = has_prefers_color_scheme_css(&document);
+        let vector_safe = if layered_print_paint(&document.html, &document.css)
+            || has_print_sensitive_css(&document)
+            || (target.dark && uses_prefers_color_scheme)
+        {
             false
         } else {
             self.pdf_backdrop(&document, target, &prefix, &token)?.is_some()
@@ -1824,7 +2652,14 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
             document.css.truncate(original_css_len);
             (Some(token), Some((document, target.clone())))
         };
-        slides.push(StagedPdfSlide { url, size: target.size, backdrop_token, vector_source });
+        slides.push(StagedPdfSlide {
+            url,
+            size: target.size,
+            dark: target.dark,
+            uses_prefers_color_scheme,
+            backdrop_token,
+            vector_source,
+        });
         self.staged_pdf_slides = Some((slides, manifest));
         Ok(())
     }
@@ -1837,9 +2672,6 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
             return Err("No slides were staged for PDF export.".into());
         };
         let (first_w, first_h) = first.size;
-        // If a dynamic slide loses its canvas proof after preflight, recover
-        // just that slide. Every retry removes at least one vector candidate,
-        // so even adversarial changes cannot create an unbounded retry loop.
         loop {
             let receipt = self.load_pdf_deck(&slides, &mut manifest)?;
             if !receipt.missing_raster.is_empty() {
@@ -1914,10 +2746,12 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
         document: CanvasDocument,
         target: &CaptureTarget,
     ) -> Result<Vec<u8>, String> {
+        self.set_dark(target.dark)?;
         self.capture_png_page(document, &target.path, target.size, target.scale)
     }
 }
 
+#[cfg(test)]
 fn encode_bgra_png(bgra: &mut [u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -1987,7 +2821,6 @@ mod tests {
 
     #[test]
     fn bgra_png_encoder_swaps_channels_cleanly() {
-        // 2x1 premultiplied BGRA: opaque red (B=0,G=0,R=255,A=255), 50%-alpha red (B=0,G=0,R=128,A=128)
         let mut bgra = vec![0, 0, 255, 255, 0, 0, 128, 128];
         let png = encode_bgra_png(&mut bgra, 2, 1).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -2088,6 +2921,7 @@ mod tests {
             size,
             scale: 1,
             hide_tagged: false,
+            dark: false,
         };
         let plan = CapturePlan {
             slides: Some((
@@ -2225,11 +3059,11 @@ mod tests {
             let scale=u32::from(scale);
             let at=|x,y|pixels.get_pixel(x*scale,y*scale).0;
             assert_eq!(pixels.dimensions(),(121*scale,72*scale));
-            assert_eq!(at(5,5),[17,149,187,255]); // painted inner anchor
-            assert_eq!(at(12,28),[173,51,138,255]); // inner member
-            assert_eq!(at(100,46),[39,160,96,255]); // outer member
-            assert_eq!(at(91,38),[255,255,255,255]); // child survives isolation
-            assert_eq!(at(60,27),[0,0,0,0]); // gap, not unrelated red cover
+            assert_eq!(at(5,5),[17,149,187,255]);
+            assert_eq!(at(12,28),[173,51,138,255]);
+            assert_eq!(at(100,46),[39,160,96,255]);
+            assert_eq!(at(91,38),[255,255,255,255]);
+            assert_eq!(at(60,27),[0,0,0,0]);
             assert!(!pixels.pixels().any(|pixel|pixel.0==[255,0,0,255]));
         }
         assert_eq!(project,original);
@@ -2305,9 +3139,6 @@ mod tests {
             let code=desegnos_core::set_document_stroke(&code,layer,720.,rect,desegnos_core::DocumentStrokeEdit::Start(start)).unwrap();
             let code=desegnos_core::set_document_stroke(&code,layer,720.,rect,desegnos_core::DocumentStrokeEdit::End(end)).unwrap();
             let mut reference=code.clone();
-            // Independent intended geometry: restrict author paint to the
-            // original direct child, and remove generated isolation CSS so
-            // nominal SVG marker attrs/transform are the actual reference.
             reference.css=format!("{}@layer author{{#art svg>path{{{paint}}}}}",raw.css);
             reference.html=strip_helper_styles(reference.html);
             project.pages[0].sizes[0].replace_file_code(Some(reference.into()));
@@ -2321,8 +3152,6 @@ mod tests {
             assert!(!raster,"protected markers stay editable SVG");
             let text=String::from_utf8(svg).unwrap();
             assert!(text.contains("context-stroke")&&text.contains("!important")&&text.contains("<marker"));
-            // Re-render the actual standalone vector, not an attribute/count
-            // assertion. Compare straight RGBA composited on white.
             let mut session=CefCaptureSession::start(actual.dimensions()).unwrap();
             let standalone=CanvasDocument{html:format!("<!doctype html><html><head><style>html,body{{margin:0;overflow:hidden;background:transparent}}svg{{display:block}}</style></head><body>{text}</body></html>"),
                 css:String::new(),js:String::new(),assets:BTreeMap::new()};
@@ -2340,9 +3169,6 @@ mod tests {
                 let b=rendered.get_pixel(x,y);let opaque_a=a[3]>240;let opaque_b=b[3]>240;
                 intersection+=u64::from(opaque_a&&opaque_b);union+=u64::from(opaque_a||opaque_b);
                 for i in 0..3{sum+=u64::from(over_white(a,i).abs_diff(over_white(b,i)));}
-                // A different SVG viewport/composition path can round edge
-                // anti-aliasing slightly differently. Solid marker interiors
-                // and coverage must still match; a missing/inflated glyph fails.
                 if opaque_a&&x>0&&y>0&&x+1<actual.width()&&y+1<actual.height()
                     &&[(x-1,y),(x+1,y),(x,y-1),(x,y+1)].into_iter().all(|(x,y)|actual.get_pixel(x,y)[3]>240){
                     interior+=1;for i in 0..4{interior_max=interior_max.max(a[i].abs_diff(b[i]));}
@@ -2409,7 +3235,7 @@ mod tests {
             }else{"html,body{margin:0;background:white}div{position:absolute;left:20px;top:20px;color:black;font-size:22px;background-image:var(--desegnos-fill-overlay-opaque,linear-gradient(#eeeeee,#dddddd));background-blend-mode:normal}".into()},
             js:String::new(),assets:BTreeMap::new(),
         };
-        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size:(320,180),scale:1,hide_tagged:false};
+        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size:(320,180),scale:1,hide_tagged:false,dark:false};
         let mut session=CefCaptureSession::start(target.size).unwrap();
         let png=session.capture_png_page(document(true),&target.path,target.size,1).unwrap();
         let expected=image::load_from_memory(&png).unwrap().to_rgba8();
@@ -2421,8 +3247,6 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-"));
         let path=session.root.join("mixed-paint-test.pdf");
         fs::write(&path,pdf).unwrap();
-        // Poppler is optional on non-Linux hosts; where available compare
-        // actual printed pixels and verify normal pages retain text.
         let prefix=session.root.join("mixed-paint-test");
         if let Ok(output)=Command::new("pdftoppm").args(["-png","-r","96","-f","1","-l","1","-singlefile"]).arg(&path).arg(&prefix).output(){
             assert!(output.status.success(),"{:?}",output.stderr);
@@ -2461,7 +3285,7 @@ mod tests {
             doc(cases[4].1,cases[4].2),"index.html",cases[4].0,1).unwrap()).unwrap().to_rgb8();
         session.begin_pdf().unwrap();
         for (size,style,title,_,_) in cases {
-            let target = CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false};
+            let target = CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false,dark:false};
             session.capture_pdf_slide(doc(style,title),&target).unwrap();
         }
         let pdf = session.finish_pdf().unwrap();
@@ -2500,7 +3324,7 @@ mod tests {
     fn cef_pdf_recovers_only_unverified_final_slide() {
         if cef_worker_executable().is_none() { return; }
         let size=(320,180);
-        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false};
+        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false,dark:false};
         let doc=|title:&str|CanvasDocument{
             html:format!("<!doctype html><html><head><link rel=\"stylesheet\" href=\"index.css\"></head><body><h1>{title}</h1></body></html>"),
             css:"body{margin:0;background:#af284c;color:white}h1{font:30px sans-serif;margin:10px}".into(),
@@ -2511,7 +3335,6 @@ mod tests {
         session.capture_pdf_slide(doc("First vector"),&target).unwrap();
         session.capture_pdf_slide(doc("Recovery raster"),&target).unwrap();
         session.capture_pdf_slide(doc("Last vector"),&target).unwrap();
-        // Simulate a lost final receipt without script timing dependencies.
         session.staged_pdf_slides.as_mut().unwrap().0[1].backdrop_token=Some(Uuid::new_v4().to_string());
         let pdf=session.finish_pdf().unwrap();
         assert_eq!(session.rasterized_pdf_slides,[2]);
@@ -2563,7 +3386,6 @@ mod tests {
         let card_id = card.id;
         project.pages[0].sizes[0].replace_legacy_elements(vec![card].into());
 
-        // 1. PNG capture
         let doc = CanvasDocument::for_editor_layout(&project, page_id, size_id).unwrap();
         let path = desegnos_core::page_file(&project.pages[0]).to_lowercase();
         let mut session = CefCaptureSession::start((640, 360)).unwrap();
@@ -2575,7 +3397,6 @@ mod tests {
         let px = img.get_pixel(60, 60).0;
         assert!(px[0] > 180 && px[3] == 255, "expected red-ish gradient pixel at (60,60), got {px:?}");
 
-        // 2. Isolated-world placement measurement
         let doc = CanvasDocument::for_editor_layout(&project, page_id, size_id).unwrap();
         let placement = session
             .capture_placement_page(doc, &path, (640, 360))
@@ -2583,7 +3404,6 @@ mod tests {
         let rect = placement.tracked.get(&card_id).expect("tracked card rect");
         assert!((rect.x - 40.0).abs() <= 2.0 && (rect.width - 240.0).abs() <= 2.0, "unexpected rect: {rect:?}");
 
-        // 3. Vector PDF capture
         let doc = CanvasDocument::for_page(&project, page_id).unwrap();
         session.begin_pdf().unwrap();
         let target = CaptureTarget {
@@ -2592,10 +3412,294 @@ mod tests {
             size: (640, 360),
             scale: 1,
             hide_tagged: false,
+            dark: false,
         };
         session.capture_pdf_slide(doc, &target).unwrap();
         let pdf = session.finish_pdf().unwrap();
         assert!(pdf.starts_with(b"%PDF-"), "expected valid PDF header");
         assert!(pdf.len() > 500, "expected non-trivial PDF output");
+    }
+
+    #[test]
+    fn des335_v5_prefers_color_scheme_and_dark_transparent_snapshot_parity() {
+        let mk_doc = |css: &str, assets: BTreeMap<String, std::sync::Arc<Vec<u8>>>| CanvasDocument {
+            html: "<!doctype html><html><body></body></html>".into(),
+            css: css.into(),
+            js: String::new(),
+            assets,
+        };
+        assert!(!has_prefers_color_scheme_css(&mk_doc(
+            "body{background:#fff}",
+            BTreeMap::new()
+        )));
+        assert!(has_prefers_color_scheme_css(&mk_doc(
+            "@media (prefers-color-scheme: dark){.a{color:#fff}}",
+            BTreeMap::new()
+        )));
+        assert!(has_prefers_color_scheme_css(&mk_doc(
+            "body{background:#fff}",
+            BTreeMap::from([(
+                "theme.css".into(),
+                std::sync::Arc::new(b"body{color:light-dark(#111,#eee)}".to_vec()),
+            )]),
+        )));
+
+        if cef_worker_executable().is_none() {
+            return;
+        }
+        let mut session = CefCaptureSession::start((320, 180)).unwrap();
+        let close = |actual: [u8; 4], expected: [u8; 4]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| a.abs_diff(b) <= 3)
+        };
+        let box_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body><div style="position:absolute;left:20px;top:20px;width:80px;height:60px;background:#f2e9cf;opacity:.54"></div><div style="position:absolute;left:120px;top:20px;width:80px;height:60px;background:#264d83"></div></body></html>"#;
+        let empty_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body></body></html>"#;
+        let cases: &[(&str, bool, &str, &str, [u8; 4], [u8; 4], [u8; 4])] = &[
+            (
+                "dark-transparent",
+                true,
+                box_html,
+                "html,body{margin:0;height:100%}",
+                [0, 0, 0, 0],
+                [242, 233, 207, 138],
+                [38, 77, 131, 255],
+            ),
+            (
+                "body-gradient",
+                false,
+                box_html,
+                "html,body{margin:0;height:100%}body{background:linear-gradient(#275744,#275744)}",
+                [39, 87, 68, 255],
+                [148, 166, 143, 255],
+                [38, 77, 131, 255],
+            ),
+            (
+                "empty-transparent",
+                true,
+                empty_html,
+                "html,body{margin:0;height:100%}",
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ),
+        ];
+        for &(label, dark, html, css, exp_bg, exp_card, exp_opq) in cases {
+            session.set_dark(dark).unwrap();
+            for scale in [1u32, 2, 3] {
+                let doc = CanvasDocument {
+                    html: html.into(),
+                    css: css.into(),
+                    js: String::new(),
+                    assets: BTreeMap::new(),
+                };
+                let dims = (320 * scale, 180 * scale);
+                let png = session
+                    .capture_png_page(doc, "index.html", dims, scale)
+                    .unwrap();
+                let img = image::load_from_memory(&png).unwrap().to_rgba8();
+                assert_eq!(img.dimensions(), dims, "{label} {scale}x");
+                assert!(
+                    close(img.get_pixel(5 * scale, 5 * scale).0, exp_bg),
+                    "{label} {scale}x bg={:?}",
+                    img.get_pixel(5 * scale, 5 * scale).0
+                );
+                assert!(
+                    close(img.get_pixel(40 * scale, 40 * scale).0, exp_card),
+                    "{label} {scale}x card={:?}",
+                    img.get_pixel(40 * scale, 40 * scale).0
+                );
+                assert!(
+                    close(img.get_pixel(150 * scale, 40 * scale).0, exp_opq),
+                    "{label} {scale}x opaque={:?}",
+                    img.get_pixel(150 * scale, 40 * scale).0
+                );
+            }
+        }
+
+        let pref_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body><div class="s" style="position:absolute;left:20px;top:20px;width:80px;height:60px"></div><h1>OK</h1></body></html>"#;
+        let pref_css = "html,body{margin:0;height:100%}.s{background:#cc2222}@media(prefers-color-scheme:dark){.s{background:#22aa44}}";
+        session.begin_pdf().unwrap();
+        for (dark, extra_css) in [
+            (true, ""),
+            (false, "html{color-scheme:dark}"),
+            (false, ""),
+        ] {
+            let doc = CanvasDocument {
+                html: pref_html.into(),
+                css: format!("{pref_css}{extra_css}"),
+                js: String::new(),
+                assets: BTreeMap::new(),
+            };
+            let target = CaptureTarget {
+                page_id: Uuid::new_v4(),
+                path: "index.html".into(),
+                size: (320, 180),
+                scale: 1,
+                hide_tagged: false,
+                dark,
+            };
+            session.capture_pdf_slide(doc, &target).unwrap();
+        }
+        let pdf = session.finish_pdf().unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_eq!(session.rasterized_pdf_slides, vec![1, 2]);
+    }
+
+    #[test]
+    fn des347_presenter_notes_manifest_uses_worker_file_contract() {
+        let dir = std::env::temp_dir().join(format!("desegnos-des347-manifest-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let html = "<!doctype html><html><body><h1>Slide 1</h1><p>Notes</p></body></html>";
+        let (route_url, manifest) =
+            presenter_notes_manifest(&dir, html).expect("presenter notes manifest must succeed");
+        assert_eq!(route_url, format!("{}/notes.html", CanvasDocument::ORIGIN));
+        let entry = manifest
+            .get("/notes.html")
+            .and_then(Value::as_object)
+            .expect("manifest must mount /notes.html");
+        assert_eq!(entry.get("file").and_then(Value::as_str), Some("notes.html"));
+        assert_eq!(
+            entry.get("mime").and_then(Value::as_str),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(fs::read_to_string(dir.join("notes.html")).unwrap(), html);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn des347_bundled_cef_presenter_notes_pdf_succeeds() {
+        if cef_worker_executable().is_none() {
+            return;
+        }
+        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Presenter notes</title></head><body><h1>Slide 1</h1><p>Review cafe &amp; &lt;important&gt; text</p><p>second line</p></body></html>";
+        let pdf = print_html_to_pdf_cef(html).expect("bundled CEF presenter notes PDF must succeed");
+        assert!(
+            pdf.starts_with(b"%PDF-") && pdf.len() > 256,
+            "bundled CEF presenter notes PDF must be valid non-empty PDF bytes (len={})",
+            pdf.len()
+        );
+    }
+
+    #[test]
+    fn des355_bundled_cef_normalization_parity_catches_hover_clip_and_reset_regressions() {
+        if cef_worker_executable().is_none() {
+            return;
+        }
+        let project = Project::new(
+            "DES-355 CEF Parity".to_owned(),
+            desegnos_core::Viewport { width: 1440, height: 900 },
+            desegnos_core::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let d = Uuid::new_v4();
+
+        let before = desegnos_core::PageCode {
+            html: format!(
+                r#"<div class="desegnos-viewport"><main class="desegnos-page"><div class="tile" data-d="{a}" data-desegnos-id="{a}" style="opacity:0.75">A</div><div class="tile" data-d="{b}" data-desegnos-id="{b}">B</div><div class="accent" data-d="{c}" data-desegnos-id="{c}">C</div><div class="plain" data-d="{d}" data-desegnos-id="{d}">D</div></main></div>"#
+            ),
+            css: ".desegnos-page{--desegnos-unit:1px;position:relative;width:800px;height:600px}.tile{display:inline-block;position:relative;margin:16px;width:120px;height:80px;background-color:#223344}.tile:hover{opacity:0.5}.accent{position:absolute;left:20px;top:140px;width:160px;height:80px;padding:12px;border:4px solid transparent;background:#ffeeaa linear-gradient(90deg,#ff0000,#0000ff) padding-box content-box}.plain{position:absolute;left:20px;top:260px;width:160px;height:80px;background-size:42px 42px;background-position:center;background-repeat:no-repeat;background:#ffeeaa linear-gradient(90deg,#ff0000,#0000ff)}".into(),
+            js: String::new(),
+        };
+
+        let broken_hover_fold = desegnos_core::PageCode {
+            html: before.html.replace(r#" style="opacity:0.75""#, "").replace(r#"class="tile""#, r#"class="tile-1""#),
+            css: before.css.replace(".tile{", ".tile-1{opacity:0.75;").replace(".tile:hover{", ".tile-1:hover{"),
+            js: String::new(),
+        };
+        assert!(
+            !verify_normalization_parity_in_browser(
+                &project,
+                page_id,
+                size_id,
+                &before,
+                &broken_hover_fold,
+                &[a],
+            )
+            .unwrap(),
+            "CEF parity must reject folding inline opacity when :hover changes"
+        );
+
+        let broken_clip = desegnos_core::PageCode {
+            html: before.html.clone(),
+            css: before.css.replace(
+                "background:#ffeeaa linear-gradient(90deg,#ff0000,#0000ff) padding-box content-box",
+                "background-color:#ffeeaa;background-image:linear-gradient(90deg,#ff0000,#0000ff)",
+            ),
+            js: String::new(),
+        };
+        assert!(
+            !verify_normalization_parity_in_browser(
+                &project,
+                page_id,
+                size_id,
+                &before,
+                &broken_clip,
+                &[c],
+            )
+            .unwrap(),
+            "CEF parity must reject losing background-clip: content-box"
+        );
+
+        let broken_reset = desegnos_core::PageCode {
+            html: before.html.clone(),
+            css: before.css.replace(
+                "background:#ffeeaa linear-gradient(90deg,#ff0000,#0000ff)",
+                "background-color:#ffeeaa;background-image:linear-gradient(90deg,#ff0000,#0000ff)",
+            ),
+            js: String::new(),
+        };
+        assert!(
+            !verify_normalization_parity_in_browser(
+                &project,
+                page_id,
+                size_id,
+                &before,
+                &broken_reset,
+                &[d],
+            )
+            .unwrap(),
+            "CEF parity must reject losing background shorthand reset of prior size/repeat"
+        );
+
+        let touched = std::collections::BTreeSet::from([a, b, c, d]);
+        let report = desegnos_core::normalize_ai_code_for_sidebar_with_verifier(
+            &before,
+            &project.styles,
+            1440.0,
+            Some(&touched),
+            None,
+            |before_step, after_step, affected| {
+                verify_normalization_parity_in_browser(
+                    &project,
+                    page_id,
+                    size_id,
+                    before_step,
+                    after_step,
+                    affected,
+                )
+                .unwrap_or(false)
+            },
+        );
+        assert!(report.code.html.contains(r#"style="opacity:0.75""#));
+        assert!(report.code.css.contains("background-clip: content-box;"));
+        assert!(
+            verify_normalization_parity_in_browser(
+                &project,
+                page_id,
+                size_id,
+                &before,
+                &report.code,
+                &[a, b, c, d],
+            )
+            .unwrap(),
+            "Full normalized output must match original in bundled CEF across all states"
+        );
     }
 }

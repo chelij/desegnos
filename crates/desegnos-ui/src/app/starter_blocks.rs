@@ -1229,11 +1229,19 @@ impl AppView {
             let Some(size) = page.size(size_id) else {
                 return;
             };
-            let bottom = size
-                .elements()
+            let hits_bottom = self
+                .hits
                 .iter()
-                .map(|el| el.rect.y + el.rect.height)
+                .filter(|hit| hit.page == page_id && hit.size == size_id)
+                .map(|hit| (hit.rect.y - size.y) + hit.rect.height)
                 .fold(0.0_f64, f64::max);
+            let mut model_bottom = 0.0_f64;
+            desegnos_core::with_editor_layout_elements(project, page, size_id, |layers| {
+                for el in layers {
+                    model_bottom = model_bottom.max(el.rect.y + el.rect.height);
+                }
+            });
+            let bottom = hits_bottom.max(model_bottom);
             let y = if block_id == "navbar" {
                 0.0
             } else {

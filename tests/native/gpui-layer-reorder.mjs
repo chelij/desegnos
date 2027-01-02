@@ -1,4 +1,3 @@
-// Run with --entry --layer-reorder or --entry --document-layer-reorder on a private display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -33,7 +32,6 @@ export const layerStackFixture = {
 };
 
 const dropBox = randomUUID();
-// Exercise exact padding-edge coordinates without changing the regular Group fixture.
 const dropBorder = process.env.GPUI_DOC_DROP_BORDER === '7' ? 7 : 0;
 const dropIntoGrid = process.env.GPUI_DOC_DROP_GRID === '1';
 const dropIntoFlow = dropIntoGrid || process.env.GPUI_DOC_DROP_STACK === '1';
@@ -64,7 +62,6 @@ export async function verifyLayerStack({folder,path,input,shot,key,window,visibl
   const marker = {x:Math.round(markerBounds.x+markerBounds.width/2),y:Math.round(markerBounds.y+markerBounds.height/2)};
   const right = window.x + window.width, bottom = window.y + window.height;
   const rows = async (...names) => {
-    // Move away from the Layers panel so a rename tooltip can't cover a row.
     await input({action:'move',point:{x:Math.round(window.x+window.width/2),y:window.y+150}});
     let labels = [];
     for(let i=0;i<6;i++){
@@ -121,8 +118,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   };
   if(documentOnly){
     await click(sample(45));
-    // The accepted DOM hit reaches Properties asynchronously. Wait for that
-    // selection before testing a shortcut that requires a selected sibling.
     let selected = false;
     for (let i=0; i<12 && !selected; i++) {
       await delay(80);
@@ -164,7 +159,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   await saved([2,0,1]);
   if(documentOnly){
     const {x,y}=await row('Drop box');
-    await click(await row(names[0])); // clear the earlier multi-selection
+    await click(await row(names[0]));
     const from=await row(names[0]);
     const to={x,y};
     await input({action:'drag',from,to,hold:350,
@@ -230,8 +225,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
     await key('z',['Control']);
     const undone=await expectParent('stack');
     assert.equal(undone.css,documentLayerStackCode.css,'One Undo restores the original ancestry and CSS');
-    // The far opacity-zero child has a real layout box, but must not widen the
-    // Group selection beyond the outermost painted card.
     const paintedEdge = await visibleArtboard(orange);
     await click(await row('Stack group'));
     const edgeX = Math.round(paintedEdge.x + paintedEdge.width);

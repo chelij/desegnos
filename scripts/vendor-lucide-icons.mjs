@@ -1,5 +1,3 @@
-// Regenerate from the pinned official Lucide npm package already present on disk.
-// No package installation or network requests. Usage: node scripts/vendor-lucide-icons.mjs /path/to/lucide
 import {readFileSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {resolve,join} from 'node:path';

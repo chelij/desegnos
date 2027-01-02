@@ -47,12 +47,12 @@ impl AppView {
         }
         if self.choosing_file() {
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(u32::from(FILE_SCRIM)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation()),
+                crate::ui::isolate_floating_div(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(u32::from(FILE_SCRIM))),
+                ),
             );
         }
         if let Some(modal) = self.modal.clone() {
@@ -171,44 +171,68 @@ impl AppView {
                         } else {
                             "Close Desegnos"
                         };
+                        let has_unsaved = self.workspace["anyDirty"] == true
+                            || self.workspace["dirty"] == true
+                            || self.code.has_drafts(None);
                         title = format!("{action}?");
                         body = body.child(self.quit_message(action));
-                        actions = actions
-                            .child(
+                        if has_unsaved {
+                            actions = actions
+                                .child(
+                                    crate::ui::primary_button(
+                                        "save-all-close",
+                                        if updating {
+                                            "Save all and install"
+                                        } else if resizing {
+                                            "Save all and restart"
+                                        } else {
+                                            "Save all and close"
+                                        },
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.flush_properties(cx);
+                                        s.cache.insert("quit-save-after-flush".into(), json!(true));
+                                        s.invoke("get_workspace", json!({}), cx);
+                                    })),
+                                )
+                                .when(!self.code.has_drafts(None), |actions| {
+                                    actions.child(crate::ui::button(
+                                        "close-with-recovery",
+                                        if updating {
+                                            "Install and keep recovery"
+                                        } else if resizing {
+                                            "Restart and keep recovery"
+                                        } else {
+                                            "Close and keep recovery"
+                                        },
+                                        cx,
+                                    ).on_click(cx.listener(|s, _, _, cx| {
+                                        s.flush_properties(cx);
+                                        s.cache.insert("quit-after-flush".into(), json!(true));
+                                        s.invoke("get_workspace", json!({}), cx);
+                                    })))
+                                });
+                        } else {
+                            actions = actions.child(
                                 crate::ui::primary_button(
-                                    "save-all-close",
+                                    "close-with-recovery",
                                     if updating {
-                                        "Save all and install"
+                                        "Install anyway"
                                     } else if resizing {
-                                        "Save all and restart"
+                                        "Restart anyway"
                                     } else {
-                                        "Save all and close"
+                                        "Close anyway"
                                     },
                                     cx,
                                 )
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.flush_properties(cx);
-                                    s.cache.insert("quit-save-after-flush".into(), json!(true));
-                                    s.invoke("get_workspace", json!({}), cx);
-                                })),
-                            )
-                            .when(!self.code.has_drafts(None), |actions| {
-                                actions.child(crate::ui::button(
-                                    "close-with-recovery",
-                                    if updating {
-                                        "Install and keep recovery"
-                                    } else if resizing {
-                                        "Restart and keep recovery"
-                                    } else {
-                                        "Close and keep recovery"
-                                    },
-                                    cx,
-                                ).on_click(cx.listener(|s, _, _, cx| {
-                                    s.flush_properties(cx);
                                     s.cache.insert("quit-after-flush".into(), json!(true));
                                     s.invoke("get_workspace", json!({}), cx);
-                                })))
-                            });
+                                })),
+                            );
+                        }
                     }
                 }
                 Modal::UpdateInstalled => {
@@ -361,6 +385,7 @@ impl AppView {
                                 s.cache.remove("quit-after-flush");
                                 s.cache.remove("update-version");
                                 s.cache.remove("restart-interface");
+                                s.cache.remove("close-after-save");
                                 s.cache.remove("playing-preview");
                                 cx.stop_propagation();
                                 cx.notify();
@@ -372,15 +397,16 @@ impl AppView {
         }
         root
     }
-    fn quit_message(&self, action: &str) -> String {
-        let generation = self.cache.get("generation").cloned().unwrap_or_default();
+    pub(super) fn quit_message(&self, action: &str) -> String {
         let identity = self
             .cache
             .get("identity-analysis")
             .cloned()
             .unwrap_or_default();
         let analyzing = identity["status"] == "analyzing";
-        let generating = generation["status"] == "generating" || analyzing;
+        let inline_running = self.any_inline_request_busy();
+        let export_running = self.any_export_busy();
+        let generating = inline_running || export_running || analyzing;
         let plan = if analyzing {
             identity["authentication"].as_str().or_else(|| {
                 self.cache
@@ -388,7 +414,10 @@ impl AppView {
                     .and_then(|ai| ai["authentication"].as_str())
             }) == Some("chatgpt")
         } else {
-            generation["authentication"] == "chatgpt"
+            self.cache
+                .get("ai")
+                .and_then(|ai| ai["authentication"].as_str())
+                == Some("chatgpt")
         };
         let leaving = if action == "Close Desegnos" {
             "Closing"
@@ -407,13 +436,20 @@ impl AppView {
             ));
         }
         if generating {
+            let what = if inline_running {
+                "An AI request is still running."
+            } else if export_running {
+                "An AI export is still running."
+            } else {
+                "Identity analysis is still running."
+            };
             let charge = if plan {
                 "submitted work may still use your ChatGPT plan or credits"
             } else {
-                "OpenAI may still charge for submitted work"
+                "your AI provider may still charge for submitted work"
             };
             message.push_str(&format!(
-                "Generation is still running. {leaving} may interrupt the request, and {charge}. Its outcome will be shown as uncertain when you return. "
+                "{what} {leaving} may interrupt the request, and {charge}. Its outcome will be shown as uncertain when you return. "
             ));
         }
         if dirty {
@@ -701,8 +737,6 @@ impl AppView {
                 self.save_as(cx);
             }
             NoticeActionKind::CopyLink(url) => {
-                // Keep clipboard ownership in the running GPUI process.
-                // A short-lived native clipboard handle loses ownership on X11.
                 cx.write_to_clipboard(ClipboardItem::new_string(url));
                 self.set_notice("Link copied.", false, cx);
             }
@@ -735,7 +769,6 @@ impl AppView {
         };
         let id = notice.id;
         let mut actions = notice_actions();
-        // All live notice actions share the same pointer and keyboard route.
         let action_button = |key: &str, label: &str, kind: NoticeActionKind,
                              primary: bool, disabled: bool| {
             let button = notice_button(
@@ -745,8 +778,6 @@ impl AppView {
             button
                 .focusable().tab_stop(true)
                 .focus(move |d| d.border_color(t.text))
-                // GPUI dispatches a keyboard ClickEvent on Space/Enter
-                // release. A second key-down handler would perform it twice.
                 .on_click(cx.listener(move |s, _, _, cx| s.run_notice_action(id, kind.clone(), cx)))
         };
         if notice.undo {
@@ -864,9 +895,6 @@ impl AppView {
         }
         let card = div()
             .id(SharedString::from(format!("notice-{id}")))
-            // Only the visible card intercepts pointer input. Otherwise a
-            // click also starts the canvas pick/gesture underneath, whose
-            // capture-phase mouse-up consumes the notice's activation.
             .occlude()
             .min_w(px(0.))
             .flex()
@@ -943,6 +971,22 @@ impl AppView {
             self.next_fade += 1;
             self.notice_fades.insert(id, self.next_fade);
         }
+        let window_width = f64::from(window.viewport_size().width);
+        let raw_left = if self.panels_hidden || self.home || self.presenting() {
+            12.
+        } else {
+            tool_strip_inset(self.show_rulers) as f64 + 52.
+        };
+        let raw_right = if self.home || self.presenting() {
+            12.
+        } else {
+            self.right_inset(window_width)
+        };
+        let (left_inset, right_inset) = if window_width - raw_left - raw_right >= 200. {
+            (raw_left as f32, raw_right as f32)
+        } else {
+            (12., 12.)
+        };
         let top = notices
             .iter()
             .filter(|notice| !notice.toast())
@@ -952,17 +996,20 @@ impl AppView {
             return div()
                 .absolute()
                 .top(px(TOP as f32 + crate::theme::SPACE_3))
-                .left_0()
-                .w_full()
-                .px(px(crate::theme::SPACE_5))
+                .left(px(left_inset))
+                .right(px(right_inset))
+                .px(px(crate::theme::SPACE_4))
                 .flex()
                 .justify_center()
                 .child(
-                    div()
-                        .min_w(px(0.))
-                        .max_w(px(620.))
-                        .flex()
-                        .child(self.notice_row(&notice, window, cx)),
+                    crate::ui::isolate_floating(
+                        div()
+                            .id("top-notice-card")
+                            .min_w(px(0.))
+                            .max_w(px(620.))
+                            .flex()
+                            .child(self.notice_row(&notice, window, cx)),
+                    ),
                 );
         }
         let mut toasts = notices
@@ -979,18 +1026,21 @@ impl AppView {
         let mut stack = div()
             .absolute()
             .bottom(px(96.))
-            .left_0()
-            .w_full()
+            .left(px(left_inset))
+            .right(px(right_inset))
+            .px(px(crate::theme::SPACE_4))
             .flex()
             .flex_col()
             .items_center()
             .gap(px(crate::theme::SPACE_2));
         for notice in toasts {
             stack = stack.child(
-                div()
-                    .max_w(px(480.))
-                    .flex()
-                    .child(self.notice_row(&notice, window, cx)),
+                crate::ui::isolate_floating_div(
+                    div()
+                        .max_w(px(480.))
+                        .flex()
+                        .child(self.notice_row(&notice, window, cx)),
+                ),
             );
         }
         stack
@@ -1110,6 +1160,7 @@ impl AppView {
             .child(actions);
         let banner = div()
             .id("recovery-banner")
+            .occlude()
             .absolute()
             .top(px(TOP as f32))
             .left_0()
@@ -1172,6 +1223,8 @@ impl AppView {
             crate::ui::close_button("save-conflict-dismiss", cx).on_click(cx.listener(
                 move |s, _, _, cx| {
                     s.save_conflict = None;
+                    s.cache.remove("close-after-save");
+                    s.cache.remove("quit-save-queue");
                     s.invoke(
                         "resolve_save_conflict",
                         json!({"token":token,"choice":"cancel"}),
@@ -1207,6 +1260,7 @@ impl AppView {
             .child(actions);
         let banner = div()
             .id("save-conflict-banner")
+            .occlude()
             .absolute()
             .top(px(TOP as f32))
             .left_0()
@@ -1629,6 +1683,7 @@ impl AppView {
             crate::ui::close_button("close-panel", cx)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|s, _, window, cx| {
+                    s.on_close_request_history_panel();
                     s.panel = None;
                     if s.input_router.floating_panel_drag().is_some() {
                     s.input_router.take_gesture();
@@ -1676,6 +1731,7 @@ impl AppView {
             SettingsSection::Appearance => self.appearance_settings_panel(content, cx),
             SettingsSection::Ai => self.ai_settings_panel(content, window, cx),
             SettingsSection::WebSearch => self.web_search_panel(content, window, cx),
+            SettingsSection::Mcp => self.mcp_settings_panel(content, window, cx),
         };
         let header = Self::pane_header(
             div().flex_1().min_w(px(0.)).truncate()
@@ -1697,6 +1753,19 @@ impl AppView {
             cx,
         );
         let header = self.floating_header(header, "settings", rect, cx);
+        let settings_slugs: Vec<&str> = SettingsSection::ALL.iter().map(|s| s.slug()).collect();
+        let active_settings_idx = SettingsSection::ALL
+            .iter()
+            .position(|&t| t == section)
+            .unwrap_or(0);
+        let settings_disabled = vec![false; SettingsSection::ALL.len()];
+        let (settings_handles, settings_disabled_rc) = self.roving_handles(
+            "settings-tabs",
+            &settings_slugs,
+            active_settings_idx,
+            &settings_disabled,
+            cx,
+        );
         let mut tabs = div()
             .flex()
             .flex_wrap()
@@ -1705,19 +1774,28 @@ impl AppView {
             .border_b_1()
             .border_color(t.border_soft)
             .px(px(crate::theme::SPACE_6));
-        for tab in SettingsSection::ALL {
-            tabs = tabs.child(
-                crate::ui::tab(
-                    SharedString::from(format!("settings-tab-{}", tab.slug())),
-                    tab.label(),
-                    tab == section,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    window.focus(&s.focus);
-                    s.open_settings(tab, cx);
-                })),
-            );
+        for (idx, tab) in SettingsSection::ALL.into_iter().enumerate() {
+            let btn = crate::ui::tab(
+                SharedString::from(format!("settings-tab-{}", tab.slug())),
+                tab.label(),
+                tab == section,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.open_settings(tab, cx);
+            }));
+            tabs = tabs.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                settings_handles.clone(),
+                settings_disabled_rc.clone(),
+                |s, target, _, cx| {
+                    if let Some(&sec) = SettingsSection::ALL.get(target) {
+                        s.open_settings(sec, cx);
+                    }
+                },
+                cx,
+            ));
         }
         let scroll = div()
             .id(SharedString::from(format!("settings-scroll-{}", section.slug())))
@@ -1725,6 +1803,18 @@ impl AppView {
             .child(content);
         modal_scrim()
             .occlude()
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                if !e.keystroke.modifiers.modified() && e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    s.clear_settings_credentials();
+                    s.panel = None;
+                    if s.input_router.floating_panel_drag().is_some() {
+                        s.input_router.take_gesture();
+                    }
+                    window.focus(&s.focus);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, window, cx| {
                 cx.stop_propagation();
                 s.clear_settings_credentials();
@@ -1747,6 +1837,233 @@ impl AppView {
             ))
             .into_any_element()
 
+    }
+
+    fn mcp_settings_panel(
+        &mut self,
+        mut content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let settings = self.cache.get("mcp-settings").cloned().unwrap_or(Value::Null);
+        let enabled = settings["enabled"].as_bool().unwrap_or(false);
+        let running = settings["running"].as_bool().unwrap_or(false);
+        let url = settings["url"].as_str().map(str::to_owned);
+        let token = settings["token"].as_str().map(str::to_owned);
+        let stdio_path = settings["stdioBinaryPath"]
+            .as_str()
+            .unwrap_or("desegnos-mcp")
+            .to_owned();
+        let tool_count = settings["toolCount"].as_u64().unwrap_or(0);
+        let error = settings["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.cache
+                    .get("mcp-settings-error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        let busy = self.mcp_toggle_busy();
+        let status_text = if running {
+            format!("Running on localhost ({tool_count} tools available)")
+        } else if error.is_some() {
+            "Could not start".to_owned()
+        } else if enabled || busy {
+            "Starting…".to_owned()
+        } else {
+            "Disabled".to_owned()
+        };
+
+        content = content
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Live Editor MCP Server"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
+                            .child("Connect external coding and design agents directly to the open Desegnos canvas over localhost HTTP or the desegnos-mcp stdio bridge."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_3))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(if running { t.text } else { t.muted })
+                            .child(status_text),
+                    )
+                    .child(self.focusable_panel_button(
+                        "mcp-toggle-enabled",
+                        if running { "Disable MCP" } else { "Enable MCP" },
+                        !running,
+                        busy,
+                        move |s, _, cx| {
+                            s.toggle_mcp_enabled(cx);
+                        },
+                        cx,
+                    )),
+            );
+
+        if let Some(err) = error {
+            content = content.child(
+                selectable_text("mcp-settings-error-text", &err, window, cx)
+                    .text_sm()
+                    .text_color(t.danger),
+            );
+        }
+
+        if let (Some(url_str), Some(token_str)) = (url, token) {
+            let http_config = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "desegnos": {
+                        "url": url_str,
+                        "headers": {
+                            "Authorization": format!("Bearer {token_str}")
+                        }
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let stdio_config = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "desegnos": {
+                        "command": stdio_path
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let http_copied = self
+                .cache
+                .get("mcp-http-copied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stdio_copied = self
+                .cache
+                .get("mcp-stdio-copied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            content = content
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_2))
+                        .p(px(crate::theme::SPACE_3))
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface_muted)
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .text_color(t.muted)
+                                .child("Streamable HTTP endpoint"),
+                        )
+                        .child(
+                            selectable_text("mcp-url-value", &url_str, window, cx)
+                                .text_sm()
+                                .text_color(t.text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .text_color(t.muted)
+                                .child("Bearer token"),
+                        )
+                        .child(
+                            selectable_text("mcp-token-value", &token_str, window, cx)
+                                .text_xs()
+                                .text_color(t.text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .text_color(t.muted)
+                                .child("Stdio bridge executable"),
+                        )
+                        .child(
+                            selectable_text("mcp-stdio-path", &stdio_path, window, cx)
+                                .text_xs()
+                                .text_color(t.text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(crate::theme::SPACE_2))
+                        .child(self.focusable_panel_button(
+                            "mcp-copy-stdio-config",
+                            if stdio_copied { "Copied stdio config" } else { "Copy stdio config" },
+                            true,
+                            false,
+                            move |s, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(stdio_config.clone()));
+                                s.cache.insert("mcp-stdio-copied".into(), json!(true));
+                                cx.spawn(async move |view, cx| {
+                                    Timer::after(Duration::from_millis(1600)).await;
+                                    let _ = view.update(cx, |s, cx| {
+                                        s.cache.remove("mcp-stdio-copied");
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(self.focusable_panel_button(
+                            "mcp-copy-http-config",
+                            if http_copied { "Copied HTTP config" } else { "Copy HTTP config" },
+                            false,
+                            false,
+                            move |s, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(http_config.clone()));
+                                s.cache.insert("mcp-http-copied".into(), json!(true));
+                                cx.spawn(async move |view, cx| {
+                                    Timer::after(Duration::from_millis(1600)).await;
+                                    let _ = view.update(cx, |s, cx| {
+                                        s.cache.remove("mcp-http-copied");
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(self.focusable_panel_button(
+                            "mcp-rotate-token",
+                            "Regenerate token",
+                            false,
+                            busy,
+                            move |s, _, cx| {
+                                s.invoke("rotate_mcp_token", json!({}), cx);
+                            },
+                            cx,
+                        )),
+                );
+        }
+        content
     }
 
     fn saved_views_panel(
@@ -1936,6 +2253,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_transient_overlays(cx);
+        self.input_router.overlays.close_palette();
         self.cache.insert("project-find-open".into(), json!(true));
         if let Some(input) = self.fields.existing_state("project-find-query") {
             input.update(cx, |input, cx| input.focus(window, cx));
@@ -2070,6 +2389,7 @@ impl AppView {
             cx,
         );
         let query = self.fields.value("project-find-query", cx);
+        let query_empty = query.trim().is_empty();
         let replacement = self.fields.value("project-find-replace", cx);
         let scope = project_find_scope_from_cache(&self.cache);
         let case_sensitive = self
@@ -2077,12 +2397,16 @@ impl AppView {
             .get("project-find-case")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let matches = desegnos_core::project_find_matches(
-            self.session.project(),
-            &query,
-            scope,
-            case_sensitive,
-        );
+        let matches = if query_empty {
+            Vec::new()
+        } else {
+            desegnos_core::project_find_matches(
+                self.session.project(),
+                &query,
+                scope,
+                case_sensitive,
+            )
+        };
         let match_count = matches.len();
         let t = crate::theme::tokens(cx);
 
@@ -2110,22 +2434,46 @@ impl AppView {
                 )),
             );
 
+        let find_keys: Vec<&str> = PROJECT_FIND_SCOPES.iter().map(|(v, _)| *v).collect();
+        let active_find_idx = PROJECT_FIND_SCOPES
+            .iter()
+            .position(|(v, _)| *v == scope)
+            .unwrap_or(0);
+        let find_disabled = vec![false; PROJECT_FIND_SCOPES.len()];
+        let (find_handles, find_disabled_rc) = self.roving_handles(
+            "project-find-scope",
+            &find_keys,
+            active_find_idx,
+            &find_disabled,
+            cx,
+        );
         let mut scope_track = crate::ui::segmented_track(cx).flex_1();
-        for (value, label) in PROJECT_FIND_SCOPES {
+        for (idx, (value, label)) in PROJECT_FIND_SCOPES.into_iter().enumerate() {
             let selected = scope == value;
-            scope_track = scope_track.child(
-                crate::ui::segmented_button(
-                    SharedString::from(format!("project-find-scope-{value}")),
-                    label,
-                    selected,
-                    crate::theme::CONTROL_SM,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache.insert("project-find-scope".into(), json!(value));
-                    cx.notify();
-                })),
-            );
+            let btn = crate::ui::segmented_button(
+                SharedString::from(format!("project-find-scope-{value}")),
+                label,
+                selected,
+                crate::theme::CONTROL_SM,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache.insert("project-find-scope".into(), json!(value));
+                cx.notify();
+            }));
+            scope_track = scope_track.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                find_handles.clone(),
+                find_disabled_rc.clone(),
+                |s, target, _, cx| {
+                    if let Some((val, _)) = PROJECT_FIND_SCOPES.get(target) {
+                        s.cache.insert("project-find-scope".into(), json!(val));
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
         }
 
         let controls = div()
@@ -2204,7 +2552,7 @@ impl AppView {
             .gap(px(1.))
             .p(px(crate::theme::SPACE_2));
 
-        if query.is_empty() {
+        if query_empty {
             list = list.child(
                 div()
                     .p(px(crate::theme::SPACE_4))
@@ -2232,10 +2580,15 @@ impl AppView {
                         .px(px(crate::theme::SPACE_4))
                         .py(px(crate::theme::SPACE_2))
                         .rounded(px(crate::theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
                         .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |d| d.border_color(t.accent))
                         .hover(move |d| d.bg(t.surface_muted))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             s.jump_to_find_match(target.clone(), window, cx);
@@ -2283,29 +2636,29 @@ impl AppView {
             }
         }
 
-        let query_empty = query.is_empty();
         let can_replace = !query_empty && match_count > 0;
         let replace_btn = crate::ui::primary_button("project-find-replace-all", "Replace all", cx);
         let replace_btn = if can_replace {
             let scope_owned = scope.to_owned();
             replace_btn.on_click(cx.listener(move |s, _, _, cx| {
-                s.execute(
-                    Command::ProjectFindReplace {
+                if s.execute_edit_commands(
+                    vec![Command::ProjectFindReplace {
                         query: query.clone(),
                         replacement: replacement.clone(),
                         scope: scope_owned.clone(),
                         case_sensitive,
-                    },
+                    }],
                     cx,
-                );
-                s.set_notice(
-                    &format!(
-                        "Replaced {match_count} {}",
-                        if match_count == 1 { "match" } else { "matches" }
-                    ),
-                    true,
-                    cx,
-                );
+                ) {
+                    s.set_notice(
+                        &format!(
+                            "Replaced {match_count} {}",
+                            if match_count == 1 { "match" } else { "matches" }
+                        ),
+                        false,
+                        cx,
+                    );
+                }
                 cx.notify();
             }))
         } else {
@@ -2324,6 +2677,7 @@ impl AppView {
             .border_color(t.border_soft)
             .child(
                 div()
+                    .font_family(crate::theme::FONT_MONO)
                     .text_size(px(crate::theme::TEXT_XS))
                     .text_color(t.muted)
                     .child(project_find_count_label(match_count, query_empty)),

@@ -1,8 +1,3 @@
-//! Unified read-only CSS AST index and declaration/shorthand utilities built on `lightningcss`.
-//!
-//! Stylesheets are parsed once with `lightningcss` (with error recovery enabled so invalid rules do
-//! not discard valid rules) and cached on [`crate::SharedPageCode`] rather than re-scanning or
-//! cloning full CSS/HTML buffers across consumers.
 
 use crate::page_code::{patch_managed_css, read_managed_css};
 use lightningcss::declaration::DeclarationBlock;
@@ -25,7 +20,6 @@ use uuid::Uuid;
 
 pub const HIGH_SPECIFICITY_SELECTOR_SUFFIX: &str = ":not(#_):not(#_):not(#_)";
 
-/// Supported interactive pseudo/ARIA states tracked across inspector and code views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InteractionState {
     Hover,
@@ -54,7 +48,6 @@ impl InteractionState {
     }
 }
 
-/// A parsed CSS property declaration extracted from `lightningcss`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssDeclaration {
     pub property: String,
@@ -62,10 +55,8 @@ pub struct CssDeclaration {
     pub important: bool,
 }
 
-/// Specificity tuple `(id, class_attr_pseudo, tag)` compatible with CSS Selectors L4 comparison.
 pub type Specificity = (u32, u32, u32);
 
-/// One selector arm of a parsed style rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssSelectorArm {
     pub full_selector: String,
@@ -73,20 +64,62 @@ pub struct CssSelectorArm {
     pub specificity: Specificity,
     pub is_root: bool,
     pub states: Vec<InteractionState>,
+    pub negated_states: Vec<InteractionState>,
     pub has_non_base_pseudo: bool,
+    pub has_negated_dynamic: bool,
     pub inspector_visual_id: Option<Uuid>,
     pub placement_id: Option<Uuid>,
     pub state_placement_id: Option<Uuid>,
     pub inspector_layer_suffix_match: bool,
 }
 
-/// Evaluated/storable form of a `@media` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaTypeKind {
+    All,
+    Screen,
+    Print,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum MediaQueryNode {
     Always(bool),
     Single {
         negated: bool,
-        media_type_matches: bool,
+        media_type: MediaTypeKind,
         condition: Option<MediaCondNode>,
     },
     Any(Vec<MediaQueryNode>),
@@ -97,9 +130,10 @@ enum MediaQueryNode {
 enum MediaCondNode {
     WidthRange { op: MediaFeatureComparison, px: f64 },
     WidthInterval { start_op: MediaFeatureComparison, start_px: f64, end_op: MediaFeatureComparison, end_px: f64 },
+    Feature { name: String, value: String },
     Not(Box<MediaCondNode>),
     Operation { op: Operator, items: Vec<MediaCondNode> },
-    Bool(bool),
+    Unknown,
     Unsupported,
 }
 
@@ -113,41 +147,132 @@ impl MediaCondNode {
         }
     }
 
-    fn eval(&self, viewport_width_px: f64) -> bool {
+    fn eval_tri(&self, viewport_width_px: f64, env: &[(&str, &str)]) -> Tri {
         match self {
-            Self::WidthRange { op, px } => compare_width(viewport_width_px, *op, *px),
-            Self::WidthInterval { start_op, start_px, end_op, end_px } => {
-                compare_width(*start_px, *start_op, viewport_width_px)
-                    && compare_width(viewport_width_px, *end_op, *end_px)
+            Self::WidthRange { op, px } => {
+                if compare_width(viewport_width_px, *op, *px) {
+                    Tri::True
+                } else {
+                    Tri::False
+                }
             }
-            Self::Not(inner) => !inner.eval(viewport_width_px),
+            Self::WidthInterval { start_op, start_px, end_op, end_px } => {
+                if compare_width(*start_px, *start_op, viewport_width_px)
+                    && compare_width(viewport_width_px, *end_op, *end_px)
+                {
+                    Tri::True
+                } else {
+                    Tri::False
+                }
+            }
+            Self::Feature { name, value } => {
+                if let Some((_, env_val)) = env.iter().find(|(k, _)| *k == name.as_str()) {
+                    if *env_val == value.as_str() {
+                        Tri::True
+                    } else {
+                        Tri::False
+                    }
+                } else {
+                    Tri::Unknown
+                }
+            }
+            Self::Not(inner) => inner.eval_tri(viewport_width_px, env).not(),
             Self::Operation { op, items } => match op {
-                Operator::And => items.iter().all(|item| item.eval(viewport_width_px)),
-                Operator::Or => items.iter().any(|item| item.eval(viewport_width_px)),
+                Operator::And => items
+                    .iter()
+                    .fold(Tri::True, |acc, item| acc.and(item.eval_tri(viewport_width_px, env))),
+                Operator::Or => items
+                    .iter()
+                    .fold(Tri::False, |acc, item| acc.or(item.eval_tri(viewport_width_px, env))),
             },
-            Self::Bool(v) => *v,
-            Self::Unsupported => false,
+            Self::Unsupported => Tri::False,
+            Self::Unknown => Tri::Unknown,
+        }
+    }
+
+    fn eval(&self, viewport_width_px: f64) -> bool {
+        self.eval_tri(viewport_width_px, &[]) != Tri::False
+    }
+
+    fn collect_features(&self, out: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) {
+        match self {
+            Self::Feature { name, value } => {
+                out.entry(name.clone()).or_default().insert(value.clone());
+            }
+            Self::Not(inner) => inner.collect_features(out),
+            Self::Operation { items, .. } => {
+                for item in items {
+                    item.collect_features(out);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl MediaQueryNode {
-    fn eval(&self, viewport_width_px: f64) -> bool {
+    fn eval_tri(&self, viewport_width_px: f64, env: &[(&str, &str)]) -> Tri {
         match self {
-            Self::Always(v) => *v,
+            Self::Always(true) => Tri::True,
+            Self::Always(false) => Tri::False,
             Self::Single {
                 negated,
-                media_type_matches,
+                media_type,
                 condition,
             } => {
-                let raw = *media_type_matches
-                    && condition
-                        .as_ref()
-                        .is_none_or(|cond| cond.eval(viewport_width_px));
-                if *negated { !raw } else { raw }
+                let type_tri = match media_type {
+                    MediaTypeKind::All => Tri::True,
+                    MediaTypeKind::Screen => {
+                        if let Some((_, v)) = env.iter().find(|(k, _)| *k == "media-type") {
+                            if *v == "screen" { Tri::True } else { Tri::False }
+                        } else {
+                            Tri::True
+                        }
+                    }
+                    MediaTypeKind::Print => {
+                        if let Some((_, v)) = env.iter().find(|(k, _)| *k == "media-type") {
+                            if *v == "print" { Tri::True } else { Tri::False }
+                        } else {
+                            Tri::False
+                        }
+                    }
+                    MediaTypeKind::Other => Tri::False,
+                };
+                let cond_tri = condition
+                    .as_ref()
+                    .map_or(Tri::True, |cond| cond.eval_tri(viewport_width_px, env));
+                let raw = type_tri.and(cond_tri);
+                if *negated { raw.not() } else { raw }
             }
-            Self::Container { .. } => true,
-            Self::Any(branches) => branches.iter().any(|b| b.eval(viewport_width_px)),
+            Self::Container { .. } => Tri::True,
+            Self::Any(branches) => branches
+                .iter()
+                .fold(Tri::False, |acc, b| acc.or(b.eval_tri(viewport_width_px, env))),
+        }
+    }
+
+    fn eval(&self, viewport_width_px: f64) -> bool {
+        self.eval_tri(viewport_width_px, &[]) != Tri::False
+    }
+
+    fn collect_features(&self, out: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) {
+        match self {
+            Self::Single { media_type, condition, .. } => {
+                if matches!(media_type, MediaTypeKind::Screen | MediaTypeKind::Print) {
+                    let set = out.entry("media-type".into()).or_default();
+                    set.insert("screen".into());
+                    set.insert("print".into());
+                }
+                if let Some(cond) = condition {
+                    cond.collect_features(out);
+                }
+            }
+            Self::Any(branches) => {
+                for b in branches {
+                    b.collect_features(out);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -162,11 +287,11 @@ fn compare_width(lhs: f64, op: MediaFeatureComparison, rhs: f64) -> bool {
     }
 }
 
-/// A parsed style rule flattened into its cascade context.
 #[derive(Debug, Clone)]
 pub struct CssRuleEntry {
     pub selectors: Vec<CssSelectorArm>,
     media: Vec<MediaQueryNode>,
+    pub(crate) media_conditions: Vec<String>,
     pub layer_rank: Option<usize>,
     pub(crate) scopes: Vec<CssScopeContext>,
     pub declarations: Vec<CssDeclaration>,
@@ -196,8 +321,6 @@ impl CssRuleEntry {
         })
     }
 
-    /// Visibility of a target cannot be guessed from a container or a media
-    /// query whose state is not determined by the layout viewport width.
     pub(crate) fn visibility_media_is_known(&self) -> bool {
         fn known(query: &MediaQueryNode) -> bool {
             match query {
@@ -214,9 +337,207 @@ impl CssRuleEntry {
     pub fn media_applies(&self, viewport_width_px: f64) -> bool {
         self.media.iter().all(|mq| mq.eval(viewport_width_px))
     }
+
+    pub fn media_conditions(&self) -> &[String] {
+        &self.media_conditions
+    }
 }
 
-/// Parsed read-only stylesheet index produced via `lightningcss`.
+fn parse_media_query_node(cond: &str) -> Option<MediaQueryNode> {
+    let trimmed = cond.trim();
+    if trimmed.is_empty() {
+        return Some(MediaQueryNode::Always(true));
+    }
+    let sheet_src = format!("@media {trimmed} {{ a {{ color: red; }} }}");
+    let sheet = StyleSheet::parse(&sheet_src, stylesheet_parser_options()).ok()?;
+    for rule in &sheet.rules.0 {
+        if let CssRule::Media(media_rule) = rule {
+            return Some(convert_media_list(&media_rule.query));
+        }
+    }
+    None
+}
+
+fn known_discrete_feature_domain(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "prefers-color-scheme" => Some(&["light", "dark"]),
+        "prefers-reduced-motion" => Some(&["no-preference", "reduce"]),
+        "prefers-contrast" => Some(&["no-preference", "more", "less", "custom"]),
+        "forced-colors" => Some(&["none", "active"]),
+        "orientation" => Some(&["landscape", "portrait"]),
+        "hover" | "any-hover" => Some(&["none", "hover"]),
+        "pointer" | "any-pointer" => Some(&["none", "coarse", "fine"]),
+        "display-mode" => Some(&["browser", "standalone", "minimal-ui", "fullscreen"]),
+        "inverted-colors" => Some(&["none", "inverted"]),
+        "media-type" => Some(&["screen", "print"]),
+        _ => None,
+    }
+}
+
+fn enumerate_media_envs(
+    nodes_a: &[MediaQueryNode],
+    nodes_b: &[MediaQueryNode],
+) -> Option<Vec<Vec<(String, String)>>> {
+    let mut feat_map = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for n in nodes_a.iter().chain(nodes_b.iter()) {
+        n.collect_features(&mut feat_map);
+    }
+    let mut envs: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for (k, seen) in feat_map {
+        let mut vals: std::collections::BTreeSet<String> = seen;
+        if let Some(domain) = known_discrete_feature_domain(&k) {
+            for &d in domain {
+                vals.insert(d.to_owned());
+            }
+        } else {
+            vals.insert("__other__".into());
+        }
+        if envs.len().saturating_mul(vals.len()) > 128 {
+            return None;
+        }
+        let mut next = Vec::with_capacity(envs.len() * vals.len());
+        for env in &envs {
+            for v in &vals {
+                let mut e = env.clone();
+                e.push((k.clone(), v.clone()));
+                next.push(e);
+            }
+        }
+        envs = next;
+    }
+    Some(envs)
+}
+
+fn collect_media_width_probes(texts: &[&str]) -> Vec<f64> {
+    let mut probes: Vec<f64> = vec![0.0, 1.0, 200.0, 320.0, 390.0, 500.0, 768.0, 1024.0, 1440.0, 10000.0];
+    for text in texts {
+        for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+            let px_opt = if let Some(num) = tok.strip_suffix("px") {
+                num.parse::<f64>().ok()
+            } else if let Some(num) = tok.strip_suffix("rem").or_else(|| tok.strip_suffix("em")) {
+                num.parse::<f64>().ok().map(|v| v * 16.0)
+            } else {
+                None
+            };
+            if let Some(px) = px_opt && px.is_finite() && px >= 0.0 {
+                for p in [(px - 0.5).max(0.0), px, px + 0.5] {
+                    if !probes.iter().any(|x| (*x - p).abs() < 1e-4) {
+                        probes.push(p);
+                    }
+                }
+            }
+        }
+    }
+    probes
+}
+
+pub fn css_media_conditions_overlap(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    let Some(nodes_a) = a.iter().map(|s| parse_media_query_node(s)).collect::<Option<Vec<_>>>() else {
+        return true;
+    };
+    let Some(nodes_b) = b.iter().map(|s| parse_media_query_node(s)).collect::<Option<Vec<_>>>() else {
+        return true;
+    };
+    let Some(envs) = enumerate_media_envs(&nodes_a, &nodes_b) else {
+        return true;
+    };
+    let all_texts: Vec<&str> = a.iter().chain(b.iter()).map(String::as_str).collect();
+    let probes = collect_media_width_probes(&all_texts);
+    for env in &envs {
+        let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        for &w in &probes {
+            let a_ok = nodes_a.iter().all(|n| n.eval_tri(w, &env_refs) != Tri::False);
+            if a_ok && nodes_b.iter().all(|n| n.eval_tri(w, &env_refs) != Tri::False) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn css_media_conditions_cover(shadow_media: &[String], target_media: &[String]) -> bool {
+    if shadow_media.is_empty() || shadow_media == target_media {
+        return true;
+    }
+    let Some(nodes_s) = shadow_media.iter().map(|s| parse_media_query_node(s)).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(nodes_t) = target_media.iter().map(|s| parse_media_query_node(s)).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(envs) = enumerate_media_envs(&nodes_s, &nodes_t) else {
+        return false;
+    };
+    let all_texts: Vec<&str> = shadow_media.iter().chain(target_media.iter()).map(String::as_str).collect();
+    let probes = collect_media_width_probes(&all_texts);
+    for env in &envs {
+        let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        for &w in &probes {
+            let target_active = nodes_t.iter().all(|n| n.eval_tri(w, &env_refs) != Tri::False);
+            if target_active && !nodes_s.iter().all(|n| n.eval_tri(w, &env_refs) == Tri::True) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn filter_css_for_media_env(css: &str, env_features: &[(&str, &str)], width_px: Option<f64>) -> String {
+    if !css.to_ascii_lowercase().contains("@media") {
+        return css.to_owned();
+    }
+    fn walk(src: &str, env: &[(&str, &str)], width_px: Option<f64>) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut cursor = 0usize;
+        for block in crate::page_code::scan_blocks(src) {
+            out.push_str(&src[cursor..block.header_start]);
+            let header = src[block.header_start..block.header_end].trim();
+            let body = &src[block.body_start..block.body_end];
+            let lower = header.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("@media")
+                && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+            {
+                let cond = header[header.len() - rest.len()..].trim();
+                let ast = parse_media_query_node(cond);
+                if let Some(w) = width_px {
+                    let active = ast
+                        .as_ref()
+                        .is_none_or(|n| n.eval_tri(w, env) != Tri::False);
+                    if active {
+                        let inner = walk(body, env, width_px);
+                        out.push_str(&inner);
+                    }
+                } else {
+                    let probes = collect_media_width_probes(&[cond]);
+                    let active = ast.as_ref().is_none_or(|n| {
+                        probes.iter().any(|&w| n.eval_tri(w, env) != Tri::False)
+                    });
+                    if active {
+                        let inner = walk(body, env, width_px);
+                        out.push_str(&src[block.header_start..block.body_start]);
+                        out.push_str(&inner);
+                        out.push('}');
+                    }
+                }
+            } else if header.starts_with('@') {
+                let inner = walk(body, env, width_px);
+                out.push_str(&src[block.header_start..block.body_start]);
+                out.push_str(&inner);
+                out.push('}');
+            } else {
+                out.push_str(&src[block.header_start..block.block_end]);
+            }
+            cursor = block.block_end;
+        }
+        out.push_str(&src[cursor..]);
+        out
+    }
+    walk(css, env_features, width_px)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CssDocument {
     pub layer_order: Vec<String>,
@@ -224,16 +545,203 @@ pub struct CssDocument {
     pub(crate) keyframes: BTreeMap<String, Vec<CssDeclaration>>,
 }
 
-// One recovery configuration for persisted canvas CSS and draft diagnostics.
 pub(crate) fn stylesheet_parser_options<'a>() -> ParserOptions<'a> {
     ParserOptions {error_recovery:true,..Default::default()}
 }
+
+fn attr_op_matches(
+    actual: &str,
+    expected: &str,
+    op: AttrSelectorOperator,
+    case_insensitive: bool,
+) -> bool {
+    let (a, e): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) = if case_insensitive {
+        (actual.to_ascii_lowercase().into(), expected.to_ascii_lowercase().into())
+    } else {
+        (actual.into(), expected.into())
+    };
+    match op {
+        AttrSelectorOperator::Equal => a == e,
+        AttrSelectorOperator::Includes => !e.is_empty() && a.split_ascii_whitespace().any(|tok| tok == e),
+        AttrSelectorOperator::DashMatch => a == e || a.strip_prefix(e.as_ref()).is_some_and(|r| r.starts_with('-')),
+        AttrSelectorOperator::Prefix => !e.is_empty() && a.starts_with(e.as_ref()),
+        AttrSelectorOperator::Suffix => !e.is_empty() && a.ends_with(e.as_ref()),
+        AttrSelectorOperator::Substring => !e.is_empty() && a.contains(e.as_ref()),
+    }
+}
+
+fn selector_ast_matches_node(
+    selector: &Selector<'_>,
+    node: dom_query::NodeRef<'_>,
+    html_parent: Option<dom_query::NodeRef<'_>>,
+    is_root: bool,
+) -> bool {
+    use parcel_selectors::attr::ParsedCaseSensitivity;
+    use parcel_selectors::parser::Combinator;
+
+    let mut cur_node = node;
+    let mut cur_is_root = is_root;
+    let mut cur_parent = html_parent;
+    let mut iter = selector.iter_raw_match_order();
+    while let Some(component) = iter.next() {
+        match component {
+            Component::Combinator(comb) => {
+                if cur_is_root {
+                    return false;
+                }
+                match comb {
+                    Combinator::Child | Combinator::Descendant => {
+                        let Some(parent) = cur_parent.take() else {
+                            return false;
+                        };
+                        cur_node = parent;
+                        cur_is_root = true;
+                    }
+                    _ => return false,
+                }
+            }
+            Component::Root => {
+                if !cur_is_root {
+                    return false;
+                }
+            }
+            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => {}
+            Component::LocalName(name) => {
+                if !cur_node
+                    .node_name()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(name.lower_name.as_ref()))
+                {
+                    return false;
+                }
+            }
+            Component::ID(id) => {
+                if !cur_node.attr("id").is_some_and(|v| v.as_ref() == id.as_ref()) {
+                    return false;
+                }
+            }
+            Component::Class(class) => {
+                if !cur_node
+                    .attr("class")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|tok| tok == class.as_ref()))
+                {
+                    return false;
+                }
+            }
+            Component::AttributeInNoNamespaceExists { local_name_lower, .. } => {
+                if !cur_node.has_attr(local_name_lower.as_ref()) {
+                    return false;
+                }
+            }
+            Component::AttributeInNoNamespace {
+                local_name,
+                operator,
+                value,
+                case_sensitivity,
+                ..
+            } => {
+                let ci = !matches!(case_sensitivity, ParsedCaseSensitivity::CaseSensitive);
+                let Some(actual) = cur_node.attr(local_name.as_ref()) else {
+                    return false;
+                };
+                if !attr_op_matches(&actual, value.as_ref(), *operator, ci) {
+                    return false;
+                }
+            }
+            Component::Where(list) | Component::Is(list) => {
+                if !list
+                    .iter()
+                    .any(|inner| selector_ast_matches_node(inner, cur_node, cur_parent, cur_is_root))
+                {
+                    return false;
+                }
+            }
+            Component::Negation(list) => {
+                if list
+                    .iter()
+                    .any(|inner| selector_ast_matches_node(inner, cur_node, cur_parent, cur_is_root))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn selector_matches_html(
+    dom: &dom_query::Document,
+    html_node: Option<dom_query::NodeRef<'_>>,
+    selector: &str,
+) -> bool {
+    let Some(root) = html_node else {
+        return false;
+    };
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if dom
+        .select(trimmed)
+        .nodes()
+        .iter()
+        .any(|matched| matched.id == root.id)
+    {
+        return true;
+    }
+    let raw = format!("{trimmed} {{}}");
+    let Ok(sheet) = StyleSheet::parse(&raw, stylesheet_parser_options()) else {
+        return false;
+    };
+    let Some(CssRule::Style(style)) = sheet.rules.0.first() else {
+        return false;
+    };
+    style
+        .selectors
+        .0
+        .iter()
+        .any(|sel| selector_ast_matches_node(sel, root, None, true))
+}
+
+pub(crate) fn selector_matches_body(
+    dom: &dom_query::Document,
+    html_node: Option<dom_query::NodeRef<'_>>,
+    body_node: Option<dom_query::NodeRef<'_>>,
+    selector: &str,
+) -> bool {
+    let Some(body) = body_node else {
+        return false;
+    };
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if dom
+        .select(trimmed)
+        .nodes()
+        .iter()
+        .any(|matched| matched.id == body.id)
+    {
+        return true;
+    }
+    let raw = format!("{trimmed} {{}}");
+    let Ok(sheet) = StyleSheet::parse(&raw, stylesheet_parser_options()) else {
+        return false;
+    };
+    let Some(CssRule::Style(style)) = sheet.rules.0.first() else {
+        return false;
+    };
+    style
+        .selectors
+        .0
+        .iter()
+        .any(|sel| selector_ast_matches_node(sel, body, html_node, false))
+}
 impl CssDocument {
-    /// Parse a standalone CSS stylesheet using `lightningcss` with error recovery enabled.
     pub fn parse(css: &str) -> Self { Self::parse_with_implicit_scope(css, None) }
     pub(crate) fn from_parsed_sheet(sheet:&StyleSheet<'_>,css:&str)->Self {
         let mut doc=Self::default();
-        doc.ingest_rules(&sheet.rules.0,&[],None,None,&[],None,None,css);
+        doc.ingest_rules(&sheet.rules.0,&[],&[],None,None,&[],None,None,css);
         doc
     }
 
@@ -246,12 +754,10 @@ impl CssDocument {
         let Ok(sheet) = StyleSheet::parse(css, stylesheet_parser_options()) else {
             return doc;
         };
-        doc.ingest_rules(&sheet.rules.0, &[], None, None, &[], None, implicit_scope_root, css);
+        doc.ingest_rules(&sheet.rules.0, &[], &[], None, None, &[], None, implicit_scope_root, css);
         doc
     }
 
-    /// Merge two already-parsed [`CssDocument`]s in cascade order (e.g. inline `<style>` tags followed
-    /// by the stylesheet buffer) without re-parsing the base CSS buffer.
     pub fn merge_ordered<'a>(docs: impl IntoIterator<Item = &'a CssDocument>) -> Self {
         let mut merged = Self::default();
         for doc in docs {
@@ -277,13 +783,12 @@ impl CssDocument {
         merged
     }
 
-    /// Walk nested style rules and conditional/grouping rules with one context.
-    /// A scope introduces a new root context, whereas media/container/layer
-    /// rules preserve both the parent nesting selector and the scope stack.
+    #[allow(clippy::too_many_arguments)]
     fn ingest_rules(
         &mut self,
         rules: &[CssRule<'_>],
         media_stack: &[MediaQueryNode],
+        media_conditions: &[String],
         layer_prefix: Option<&str>,
         layer_rank: Option<usize>,
         scopes: &[CssScopeContext],
@@ -305,15 +810,22 @@ impl CssDocument {
                         None => qualify_layer_name(layer_prefix, &format!("__anon_{}", self.layer_order.len())),
                     };
                     let rank = register_layer_name(&mut self.layer_order, &full);
-                    self.ingest_rules(&block.rules.0, media_stack, Some(&full), Some(rank), scopes, parent, implicit_scope_root, source);
+                    self.ingest_rules(&block.rules.0, media_stack, media_conditions, Some(&full), Some(rank), scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Media(media) => {
                     let mut next = media_stack.to_vec(); next.push(convert_media_list(&media.query));
-                    self.ingest_rules(&media.rules.0, &next, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                    let mut next_conds = media_conditions.to_vec();
+                    if let Ok(cond) = media.query.to_css_string(PrinterOptions::default()) {
+                        let trimmed = cond.trim();
+                        if !trimmed.is_empty() {
+                            next_conds.push(trimmed.to_owned());
+                        }
+                    }
+                    self.ingest_rules(&media.rules.0, &next, &next_conds, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Supports(supports) => {
                     if eval_supports_condition(&supports.condition) {
-                        self.ingest_rules(&supports.rules.0, media_stack, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                        self.ingest_rules(&supports.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                     }
                 }
                 CssRule::Container(container) => {
@@ -324,7 +836,7 @@ impl CssDocument {
                             condition: convert_container_condition(condition),
                         });
                     }
-                    self.ingest_rules(&container.rules.0, &next, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                    self.ingest_rules(&container.rules.0, &next, media_conditions, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Scope(scope) => {
                     let root = if let Some(start) = &scope.scope_start {
@@ -333,16 +845,11 @@ impl CssDocument {
                     } else if let Some(root) = implicit_scope_root {
                         root.to_owned()
                     } else {
-                        // A stylesheet without an owning inline <style> has no
-                        // implicit scoping root. Do not leak these rules globally.
                         continue;
                     };
                     let limit = scope.scope_end.as_ref().map(selector_list_to_string);
                     let mut next = scopes.to_vec(); next.push(CssScopeContext { root, limit });
-                    // Scope contents resolve & relative to the new root, not the
-                    // parent style selector. Its specificity is zero, while an
-                    // explicit :scope remains a normal pseudo-class.
-                    self.ingest_rules(&scope.rules.0, media_stack, layer_prefix, layer_rank, &next, None, implicit_scope_root, source);
+                    self.ingest_rules(&scope.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, &next, None, implicit_scope_root, source);
                 }
                 CssRule::Keyframes(rule) => {
                     use lightningcss::rules::keyframes::KeyframesName;
@@ -358,7 +865,7 @@ impl CssDocument {
                 CssRule::NestedDeclarations(declarations) => {
                     let selector = parent.or_else(|| (!scopes.is_empty()).then_some(":where(:scope)"));
                     if let Some(selector) = selector {
-                        self.push_resolved_rule(selector, extract_declaration_block(&declarations.declarations), media_stack, layer_rank, scopes);
+                        self.push_resolved_rule(selector, extract_declaration_block(&declarations.declarations), media_stack, media_conditions, layer_rank, scopes);
                     }
                 }
                 CssRule::Style(style) => {
@@ -366,16 +873,11 @@ impl CssDocument {
                         let selectors: Vec<_> = style.selectors.0.iter().map(convert_selector_arm).collect();
                         let declarations = extract_declaration_block(&style.declarations);
                         if !selectors.is_empty() && !declarations.is_empty() {
-                            self.rules.push(CssRuleEntry { selectors, media: media_stack.to_vec(), layer_rank, scopes: Vec::new(), declarations });
+                            self.rules.push(CssRuleEntry { selectors, media: media_stack.to_vec(), media_conditions: media_conditions.to_vec(), layer_rank, scopes: Vec::new(), declarations });
                         }
                         continue;
                     }
                     let normalized = selector_list_to_string(&style.selectors);
-                    // LightningCSS inserts a synthetic leading & for a style
-                    // rule in @scope nested inside another style. A bare rule
-                    // in a scope has an implicit root prefix; only an authored
-                    // explicit :scope or & can match the root itself. Read
-                    // the source header to distinguish the parser's synthetic &.
                     let raw = if parent.is_none() && !scopes.is_empty() {
                         source_selector_header(source, style.loc).unwrap_or(&normalized).to_owned()
                     } else { normalized };
@@ -389,10 +891,10 @@ impl CssDocument {
                     } else { raw };
                     let declarations = extract_declaration_block(&style.declarations);
                     if !declarations.is_empty() {
-                        self.push_resolved_rule(&resolved, declarations, media_stack, layer_rank, scopes);
+                        self.push_resolved_rule(&resolved, declarations, media_stack, media_conditions, layer_rank, scopes);
                     }
                     if !style.rules.0.is_empty() {
-                        self.ingest_rules(&style.rules.0, media_stack, layer_prefix, layer_rank, scopes, Some(&resolved), implicit_scope_root, source);
+                        self.ingest_rules(&style.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, scopes, Some(&resolved), implicit_scope_root, source);
                     }
                 }
                 _ => {}
@@ -400,7 +902,7 @@ impl CssDocument {
         }
     }
 
-    fn push_resolved_rule(&mut self, selector: &str, declarations: Vec<CssDeclaration>, media: &[MediaQueryNode], layer_rank: Option<usize>, scopes: &[CssScopeContext]) {
+    fn push_resolved_rule(&mut self, selector: &str, declarations: Vec<CssDeclaration>, media: &[MediaQueryNode], media_conditions: &[String], layer_rank: Option<usize>, scopes: &[CssScopeContext]) {
         if declarations.is_empty() { return; }
         let raw = format!("{selector} {{}}");
         if let Ok(sheet) = StyleSheet::parse(&raw, ParserOptions { error_recovery: true, ..Default::default() })
@@ -408,15 +910,12 @@ impl CssDocument {
         {
             let selectors: Vec<_> = style.selectors.0.iter().map(convert_selector_arm).collect();
             if !selectors.is_empty() {
-                self.rules.push(CssRuleEntry { selectors, media: media.to_vec(), layer_rank, scopes: scopes.to_vec(), declarations });
+                self.rules.push(CssRuleEntry { selectors, media: media.to_vec(), media_conditions: media_conditions.to_vec(), layer_rank, scopes: scopes.to_vec(), declarations });
             }
         }
     }
 }
 
-/// Replace selector syntax only, never quoted attribute values or escaped
-/// characters. CSS nesting substitution uses :is(parent-list) to retain the
-/// maximum specificity of the parent selector list.
 pub(crate) fn substitute_scope_selector_tokens(selector: &str, scope: Option<&str>, nesting: Option<&str>, document_root: Option<&str>) -> String {
     let mut out = String::with_capacity(selector.len()); let mut i = 0; let mut quote = None; let mut brackets = 0usize;
     while i < selector.len() {
@@ -446,9 +945,6 @@ pub(crate) fn substitute_scope_selector_tokens(selector: &str, scope: Option<&st
     out
 }
 
-/// Return the source selector at a LightningCSS style-rule location. Column
-/// numbers are UTF-16 units; stop only at a top-level opening brace, ignoring
-/// comments, strings, escaped characters and functional/attribute selectors.
 fn source_selector_header(source: &str, location: lightningcss::rules::Location) -> Option<&str> {
     let line_start = source.split_inclusive('\n').take(location.line as usize).map(str::len).sum::<usize>();
     let line = source.get(line_start..)?;
@@ -475,8 +971,6 @@ fn source_selector_header(source: &str, location: lightningcss::rules::Location)
     None
 }
 
-/// Bind scoped selector arms before composing nested style rules so
-/// a sibling arm containing :scope does not unroot the other arms.
 fn scope_rule_arm(selector: &str) -> String {
     let arm = substitute_scope_selector_tokens(selector, None, Some(":where(:scope)"), None);
     let bound = substitute_scope_selector_tokens(&arm, Some(":where(._desegnos_scope_test)"), None, None);
@@ -485,9 +979,6 @@ fn scope_rule_arm(selector: &str) -> String {
     } else { arm }
 }
 
-/// A @scope nested in a style rule uses CSS nesting, but when the
-/// style is itself inside a scope its start's & binds the enclosing
-/// scope root (not the intervening style selector).
 fn resolve_scope_start(start: &str, parent: Option<&str>, already_scoped: bool) -> String {
     match parent {
         Some(_) if already_scoped => compose_nested_selectors(start, ":where(:scope)"),
@@ -520,16 +1011,12 @@ fn eval_supports_condition(condition: &SupportsCondition<'_>) -> bool {
     }
 }
 
-/// Validate a property value with the same CSS grammar used for @supports.
 pub fn valid_css_property_value(property: &str, value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() || strip_css_important(value) != value
         || !eval_supports_declaration(&PropertyId::from(property), value) {
         return false;
     }
-    // Property::Unparsed may be a valid var() token stream even if it
-    // contains a semicolon introducing a second declaration. The editor
-    // accepts a single property value, never a declaration-list injection.
     let declaration = format!("{property}:{value};");
     DeclarationBlock::parse_string(&declaration, ParserOptions { error_recovery: false, ..Default::default() })
         .is_ok_and(|block| block.important_declarations.is_empty()
@@ -537,8 +1024,6 @@ pub fn valid_css_property_value(property: &str, value: &str) -> bool {
             && block.declarations[0].property_id() == PropertyId::from(property))
 }
 
-/// Expand a parsed shorthand without guessing token positions (grid track
-/// lists can contain minmax(), repeat(), names, and area strings).
 pub(crate) fn css_shorthand_longhand(shorthand: &str, raw: &str, longhand: &str) -> Option<String> {
     let property = Property::parse_string(PropertyId::from(shorthand), raw, ParserOptions::default()).ok()?;
     property.longhand(&PropertyId::from(longhand))?.value_to_css_string(PrinterOptions::default()).ok()
@@ -590,7 +1075,6 @@ pub(crate) fn css_variable_references(value: &str) -> Vec<String> {
                     }
                 }
                 TokenOrValue::Function(function) => {
-                    // Lightning CSS preserves mixed-case var() as a generic function.
                     if function.name.0.eq_ignore_ascii_case("var")
                         && let Some(TokenOrValue::DashedIdent(name)) = function.arguments.0.iter()
                             .find(|token| !token.is_whitespace())
@@ -624,10 +1108,6 @@ pub(crate) fn css_variable_references(value: &str) -> Vec<String> {
     names
 }
 
-/// Whether a document contains layered background paint which Chromium's
-/// print compositor cannot reproduce faithfully. Inspect parsed declarations
-/// and value tokens rather than source substrings: comments, quoted text,
-/// URL contents and unrelated HTML/JS must not trigger raster PDF output.
 pub fn layered_print_paint(html: &str, css: &str) -> bool {
     fn has_crossfade(list: &TokenList<'_>) -> bool {
         list.0.iter().any(|token| match token {
@@ -648,7 +1128,6 @@ pub fn layered_print_paint(html: &str, css: &str) -> bool {
                 "multiply" | "screen" | "overlay" | "darken" | "lighten" | "color-dodge" |
                 "color-burn" | "hard-light" | "soft-light" | "difference" | "exclusion" |
                 "hue" | "saturation" | "color" | "luminosity" | "plus-darker" | "plus-lighter"),
-            // Dynamic blend variables may choose a non-normal mode at runtime.
             TokenOrValue::Var(_) | TokenOrValue::Env(_) => true,
             TokenOrValue::Function(function) => function.name.0.eq_ignore_ascii_case("var")
                 || function.name.0.eq_ignore_ascii_case("env"),
@@ -686,9 +1165,6 @@ pub fn layered_print_paint(html: &str, css: &str) -> bool {
             declarations.extend(parse_inline_style_declarations(&style));
         }
     }
-    // A variable can hold a full background image, not just a color. Follow
-    // paint dependencies so a referenced cross-fade is detected, but a
-    // dormant token (or a string mentioning one) does not rasterize a slide.
     let mut dependencies = Vec::new();
     let mut custom = BTreeMap::<&str, Vec<&str>>::new();
     for decl in &declarations {
@@ -814,12 +1290,26 @@ fn convert_selector_arm(selector: &Selector<'_>) -> CssSelectorArm {
     let is_root = matches!(trimmed, ":root" | "html" | "body");
 
     let mut states = Vec::new();
+    let mut negated_states = Vec::new();
     let mut has_non_base_pseudo = selector.has_pseudo_element();
+    let mut has_negated_dynamic = false;
     for component in selector.iter_raw_match_order() {
-        inspect_component_states(component, &mut states, &mut has_non_base_pseudo, false);
+        inspect_component_states(
+            component,
+            &mut states,
+            &mut negated_states,
+            &mut has_non_base_pseudo,
+            &mut has_negated_dynamic,
+            0,
+        );
     }
 
-    let base_selector = if states.is_empty() {
+    let base_selector = if states.is_empty()
+        && negated_states.is_empty()
+        && !has_non_base_pseudo
+        && !has_negated_dynamic
+        && !full_selector.contains(":not(")
+    {
         full_selector.clone()
     } else {
         strip_interaction_from_selector_css(&full_selector)
@@ -827,7 +1317,11 @@ fn convert_selector_arm(selector: &Selector<'_>) -> CssSelectorArm {
 
     let inspector_visual_id = parse_inspector_visual_id(trimmed);
     let state_placement_id = parse_placement_id(&base_selector);
-    let placement_id = if states.is_empty() && !has_non_base_pseudo {
+    let placement_id = if states.is_empty()
+        && negated_states.is_empty()
+        && !has_non_base_pseudo
+        && !has_negated_dynamic
+    {
         state_placement_id
     } else {
         None
@@ -840,7 +1334,9 @@ fn convert_selector_arm(selector: &Selector<'_>) -> CssSelectorArm {
         specificity,
         is_root,
         states,
+        negated_states,
         has_non_base_pseudo,
+        has_negated_dynamic,
         inspector_visual_id,
         placement_id,
         state_placement_id,
@@ -894,46 +1390,268 @@ fn interaction_state_from_component(component: &Component<'_>) -> Option<Interac
     }
 }
 
-fn inspect_component_states<'i>(
-    component: &Component<'i>,
-    states: &mut Vec<InteractionState>,
-    has_non_base_pseudo: &mut bool,
-    inside_negation: bool,
-) {
-    if !inside_negation && let Some(state) = interaction_state_from_component(component) {
-        *has_non_base_pseudo = true;
-        if !states.contains(&state) {
-            states.push(state);
-        }
-    }
-    match component {
-        Component::PseudoElement(_) => *has_non_base_pseudo = true,
-        Component::NonTSPseudoClass(pseudo) => match pseudo {
-            PseudoClass::Hover
+const DYNAMIC_STATE_PSEUDO_TOKENS: &[&str] = &[
+    ":placeholder-shown",
+    ":focus-visible",
+    ":focus-within",
+    ":indeterminate",
+    ":popover-open",
+    ":user-invalid",
+    ":out-of-range",
+    ":user-valid",
+    ":fullscreen",
+    ":read-write",
+    ":read-only",
+    ":autofill",
+    ":disabled",
+    ":in-range",
+    ":optional",
+    ":required",
+    ":visited",
+    ":checked",
+    ":enabled",
+    ":invalid",
+    ":default",
+    ":active",
+    ":target",
+    ":hover",
+    ":focus",
+    ":valid",
+    ":modal",
+    ":open",
+];
+
+const DYNAMIC_STATE_ATTR_PREFIXES: &[&str] = &[
+    "[aria-disabled=",
+    "[aria-checked=",
+    "[aria-expanded=",
+    "[aria-selected=",
+    "[aria-pressed=",
+    "[aria-current=",
+    "[aria-invalid=",
+    "[data-state=",
+    "[data-open=",
+    "[data-active=",
+];
+
+fn is_dynamic_pseudo_class(pseudo: &PseudoClass<'_>) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::Hover
             | PseudoClass::Focus
             | PseudoClass::FocusVisible
             | PseudoClass::FocusWithin
             | PseudoClass::Active
             | PseudoClass::Visited
             | PseudoClass::Disabled
-            | PseudoClass::Checked => {
-                if !inside_negation {
-                    *has_non_base_pseudo = true;
+            | PseudoClass::Enabled
+            | PseudoClass::Checked
+            | PseudoClass::Indeterminate
+            | PseudoClass::Valid
+            | PseudoClass::Invalid
+            | PseudoClass::UserValid
+            | PseudoClass::UserInvalid
+            | PseudoClass::Required
+            | PseudoClass::Optional
+            | PseudoClass::ReadOnly(_)
+            | PseudoClass::ReadWrite(_)
+            | PseudoClass::PlaceholderShown(_)
+            | PseudoClass::Autofill(_)
+            | PseudoClass::Target
+            | PseudoClass::Fullscreen(_)
+            | PseudoClass::Modal
+            | PseudoClass::PopoverOpen
+            | PseudoClass::Default
+            | PseudoClass::InRange
+            | PseudoClass::OutOfRange
+    )
+}
+
+fn selector_contains_dynamic_state(lower: &str) -> bool {
+    DYNAMIC_STATE_PSEUDO_TOKENS
+        .iter()
+        .chain(DYNAMIC_STATE_ATTR_PREFIXES.iter())
+        .any(|tok| lower.contains(tok))
+}
+
+fn is_dynamic_state_attr_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "aria-disabled"
+            | "aria-checked"
+            | "aria-expanded"
+            | "aria-selected"
+            | "aria-pressed"
+            | "aria-current"
+            | "aria-invalid"
+            | "data-state"
+            | "data-open"
+            | "data-active"
+    )
+}
+
+fn strip_dynamic_attr_selectors_outside_not(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut not_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if not_depth == 0
+            && selector[i..].len() >= 5
+            && selector[i..i + 5].eq_ignore_ascii_case(":not(")
+        {
+            out.push_str(&selector[i..i + 5]);
+            not_depth = 1;
+            paren_depth = 1;
+            i += 5;
+            continue;
+        }
+        if not_depth > 0 {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == 0 {
+                        not_depth = 0;
+                    }
+                }
+                _ => {}
+            }
+            let ch = selector[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'[' {
+            let mut j = i + 1;
+            let mut aq: Option<u8> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = aq {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        aq = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    aq = Some(c);
+                } else if c == b']' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' {
+                let inner = selector[i + 1..j].trim();
+                let attr_name = inner
+                    .split(|c: char| matches!(c, '=' | '~' | '|' | '^' | '$' | '*' | ' ' | '\t'))
+                    .next()
+                    .unwrap_or("");
+                if is_dynamic_state_attr_name(attr_name) {
+                    i = j + 1;
+                    continue;
                 }
             }
-            _ => {}
-        },
+        }
+        let ch = selector[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn inspect_component_states<'i>(
+    component: &Component<'i>,
+    states: &mut Vec<InteractionState>,
+    negated_states: &mut Vec<InteractionState>,
+    has_non_base_pseudo: &mut bool,
+    has_negated_dynamic: &mut bool,
+    negation_depth: usize,
+) {
+    if let Some(state) = interaction_state_from_component(component) {
+        if negation_depth == 0 {
+            *has_non_base_pseudo = true;
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        } else if negation_depth == 1 {
+            *has_negated_dynamic = true;
+            if !negated_states.contains(&state) {
+                negated_states.push(state);
+            }
+        }
+    }
+    match component {
+        Component::PseudoElement(_) => *has_non_base_pseudo = true,
+        Component::NonTSPseudoClass(pseudo) if is_dynamic_pseudo_class(pseudo) => {
+            if negation_depth == 0 {
+                *has_non_base_pseudo = true;
+            } else if negation_depth == 1 {
+                *has_negated_dynamic = true;
+            }
+        }
+        Component::AttributeInNoNamespace { local_name, .. }
+            if is_dynamic_state_attr_name(local_name.as_ref()) =>
+        {
+            if negation_depth == 0 {
+                *has_non_base_pseudo = true;
+            } else if negation_depth == 1 {
+                *has_negated_dynamic = true;
+            }
+        }
+        Component::AttributeOther(attr)
+            if attr.namespace.is_none()
+                && is_dynamic_state_attr_name(attr.local_name_lower.as_ref()) =>
+        {
+            if negation_depth == 0 {
+                *has_non_base_pseudo = true;
+            } else if negation_depth == 1 {
+                *has_negated_dynamic = true;
+            }
+        }
         Component::Negation(list) => {
             for sel in list.iter() {
                 for inner in sel.iter_raw_match_order() {
-                    inspect_component_states(inner, states, has_non_base_pseudo, true);
+                    inspect_component_states(
+                        inner,
+                        states,
+                        negated_states,
+                        has_non_base_pseudo,
+                        has_negated_dynamic,
+                        negation_depth + 1,
+                    );
                 }
             }
         }
         Component::Is(list) | Component::Where(list) | Component::Has(list) => {
             for sel in list.iter() {
                 for inner in sel.iter_raw_match_order() {
-                    inspect_component_states(inner, states, has_non_base_pseudo, inside_negation);
+                    inspect_component_states(
+                        inner,
+                        states,
+                        negated_states,
+                        has_non_base_pseudo,
+                        has_negated_dynamic,
+                        negation_depth,
+                    );
                 }
             }
         }
@@ -941,23 +1659,54 @@ fn inspect_component_states<'i>(
     }
 }
 
+fn strip_negated_interaction_clauses(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if selector[i..].len() >= 5 && selector[i..i + 5].eq_ignore_ascii_case(":not(") {
+            let mut depth = 1usize;
+            let mut j = i + 5;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() && depth > 0 {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner_lower = selector[i + 5..j - 1].to_ascii_lowercase();
+                if selector_contains_dynamic_state(&inner_lower) {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = selector[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn strip_interaction_from_selector_css(normalized: &str) -> String {
-    let mut out = normalized.to_owned();
-    for suffix in [
-        ":focus-visible",
-        ":hover",
-        ":focus",
-        ":active",
-        ":disabled",
-        ":checked",
-        "[aria-disabled=\"true\"]",
-        "[aria-disabled='true']",
-        "[aria-checked=\"true\"]",
-        "[aria-checked='true']",
-    ] {
-        // Strip outside `:not(...)` by scanning quotes/parens? Normalized selectors from lightningcss
-        // only preserve those tokens in interaction positions (when states is non-empty).
-        // Avoid stripping inside `:not(...)`:
+    let mut out = strip_negated_interaction_clauses(normalized);
+    out = strip_dynamic_attr_selectors_outside_not(&out);
+    for suffix in DYNAMIC_STATE_PSEUDO_TOKENS.iter().copied() {
         out = remove_token_outside_not(&out, suffix);
     }
     let trimmed = out.trim();
@@ -1001,9 +1750,6 @@ fn remove_token_outside_not(selector: &str, needle: &str) -> String {
             let valid_boundary = !needle.starts_with(':')
                 || after.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_');
             if valid_boundary {
-                // If the interaction itself began this compound, retain a
-                // universal subject. Otherwise :where(:hover), :is(:focus,x)
-                // or a bare :hover becomes an invalid empty selector.
                 if out.is_empty() || out.ends_with(|c:char| c.is_whitespace() || matches!(c,'(' | ',' | '>' | '+' | '~')) {
                     out.push('*');
                 }
@@ -1110,8 +1856,6 @@ fn property_css_name(prop: &Property<'_>) -> String {
     if name.starts_with("--") { name } else { name.to_ascii_lowercase() }
 }
 
-/// Normalizes `lightningcss` printer shorthands (`.85` -> `0.85`, `#abc` -> `#aabbcc`) back to
-/// standard canonical CSS notation expected by Desegnos style inspectors and tests.
 fn normalize_printer_value(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len() + 8);
@@ -1159,7 +1903,6 @@ fn normalize_printer_value(raw: &str) -> String {
                 || (!bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i - 1] != b'.'
                     && bytes[i - 1] != b'_');
-            // Avoid rewriting `.5` inside a custom ident/URL after `-` unless preceded by separator or signed number.
             let is_ident_dash = bytes.get(i.wrapping_sub(1)) == Some(&b'-')
                 && i >= 2
                 && (bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'-' || bytes[i - 2] == b'_');
@@ -1176,11 +1919,6 @@ fn normalize_printer_value(raw: &str) -> String {
     out
 }
 
-/// Remove a single authored state declaration from one layer without freezing
-/// its current resting value. Matching source selectors keep the original
-/// declaration block for every other layer, with a zero-specificity exclusion.
-/// A target-only arm retains other declarations from the same block. This
-/// keeps conditional contexts, CSS nesting, specificity, and shared siblings.
 pub(crate) fn exclude_authored_state_property(
     html: &str,
     css: &str,
@@ -1196,9 +1934,6 @@ pub(crate) fn exclude_authored_state_property(
     let Some(target) = layer_selection.nodes().first() else { return Ok(None); };
     let wrapped = crate::page_code::is_wrapped_control_html(html, id);
     let marker_selector = format!(r#"[data-desegnos-state-off~="{marker}"]"#);
-    // A marker lives on the selected node, and follows Copy/Paste. Shared
-    // exclusion rules never contain a particular layer UUID, which would
-    // otherwise be duplicated into contradictory negative selectors.
     let target_selector = if matches!(property,"opacity"|"transform"|"scale"|"translate"|"rotate") || crate::page_code::is_wrapped_control_visual_property(property) {
         format!("{marker_selector}, {marker_selector} > :is(button,a,input,select,textarea):only-child:not([data-d],[data-desegnos-id])")
     } else { marker_selector };
@@ -1210,8 +1945,6 @@ pub(crate) fn exclude_authored_state_property(
         InteractionState::Disabled => &[":disabled", "[aria-disabled=\"true\"]", "[aria-disabled='true']"],
         InteractionState::Checked => &[":checked", "[aria-checked=\"true\"]", "[aria-checked='true']"],
     };
-    // Expand a direct negative-state condition only on the selector's final
-    // subject, preserving its specificity and all other negated states.
     fn restore_negative(arm: &str, conditions: &[&str], exclude: &str) -> Option<String> {
         let mut depth = 0usize; let mut brackets = 0usize; let mut quote = None;
         let mut escaped = false; let mut subject = 0;
@@ -1229,8 +1962,6 @@ pub(crate) fn exclude_authored_state_property(
             }
         }
         let mut out = arm.to_owned(); let mut changed = false;
-        // The simple :not list contains plain pseudo/ARIA conditions. If a
-        // member contains nested/compound selectors, don't rewrite it blindly.
         let mut offset = subject;
         while let Some(relative) = out[offset..].find(":not(") {
             let open = offset + relative + 5;
@@ -1261,18 +1992,11 @@ pub(crate) fn exclude_authored_state_property(
         let mut other = false;
         let mut negative = false;
         for arm in parsed.rules.iter().flat_map(|rule| &rule.selectors) {
-            // Pseudo-elements are independently editable decorations, not
-            // the selected element's visual declaration subjects.
             if arm.full_selector.contains("::") || arm.full_selector.ends_with(":before") || arm.full_selector.ends_with(":after") { continue; }
             let base = if arm.base_selector.trim() == arm.full_selector.trim() && !arm.states.is_empty() {
                 if arm.full_selector.starts_with(':') { "*" } else { &arm.base_selector }
             } else { arm.base_selector.as_str() };
-            // Interaction stripping can leave empty branches in a functional
-            // pseudo (e.g. :is(:hover,:focus) -> :is(,)). Match its possible
-            // subject conservatively, then refuse mixed-state selector surgery.
             let mut repaired = String::with_capacity(base.len());
-            // The normalized selector uses quoted attribute values. Copy them
-            // verbatim while filling an empty pseudo-list arm with a wildcard.
             let mut quote = None; let mut escaped = false; let mut previous = None;
             for ch in base.chars() {
                 if escaped { repaired.push(ch); escaped = false; continue; }
@@ -1318,8 +2042,6 @@ pub(crate) fn exclude_authored_state_property(
         }
         (relevant, other, negative)
     };
-    // Compose selectors for matching only. The emitted source retains the
-    // original nested selector, including the browser's :is-style specificity.
     fn resolved(arm: &str, parents: &[String], scopes: &[CssScopeContext]) -> Vec<String> {
         if parents.is_empty() {
             if scopes.is_empty() { return vec![arm.to_owned()]; }
@@ -1333,15 +2055,34 @@ pub(crate) fn exclude_authored_state_property(
         let property_id = PropertyId::from(property);
         declarations.remove(&property_id);
         if declarations == original { return Ok(None); }
-        // A variable-valued shorthand which cannot be expanded by the parser
-        // must not silently lose its other longhands on the retained arm.
+        let mut kept_any_split_var = false;
         for decl in original.declarations.iter().chain(&original.important_declarations) {
             let decl_id = decl.property_id();
-            if decl_id != property_id && property_id.longhands().is_none()
+            if decl_id != property_id
+                && property_id.longhands().is_none()
                 && let Some(longhands) = decl_id.longhands()
                 && longhands.contains(&property_id)
                 && longhands.iter().any(|longhand| *longhand != property_id && decl.longhand(longhand).is_none())
-            { return Err("This variable shorthand cannot be split safely.".into()); }
+            {
+                let is_single_var_bg = property_id == PropertyId::from("background-color")
+                    && decl_id == PropertyId::from("background")
+                    && decl
+                        .value_to_css_string(PrinterOptions::default())
+                        .ok()
+                        .is_some_and(|v| {
+                            let t = v.trim();
+                            t.starts_with("var(") && t.ends_with(')') && !t.contains(',')
+                        });
+                if is_single_var_bg {
+                    kept_any_split_var = true;
+                    continue;
+                }
+                return Err("This variable shorthand cannot be split safely.".into());
+            }
+        }
+        if kept_any_split_var {
+            declarations.declarations.retain(|d| d.property_id() != PropertyId::from("background"));
+            declarations.important_declarations.retain(|d| d.property_id() != PropertyId::from("background"));
         }
         declarations.to_css_string(PrinterOptions::default()).map(Some).map_err(|_| "Could not retain the remaining CSS declarations.".into())
     }
@@ -1381,11 +2122,6 @@ pub(crate) fn exclude_authored_state_property(
                 local.push(format!("{arm}{include}"));
             } else if negative && !hit && !arm.contains(exclude) && !arm.contains(include) {
                 if let Some(adapted) = restore_negative(arm, conditions, exclude) {
-                    // Split disjoint marker arms, just as for the positive
-                    // state. The unaffected negated declarations still use
-                    // their original predicate. Only this property follows
-                    // the expanded rest predicate. Future removals reuse all
-                    // three arms rather than appending duplicate rest rules.
                     shared.push(format!("{arm}{exclude}"));
                     local.push(format!("{arm}{include}"));
                     rest.push(format!("{adapted}{include}"));
@@ -1394,6 +2130,35 @@ pub(crate) fn exclude_authored_state_property(
         }
         if local.is_empty() && rest.is_empty() && !unsupported_negative { return Ok(None); }
         let Some(retained) = partition(body, property)? else { return Ok(None); };
+        if mixed_states && !unsupported_negative {
+            let mut rewritten_local = Vec::new();
+            let mut all_rewritable = true;
+            for arm in &local {
+                let mut stripped = arm.clone();
+                for cond in conditions {
+                    stripped = stripped
+                        .replace(&format!("{cond},"), "")
+                        .replace(&format!(", {cond}"), "")
+                        .replace(&format!(",{cond}"), "");
+                }
+                if stripped != *arm {
+                    rewritten_local.push(stripped);
+                } else {
+                    all_rewritable = false;
+                }
+            }
+            if all_rewritable && !rewritten_local.is_empty() {
+                let mut output = format!("{} {{{body}}}", shared.join(", "));
+                if !retained.trim().is_empty() {
+                    output.push_str(&format!("\n{} {{ {retained}; }}", local.join(", ")));
+                }
+                let kept = only_property(body, property)?;
+                if !kept.trim().is_empty() {
+                    output.push_str(&format!("\n{} {{ {kept}; }}", rewritten_local.join(", ")));
+                }
+                return Ok(Some(output));
+            }
+        }
         if mixed_states || unsupported_negative { return Err("This selector combines interacting states; edit its CSS to separate them.".into()); }
         let mut output = if local.is_empty() { format!("{raw_header}{{{body}}}") } else { format!("{} {{{body}}}", shared.join(", ")) };
         if !local.is_empty() && !retained.trim().is_empty() { output.push_str(&format!("\n{} {{ {retained}; }}", local.join(", "))); }
@@ -1403,8 +2168,6 @@ pub(crate) fn exclude_authored_state_property(
         }
         Ok(Some(output))
     }
-    // Walk the exact source spans. Only a changed style rule's own selector
-    // header/new local arm gets printed; unrelated rules/comments stay intact.
     fn rewrite(
         source: &str, parents: &[String], scopes: &[CssScopeContext], property: &str, exclude: &str, include: &str,
         conditions: &[&str], matches: &impl Fn(&str,&[CssScopeContext])->(bool,bool,bool),
@@ -1413,8 +2176,6 @@ pub(crate) fn exclude_authored_state_property(
         let mut out = String::with_capacity(source.len()); let mut cursor = 0;
         let chunk = |raw: &str, out: &mut String| -> Result<(),String> {
             if !parents.is_empty() || !scopes.is_empty() {
-                // Bare declarations in nested style/@container bodies act as
-                // declarations of the parent selector. & preserves specificity.
                 if let Some(next) = split_rule("&", raw, parents, scopes, property, exclude, include, conditions, matches)? {
                     out.push_str(&next); return Ok(());
                 }
@@ -1427,9 +2188,6 @@ pub(crate) fn exclude_authored_state_property(
             let body = &source[block.body_start..block.body_end];
             let h = header.trim();
             if h.starts_with("@scope") {
-                // Read the real scoping root/limit in its original nesting
-                // context; use a dummy child rule solely to obtain the stack
-                // metadata. Source headers and declarations are not printed.
                 let fake = format!("{h} {{ ._desegnos_scope_probe {{ opacity: 1 }} }}");
                 let fake = if parents.is_empty() { fake } else { format!("{} {{{fake}}}", parents.join(",")) };
                 let fake = if scopes.is_empty() { fake } else { format!("@scope (._desegnos_context) {{{fake}}}") };
@@ -1461,10 +2219,6 @@ pub(crate) fn exclude_authored_state_property(
     Ok((next != css).then_some(next))
 }
 
-/// A rest override must not change the original declaration's precedence
-/// relative to an independent interaction rule. Retain its exact authored
-/// layer/condition/nesting and specificity; use a zero-specificity subject
-/// guard. A distinct guard identifies our own one-property rules on re-edit.
 fn rest_override_guard(id: Uuid, child: bool) -> String {
     let hook = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
     let subject = if child {
@@ -1473,26 +2227,1372 @@ fn rest_override_guard(id: Uuid, child: bool) -> String {
     format!(":where({subject}):where(*)")
 }
 
-fn declaration_covers_property(decl: &str, property: &str) -> bool {
-    if decl == property || decl == "all" { return true; }
-    let decl = PropertyId::from(decl);
-    let property = PropertyId::from(property);
-    decl.longhands().is_some_and(|props| props.contains(&property))
-        || property.longhands().is_some_and(|props| props.contains(&decl))
+pub fn css_properties_overlap(a: &str, b: &str) -> bool {
+    declaration_covers_property(a, b)
 }
 
-/// State-dependent declarations in dormant responsive contexts count too.
-pub(crate) fn has_state_dependent_property(css: &str, property: &str) -> bool {
-    CssDocument::parse(css).rules.iter().any(|rule| {
-        rule.selectors.iter().any(|arm| !arm.states.is_empty() || arm.has_non_base_pseudo)
-            && rule.declarations.iter().any(|d| declaration_covers_property(&d.property,property)
-                || d.property.starts_with("--"))
+pub(crate) fn strip_pseudo_element_for_dom_match(selector: &str) -> String {
+    let bytes = selector.as_bytes();
+    let mut out = String::with_capacity(selector.len());
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            out.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            out.push(')');
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            out.push(']');
+            i += 1;
+            continue;
+        }
+        if paren_depth == 0 && bracket_depth == 0 && b == b':' {
+            let is_double = bytes.get(i + 1) == Some(&b':');
+            let legacy_len = if !is_double {
+                [":before", ":after", ":first-line", ":first-letter"]
+                    .iter()
+                    .find_map(|tok| {
+                        let rest = selector.get(i..)?;
+                        if rest.len() >= tok.len()
+                            && rest[..tok.len()].eq_ignore_ascii_case(tok)
+                            && rest.as_bytes().get(tok.len()).is_none_or(|next| {
+                                !next.is_ascii_alphanumeric() && *next != b'-' && *next != b'_'
+                            })
+                        {
+                            Some(tok.len())
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            if is_double {
+                i += 2;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'(') {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < bytes.len() && depth > 0 {
+                        match bytes[i] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                if out.trim().is_empty() {
+                    out.push('*');
+                }
+                continue;
+            }
+            if let Some(len) = legacy_len {
+                i += len;
+                if out.trim().is_empty() {
+                    out.push('*');
+                }
+                continue;
+            }
+        }
+        let ch = selector[i..].chars().next().expect("in range");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "*".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn selector_pseudo_element_tag(full_selector: &str) -> Option<String> {
+    let lower = full_selector.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("::") {
+        let name: String = lower[idx + 2..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    for (tok, norm) in [
+        (":before", "before"),
+        (":after", "after"),
+        (":first-line", "first-line"),
+        (":first-letter", "first-letter"),
+    ] {
+        if lower.ends_with(tok) {
+            return Some(norm.to_owned());
+        }
+    }
+    None
+}
+
+fn match_arm_nodes(
+    dom: &dom_query::Document,
+    arm: &CssSelectorArm,
+) -> Option<std::collections::HashSet<dom_query::NodeId>> {
+    let base = strip_pseudo_element_for_dom_match(arm.base_selector.trim());
+    if base.is_empty() {
+        return None;
+    }
+    let matcher = dom_query::Matcher::new(&base).ok()?;
+    Some(dom.select_matcher(&matcher).nodes().iter().map(|n| n.id).collect())
+}
+
+pub fn css_selectors_overlap(html: &str, sel_a: &str, sel_b: &str) -> bool {
+    let dom = dom_query::Document::from(html);
+    let match_nodes = |sel: &str| -> Option<std::collections::HashSet<dom_query::NodeId>> {
+        let parsed = CssDocument::parse(&format!("{sel} {{ color: red; }}"));
+        if parsed.rules.is_empty() {
+            return None;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for arm in &parsed.rules[0].selectors {
+            ids.extend(match_arm_nodes(&dom, arm)?);
+        }
+        Some(ids)
+    };
+    match (match_nodes(sel_a), match_nodes(sel_b)) {
+        (Some(a), Some(b)) => a.iter().any(|id| b.contains(id)),
+        _ => true,
+    }
+}
+
+pub fn css_selectors_overlap_for_props(html: &str, sel_a: &str, sel_b: &str) -> bool {
+    let dom = dom_query::Document::from(html);
+    let parsed_a = CssDocument::parse(&format!("{sel_a} {{ color: red; }}"));
+    let parsed_b = CssDocument::parse(&format!("{sel_b} {{ color: red; }}"));
+    if parsed_a.rules.is_empty() || parsed_b.rules.is_empty() {
+        return true;
+    }
+    for arm_a in &parsed_a.rules[0].selectors {
+        let Some(nodes_a) = match_arm_nodes(&dom, arm_a) else {
+            return true;
+        };
+        let a_rest = arm_a.states.is_empty() && !arm_a.has_non_base_pseudo && !arm_a.has_negated_dynamic;
+        let a_pseudo = selector_pseudo_element_tag(&arm_a.full_selector);
+        for arm_b in &parsed_b.rules[0].selectors {
+            let Some(nodes_b) = match_arm_nodes(&dom, arm_b) else {
+                return true;
+            };
+            if !nodes_a.iter().any(|id| nodes_b.contains(id)) {
+                continue;
+            }
+            if a_pseudo != selector_pseudo_element_tag(&arm_b.full_selector) {
+                continue;
+            }
+            let b_rest = arm_b.states.is_empty() && !arm_b.has_non_base_pseudo && !arm_b.has_negated_dynamic;
+            if a_rest != b_rest {
+                continue;
+            }
+            if !a_rest
+                && !arm_a.has_non_base_pseudo
+                && !arm_a.has_negated_dynamic
+                && !arm_b.has_non_base_pseudo
+                && !arm_b.has_negated_dynamic
+                && arm_a.states != arm_b.states
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn css_var_rule_reaches_selector(html: &str, var_sel: &str, target_sel: &str) -> bool {
+    let dom = dom_query::Document::from(html);
+    let parsed_v = CssDocument::parse(&format!("{var_sel} {{ color: red; }}"));
+    let parsed_t = CssDocument::parse(&format!("{target_sel} {{ color: red; }}"));
+    if parsed_v.rules.is_empty() || parsed_t.rules.is_empty() {
+        return true;
+    }
+    let mut var_nodes = std::collections::HashSet::new();
+    for arm in &parsed_v.rules[0].selectors {
+        if arm.is_root || arm.base_selector.trim() == "*" {
+            return true;
+        }
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        var_nodes.extend(nodes);
+    }
+    let mut target_nodes = std::collections::HashSet::new();
+    for arm in &parsed_t.rules[0].selectors {
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        target_nodes.extend(nodes);
+    }
+    for tid in target_nodes {
+        if var_nodes.contains(&tid) {
+            return true;
+        }
+        let mut cur = dom.tree.get(&tid).and_then(|n| n.parent());
+        while let Some(p) = cur {
+            if var_nodes.contains(&p.id) {
+                return true;
+            }
+            cur = p.parent();
+        }
+    }
+    false
+}
+
+fn is_non_inherited_var_value(raw: &str) -> bool {
+    let clean = strip_css_important(raw).trim().to_ascii_lowercase();
+    !clean.is_empty()
+        && !matches!(
+            clean.as_str(),
+            "inherit" | "unset" | "revert" | "revert-layer"
+        )
+}
+
+pub fn css_var_source_reaches_consumer_unshadowed(
+    html: &str,
+    css: &str,
+    var_sel: &str,
+    target_sel: &str,
+    var_name: &str,
+    target_media: &[String],
+) -> bool {
+    let dom = dom_query::Document::from(html);
+    let parsed_v = CssDocument::parse(&format!("{var_sel} {{ color: red; }}"));
+    let parsed_t = CssDocument::parse(&format!("{target_sel} {{ color: red; }}"));
+    if parsed_v.rules.is_empty() || parsed_t.rules.is_empty() {
+        return true;
+    }
+    let mut var_is_root = false;
+    let mut var_nodes = std::collections::HashSet::new();
+    for arm in &parsed_v.rules[0].selectors {
+        if arm.is_root || arm.base_selector.trim() == "*" {
+            var_is_root = true;
+            continue;
+        }
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        var_nodes.extend(nodes);
+    }
+    let mut target_nodes = std::collections::HashSet::new();
+    for arm in &parsed_t.rules[0].selectors {
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        target_nodes.extend(nodes);
+    }
+    if target_nodes.is_empty() {
+        return false;
+    }
+    let mut combined_css = css.to_owned();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let doc = CssDocument::parse(&combined_css);
+    let mut shadow_nodes = std::collections::HashSet::new();
+    for node in dom.select("[style]").nodes() {
+        if let Some(st) = node.attr("style")
+            && parse_inline_style_declarations(&st)
+                .iter()
+                .any(|d| d.property == var_name && is_non_inherited_var_value(&d.value))
+        {
+            shadow_nodes.insert(node.id);
+        }
+    }
+    for rule in &doc.rules {
+        if !css_media_conditions_cover(&rule.media_conditions, target_media) {
+            continue;
+        }
+        if !rule
+            .declarations
+            .iter()
+            .any(|d| d.property == var_name && is_non_inherited_var_value(&d.value))
+        {
+            continue;
+        }
+        for arm in &rule.selectors {
+            if !arm.states.is_empty() || arm.has_non_base_pseudo {
+                continue;
+            }
+            if arm.is_root || arm.base_selector.trim() == "*" {
+                continue;
+            }
+            if let Some(nodes) = match_arm_nodes(&dom, arm) {
+                shadow_nodes.extend(nodes);
+            }
+        }
+    }
+    for tid in target_nodes {
+        let mut cur = dom.tree.get(&tid);
+        let mut shadowed = false;
+        while let Some(node) = cur {
+            if node.is_element() {
+                if !var_is_root && var_nodes.contains(&node.id) {
+                    return true;
+                }
+                if shadow_nodes.contains(&node.id) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            cur = node.parent();
+        }
+        if !shadowed && var_is_root {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn css_subtree_uses_any_var(
+    html: &str,
+    css: &str,
+    root_sel: &str,
+    vars: &std::collections::BTreeSet<String>,
+    target_media: &[String],
+) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    let dom = dom_query::Document::from(html);
+    let parsed_r = CssDocument::parse(&format!("{root_sel} {{ color: red; }}"));
+    if parsed_r.rules.is_empty() {
+        return true;
+    }
+    let mut subtree = std::collections::HashSet::new();
+    for arm in &parsed_r.rules[0].selectors {
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        for nid in nodes {
+            if subtree.insert(nid)
+                && let Some(n) = dom.tree.get(&nid)
+            {
+                for desc in n.descendants_it() {
+                    if desc.is_element() {
+                        subtree.insert(desc.id);
+                    }
+                }
+            }
+        }
+    }
+    if subtree.is_empty() {
+        return false;
+    }
+    for nid in &subtree {
+        if let Some(st) = dom.tree.get(nid).and_then(|n| n.attr("style"))
+            && css_value_references_any_var(&st, vars)
+        {
+            return true;
+        }
+    }
+    let mut combined_css = css.to_owned();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let doc = CssDocument::parse(&combined_css);
+    for rule in &doc.rules {
+        if !css_media_conditions_overlap(&rule.media_conditions, target_media) {
+            continue;
+        }
+        if !rule
+            .declarations
+            .iter()
+            .any(|d| css_value_references_any_var(&d.value, vars))
+        {
+            continue;
+        }
+        for arm in &rule.selectors {
+            if arm.is_root || arm.base_selector.trim() == "*" {
+                return true;
+            }
+            let Some(nodes) = match_arm_nodes(&dom, arm) else {
+                return true;
+            };
+            if nodes.iter().any(|nid| subtree.contains(nid)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn css_value_references_any_var(
+    value: &str,
+    vars: &std::collections::BTreeSet<String>,
+) -> bool {
+    if vars.is_empty() || !value.contains("--") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if &bytes[i..i + 2] == b"--" {
+            let preceded_by_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'-' | b'_'));
+            let start = i;
+            i += 2;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+            {
+                i += 1;
+            }
+            if !preceded_by_ident && i > start + 2 && vars.contains(&value[start..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+pub fn css_inline_style_uses_var(
+    html: &str,
+    prop_sel: &str,
+    prop_name: &str,
+    vars: &std::collections::BTreeSet<String>,
+) -> bool {
+    if !html.contains("style=") || vars.is_empty() {
+        return false;
+    }
+    let dom = dom_query::Document::from(html);
+    let parsed = CssDocument::parse(&format!("{prop_sel} {{ color: red; }}"));
+    if parsed.rules.is_empty() {
+        return true;
+    }
+    for arm in &parsed.rules[0].selectors {
+        let Some(nodes) = match_arm_nodes(&dom, arm) else {
+            return true;
+        };
+        for nid in nodes {
+            if let Some(st) = dom.tree.get(&nid).and_then(|n| n.attr("style")) {
+                for decl in parse_inline_style_declarations(&st) {
+                    if declaration_covers_property(&decl.property, prop_name)
+                        && css_value_references_any_var(&decl.value, vars)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn declaration_covers_property(decl: &str, property: &str) -> bool {
+    if decl == property || decl == "all" {
+        return true;
+    }
+    let shorthand_covers = |sh: &str, lh: &str| -> bool {
+        match sh {
+            "background" => matches!(
+                lh,
+                "background-color"
+                    | "background-image"
+                    | "background-position"
+                    | "background-position-x"
+                    | "background-position-y"
+                    | "background-size"
+                    | "background-repeat"
+                    | "background-attachment"
+                    | "background-origin"
+                    | "background-clip"
+            ),
+            "background-position" => matches!(lh, "background-position-x" | "background-position-y"),
+            "font" => matches!(
+                lh,
+                "font-style"
+                    | "font-variant"
+                    | "font-variant-numeric"
+                    | "font-weight"
+                    | "font-stretch"
+                    | "font-size"
+                    | "line-height"
+                    | "font-family"
+                    | "font-feature-settings"
+            ),
+            "font-variant" => lh == "font-variant-numeric",
+            "border" => lh.starts_with("border-") && !lh.contains("radius"),
+            "border-top" => lh.starts_with("border-top-"),
+            "border-right" => lh.starts_with("border-right-"),
+            "border-bottom" => lh.starts_with("border-bottom-"),
+            "border-left" => lh.starts_with("border-left-"),
+            "border-width" => matches!(lh, "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"),
+            "border-style" => matches!(lh, "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"),
+            "border-color" => matches!(lh, "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"),
+            "border-radius" => matches!(lh, "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius"),
+            "padding" => matches!(lh, "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "padding-inline" | "padding-block" | "padding-inline-start" | "padding-inline-end" | "padding-block-start" | "padding-block-end"),
+            "padding-inline" => matches!(lh, "padding-left" | "padding-right" | "padding-inline-start" | "padding-inline-end"),
+            "padding-block" => matches!(lh, "padding-top" | "padding-bottom" | "padding-block-start" | "padding-block-end"),
+            "padding-inline-start" => lh == "padding-left",
+            "padding-inline-end" => lh == "padding-right",
+            "padding-block-start" => lh == "padding-top",
+            "padding-block-end" => lh == "padding-bottom",
+            "margin" => matches!(lh, "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-inline" | "margin-block" | "margin-inline-start" | "margin-inline-end" | "margin-block-start" | "margin-block-end"),
+            "margin-inline" => matches!(lh, "margin-left" | "margin-right" | "margin-inline-start" | "margin-inline-end"),
+            "margin-block" => matches!(lh, "margin-top" | "margin-bottom" | "margin-block-start" | "margin-block-end"),
+            "margin-inline-start" => lh == "margin-left",
+            "margin-inline-end" => lh == "margin-right",
+            "margin-block-start" => lh == "margin-top",
+            "margin-block-end" => lh == "margin-bottom",
+            "inset" => matches!(lh, "top" | "right" | "bottom" | "left"),
+            "inset-inline" => matches!(lh, "left" | "right"),
+            "inset-block" => matches!(lh, "top" | "bottom"),
+            "gap" => matches!(lh, "row-gap" | "column-gap"),
+            "overflow" => matches!(lh, "overflow-x" | "overflow-y"),
+            "flex" => matches!(lh, "flex-grow" | "flex-shrink" | "flex-basis"),
+            "flex-flow" => matches!(lh, "flex-direction" | "flex-wrap"),
+            "grid" => lh.starts_with("grid-template") || lh.starts_with("grid-auto"),
+            "grid-template" => matches!(lh, "grid-template-columns" | "grid-template-rows" | "grid-template-areas"),
+            "grid-column" => matches!(lh, "grid-column-start" | "grid-column-end"),
+            "grid-row" => matches!(lh, "grid-row-start" | "grid-row-end"),
+            "list-style" => matches!(lh, "list-style-type" | "list-style-position" | "list-style-image"),
+            "text-decoration" => matches!(lh, "text-decoration-line" | "text-decoration-color" | "text-decoration-style" | "text-decoration-thickness"),
+            "text-wrap" => matches!(lh, "text-wrap-mode" | "text-wrap-style"),
+            "white-space" => lh == "text-wrap-mode",
+            "outline" => matches!(lh, "outline-width" | "outline-style" | "outline-color"),
+            "place-items" => matches!(lh, "align-items" | "justify-items"),
+            "place-content" => matches!(lh, "align-content" | "justify-content"),
+            "place-self" => matches!(lh, "align-self" | "justify-self"),
+            _ => false,
+        }
+    };
+    if shorthand_covers(decl, property) || shorthand_covers(property, decl) {
+        return true;
+    }
+    let decl_id = PropertyId::from(decl);
+    let prop_id = PropertyId::from(property);
+    decl_id.longhands().is_some_and(|props| props.contains(&prop_id))
+        || prop_id.longhands().is_some_and(|props| props.contains(&decl_id))
+}
+
+pub(crate) enum AncestorStateVars {
+    None,
+    Selectors(Vec<String>),
+    Unsupported,
+}
+
+fn collect_mutated_var_closure<'a>(
+    doc: &'a CssDocument,
+    seed_vars: &std::collections::BTreeSet<&'a str>,
+) -> std::collections::BTreeSet<&'a str> {
+    let mut closure = seed_vars.clone();
+    loop {
+        let before = closure.len();
+        for rule in &doc.rules {
+            for d in &rule.declarations {
+                if d.property.starts_with("--")
+                    && !closure.contains(d.property.as_str())
+                    && closure.iter().any(|v| d.value.contains(v))
+                {
+                    closure.insert(d.property.as_str());
+                }
+            }
+        }
+        if closure.len() == before {
+            break;
+        }
+    }
+    closure
+}
+
+fn selector_has_non_subject_state(full_selector: &str) -> bool {
+    let bytes = full_selector.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut last_comb_end = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b' ' | b'\t' | b'>' | b'+' | b'~' if depth == 0 => {
+                    let mut j = i + 1;
+                    while j < bytes.len()
+                        && matches!(bytes[j], b' ' | b'\t' | b'>' | b'+' | b'~')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        last_comb_end = Some(i);
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(comb_pos) = last_comb_end else {
+        return false;
+    };
+    let prefix_lower = full_selector[..comb_pos].to_ascii_lowercase();
+    selector_contains_dynamic_state(&prefix_lower)
+}
+
+fn is_inherited_css_wide_keyword(value: &str) -> bool {
+    let clean = strip_css_important(value).trim();
+    clean.eq_ignore_ascii_case("inherit")
+        || clean.eq_ignore_ascii_case("unset")
+        || clean.eq_ignore_ascii_case("revert")
+        || clean.eq_ignore_ascii_case("revert-layer")
+}
+
+type VarCascadePriority = (bool, bool, i64, (u32, u32, u32), usize);
+
+fn var_cascade_priority(
+    important: bool,
+    inline: bool,
+    layer_rank: Option<usize>,
+    specificity: (u32, u32, u32),
+    order: usize,
+) -> VarCascadePriority {
+    let layer_prio = match (important, layer_rank) {
+        (false, None) => i64::MAX,
+        (false, Some(rank)) => rank as i64,
+        (true, None) => i64::MIN,
+        (true, Some(rank)) => -(rank as i64),
+    };
+    (important, inline, layer_prio, specificity, order)
+}
+
+fn node_inline_var_decl(node: dom_query::NodeRef<'_>, var_name: &str) -> Option<(bool, bool)> {
+    let style_attr = node.attr("style")?;
+    let mut best: Option<(bool, bool)> = None;
+    for d in parse_inline_style_declarations(&style_attr) {
+        if d.property == var_name {
+            let cand = (d.important, !is_inherited_css_wide_keyword(&d.value));
+            if best.is_none_or(|prev| cand.0 >= prev.0) {
+                best = Some(cand);
+            }
+        }
+    }
+    best
+}
+
+fn var_shadowed_between(
+    doc: &CssDocument,
+    dom: &dom_query::Document,
+    chain: &[dom_query::NodeRef<'_>],
+    stop_before_idx: Option<usize>,
+    var_name: &str,
+    viewport_width_px: f64,
+) -> bool {
+    let limit = stop_before_idx.unwrap_or(chain.len());
+    let inline_order = doc.rules.len();
+    for node in &chain[..limit] {
+        let mut winning_rest: Option<(VarCascadePriority, bool)> =
+            node_inline_var_decl(*node, var_name).map(|(imp, non_inherited)| {
+                (
+                    var_cascade_priority(imp, true, None, (0, 0, 0), inline_order),
+                    non_inherited,
+                )
+            });
+        let mut best_state_prio: Option<VarCascadePriority> = None;
+        for (rule_idx, rule) in doc.rules.iter().enumerate() {
+            if !rule.media_applies(viewport_width_px) {
+                continue;
+            }
+            let mut best_decl: Option<(bool, bool)> = None;
+            for d in &rule.declarations {
+                if d.property == var_name {
+                    let cand = (d.important, !is_inherited_css_wide_keyword(&d.value));
+                    if best_decl.is_none_or(|prev| cand.0 >= prev.0) {
+                        best_decl = Some(cand);
+                    }
+                }
+            }
+            let Some((important, non_inherited_def)) = best_decl else {
+                continue;
+            };
+            for arm in &rule.selectors {
+                let base = arm.base_selector.trim();
+                if base.is_empty() {
+                    continue;
+                }
+                if dom
+                    .try_select(base)
+                    .is_some_and(|set| set.nodes().iter().any(|n| n.id == node.id))
+                {
+                    let key = var_cascade_priority(
+                        important,
+                        false,
+                        rule.layer_rank,
+                        arm.specificity,
+                        rule_idx,
+                    );
+                    if arm.states.is_empty() && !arm.has_non_base_pseudo && !arm.has_negated_dynamic {
+                        if winning_rest.is_none_or(|(prev, _)| key >= prev) {
+                            winning_rest = Some((key, non_inherited_def));
+                        }
+                    } else if best_state_prio.is_none_or(|prev| key >= prev) {
+                        best_state_prio = Some(key);
+                    }
+                }
+            }
+        }
+        if let Some((rest_prio, true)) = winning_rest
+            && best_state_prio.is_none_or(|sp| sp < rest_prio)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_dynamic_component_at_rest<'i>(
+    component: &Component<'i>,
+    nodes: &[dom_query::NodeRef<'_>],
+) -> Option<bool> {
+    match component {
+        Component::PseudoElement(_) => Some(true),
+        Component::NonTSPseudoClass(pseudo) => match pseudo {
+            PseudoClass::Hover
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin
+            | PseudoClass::Active
+            | PseudoClass::Visited
+            | PseudoClass::Target
+            | PseudoClass::UserValid
+            | PseudoClass::UserInvalid
+            | PseudoClass::PlaceholderShown(_)
+            | PseudoClass::Autofill(_)
+            | PseudoClass::Fullscreen(_)
+            | PseudoClass::Modal
+            | PseudoClass::PopoverOpen
+            | PseudoClass::Indeterminate => Some(false),
+            PseudoClass::Checked => Some(nodes.iter().any(|n| n.has_attr("checked"))),
+            PseudoClass::Disabled => Some(nodes.iter().any(|n| n.has_attr("disabled"))),
+            PseudoClass::Enabled => Some(nodes.iter().all(|n| !n.has_attr("disabled"))),
+            PseudoClass::Required => Some(nodes.iter().any(|n| n.has_attr("required"))),
+            PseudoClass::Optional => Some(nodes.iter().all(|n| !n.has_attr("required"))),
+            PseudoClass::ReadOnly(_) => Some(nodes.iter().any(|n| n.has_attr("readonly"))),
+            PseudoClass::ReadWrite(_) => Some(nodes.iter().all(|n| !n.has_attr("readonly"))),
+            p if is_dynamic_pseudo_class(p) => None,
+            _ => Some(true),
+        },
+        Component::AttributeInNoNamespaceExists { local_name, .. }
+            if is_dynamic_state_attr_name(local_name.as_ref()) =>
+        {
+            Some(nodes.iter().any(|n| n.has_attr(local_name.as_ref())))
+        }
+        Component::AttributeInNoNamespace {
+            local_name,
+            operator,
+            value,
+            case_sensitivity,
+            ..
+        } if is_dynamic_state_attr_name(local_name.as_ref()) => {
+            let ci = !matches!(
+                case_sensitivity,
+                parcel_selectors::attr::ParsedCaseSensitivity::CaseSensitive
+            );
+            Some(nodes.iter().any(|n| {
+                n.attr(local_name.as_ref())
+                    .is_some_and(|v| attr_op_matches(&v, value.as_ref(), *operator, ci))
+            }))
+        }
+        Component::AttributeOther(attr)
+            if attr.namespace.is_none()
+                && is_dynamic_state_attr_name(attr.local_name_lower.as_ref()) =>
+        {
+            let name = attr.local_name_lower.as_ref();
+            Some(nodes.iter().any(|n| match &attr.operation {
+                parcel_selectors::attr::ParsedAttrSelectorOperation::Exists => n.has_attr(name),
+                parcel_selectors::attr::ParsedAttrSelectorOperation::WithValue {
+                    operator,
+                    case_sensitivity,
+                    expected_value,
+                } => {
+                    let ci = !matches!(
+                        case_sensitivity,
+                        parcel_selectors::attr::ParsedCaseSensitivity::CaseSensitive
+                    );
+                    n.attr(name)
+                        .is_some_and(|v| attr_op_matches(&v, expected_value.as_ref(), *operator, ci))
+                }
+            }))
+        }
+        Component::Negation(list) => {
+            let mut any_unknown = false;
+            for sel in list.iter() {
+                match eval_selector_at_rest(sel, nodes) {
+                    Some(true) => return Some(false),
+                    Some(false) => {}
+                    None => any_unknown = true,
+                }
+            }
+            if any_unknown { None } else { Some(true) }
+        }
+        Component::Is(list) | Component::Where(list) => {
+            let mut any_unknown = false;
+            for sel in list.iter() {
+                match eval_selector_at_rest(sel, nodes) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => any_unknown = true,
+                }
+            }
+            if any_unknown { None } else { Some(false) }
+        }
+        Component::Has(list) => {
+            let mut all_false = true;
+            for sel in list.iter() {
+                let mut inner_always_false = false;
+                for comp in sel.iter_raw_match_order() {
+                    if matches!(
+                        comp,
+                        Component::NonTSPseudoClass(
+                            PseudoClass::Hover
+                                | PseudoClass::Focus
+                                | PseudoClass::FocusVisible
+                                | PseudoClass::FocusWithin
+                                | PseudoClass::Active
+                                | PseudoClass::Target
+                        )
+                    ) {
+                        inner_always_false = true;
+                        break;
+                    }
+                }
+                if !inner_always_false {
+                    all_false = false;
+                    break;
+                }
+            }
+            if all_false { Some(false) } else { None }
+        }
+        _ => Some(true),
+    }
+}
+
+fn eval_selector_at_rest<'i>(
+    selector: &lightningcss::selector::Selector<'i>,
+    nodes: &[dom_query::NodeRef<'_>],
+) -> Option<bool> {
+    let mut all_true = true;
+    for comp in selector.iter_raw_match_order() {
+        match eval_dynamic_component_at_rest(comp, nodes) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => all_true = false,
+        }
+    }
+    if all_true { Some(true) } else { None }
+}
+
+fn selector_css_rest_truth(
+    full_selector: &str,
+    nodes: &[dom_query::NodeRef<'_>],
+) -> Option<bool> {
+    let css = format!("{full_selector} {{ color: red; }}");
+    let Ok(sheet) = StyleSheet::parse(&css, stylesheet_parser_options()) else {
+        return None;
+    };
+    let Some(CssRule::Style(style)) = sheet.rules.0.first() else {
+        return None;
+    };
+    let mut any_unknown = false;
+    for sel in style.selectors.0.iter() {
+        match eval_selector_at_rest(sel, nodes) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => any_unknown = true,
+        }
+    }
+    if any_unknown { None } else { Some(false) }
+}
+
+fn arm_active_at_rest_for_nodes(
+    arm: &CssSelectorArm,
+    nodes: &[dom_query::NodeRef<'_>],
+) -> bool {
+    if !arm.states.is_empty() || arm.has_non_base_pseudo || !arm.has_negated_dynamic {
+        return false;
+    }
+    if let Some(truth) = selector_css_rest_truth(&arm.full_selector, nodes) {
+        return truth;
+    }
+    if arm.negated_states.is_empty() {
+        return false;
+    }
+    arm.negated_states.iter().all(|st| match st {
+        InteractionState::Hover
+        | InteractionState::Focus
+        | InteractionState::FocusVisible
+        | InteractionState::Active => true,
+        InteractionState::Checked => nodes.iter().all(|n| !n.has_attr("checked")),
+        InteractionState::Disabled => nodes.iter().all(|n| !n.has_attr("disabled")),
     })
 }
 
-/// The fallback owns the requested value independently of whichever authored
-/// rest rule wins in the current viewport. Clipboard uses this intent rather
-/// than appending priority-sensitive generated declarations at a new order.
+pub(crate) fn ancestor_state_var_selectors(
+    html: &str,
+    css: &str,
+    id: Uuid,
+    property: &str,
+    viewport_width_px: f64,
+) -> AncestorStateVars {
+    if html.trim().is_empty() || css.trim().is_empty() {
+        return AncestorStateVars::None;
+    }
+    let mut combined_css = css.to_owned();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let doc = CssDocument::parse(&combined_css);
+    let dom = dom_query::Document::from(html);
+    let wrapped = crate::page_code::is_wrapped_control_html(html, id)
+        && crate::page_code::is_wrapped_control_visual_property(property);
+    let subject_sel = if wrapped {
+        format!(
+            r#"[data-d="{id}"] > button:only-child, [data-d="{id}"] > a:only-child, [data-d="{id}"] > input:only-child, [data-d="{id}"] > select:only-child, [data-d="{id}"] > textarea:only-child, [data-desegnos-id="{id}"] > button:only-child, [data-desegnos-id="{id}"] > a:only-child, [data-desegnos-id="{id}"] > input:only-child, [data-desegnos-id="{id}"] > select:only-child, [data-desegnos-id="{id}"] > textarea:only-child"#
+        )
+    } else {
+        format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#)
+    };
+    let subject_nodes = dom.select(&subject_sel);
+    let Some(&subject) = subject_nodes.nodes().first() else {
+        return AncestorStateVars::None;
+    };
+    let mut chain = vec![subject];
+    let mut cur = subject.parent();
+    while let Some(p) = cur {
+        if p.is_element() {
+            chain.push(p);
+        }
+        cur = p.parent();
+    }
+    let ancestor_index: std::collections::HashMap<_, usize> = chain
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(idx, n)| (n.id, idx))
+        .collect();
+
+    let mut direct_non_subject_clauses: Vec<String> = Vec::new();
+    let mut candidate_rules: Vec<(&CssRuleEntry, Vec<(String, Option<usize>)>)> = Vec::new();
+    let mut seed_vars = std::collections::BTreeSet::new();
+    for rule in &doc.rules {
+        if !rule.media_applies(viewport_width_px) {
+            continue;
+        }
+        let covers_prop = rule
+            .declarations
+            .iter()
+            .any(|d| declaration_covers_property(&d.property, property));
+        let declares_var = rule.declarations.iter().any(|d| d.property.starts_with("--"));
+        if !covers_prop && !declares_var {
+            continue;
+        }
+        let mut matched_clauses: Vec<(String, Option<usize>)> = Vec::new();
+        for arm in &rule.selectors {
+            if arm.states.is_empty() && !arm.has_non_base_pseudo && !arm.has_negated_dynamic {
+                continue;
+            }
+            let base = arm.base_selector.trim();
+            if base.is_empty() {
+                continue;
+            }
+            let Some(set) = dom.try_select(base) else {
+                continue;
+            };
+            let full = arm.full_selector.trim();
+            let non_subj = selector_has_non_subject_state(full);
+            let matches_subj_node = set.nodes().iter().any(|n| n.id == subject.id);
+            let matches_subj = non_subj
+                && matches_subj_node
+                && !arm_active_at_rest_for_nodes(arm, &chain);
+            let is_direct_extended_dynamic = matches_subj_node
+                && !non_subj
+                && !arm_active_at_rest_for_nodes(arm, &[subject])
+                && ((arm.has_non_base_pseudo && arm.states.is_empty()) || arm.has_negated_dynamic);
+            if covers_prop
+                && (matches_subj || is_direct_extended_dynamic)
+                && !direct_non_subject_clauses.iter().any(|s| s == full)
+            {
+                direct_non_subject_clauses.push(full.to_owned());
+            }
+            if declares_var {
+                if let Some(anc_idx) = set
+                    .nodes()
+                    .iter()
+                    .filter(|n| !arm_active_at_rest_for_nodes(arm, &[**n]))
+                    .filter_map(|n| ancestor_index.get(&n.id).copied())
+                    .min()
+                {
+                    let anc_slice = &chain[anc_idx..];
+                    if !arm_active_at_rest_for_nodes(arm, anc_slice) {
+                        matched_clauses.push((format!("{full} *"), Some(anc_idx)));
+                    }
+                }
+                if matches_subj || is_direct_extended_dynamic {
+                    matched_clauses.push((full.to_owned(), None));
+                }
+            }
+        }
+        if !matched_clauses.is_empty() {
+            for d in &rule.declarations {
+                if d.property.starts_with("--") {
+                    seed_vars.insert(d.property.as_str());
+                }
+            }
+            candidate_rules.push((rule, matched_clauses));
+        }
+    }
+    let mut selectors = Vec::new();
+    for sel in direct_non_subject_clauses {
+        let lower = sel.to_ascii_lowercase();
+        if lower.contains("::") || lower.contains(":before") || lower.contains(":after") {
+            return AncestorStateVars::Unsupported;
+        }
+        if !selectors.contains(&sel) {
+            selectors.push(sel);
+        }
+    }
+    if seed_vars.is_empty() {
+        return if selectors.is_empty() {
+            AncestorStateVars::None
+        } else {
+            AncestorStateVars::Selectors(selectors)
+        };
+    }
+
+    let mut effective_seed_vars = std::collections::BTreeSet::new();
+    let mut active_rules: Vec<(&CssRuleEntry, Vec<String>)> = Vec::new();
+    let decl_beats_inline = |var_name: &str, decl_important: bool| -> bool {
+        match node_inline_var_decl(subject, var_name) {
+            None => true,
+            Some((_, false)) => true,
+            Some((inline_imp, true)) => decl_important && !inline_imp,
+        }
+    };
+    for (rule, clauses) in candidate_rules {
+        let mut kept_clauses = Vec::new();
+        for (clause, anc_idx) in clauses {
+            let any_unshadowed = rule.declarations.iter().any(|d| {
+                if !d.property.starts_with("--") {
+                    return false;
+                }
+                match anc_idx {
+                    Some(idx) => !var_shadowed_between(
+                        &doc,
+                        &dom,
+                        &chain,
+                        Some(idx),
+                        &d.property,
+                        viewport_width_px,
+                    ),
+                    None => decl_beats_inline(&d.property, d.important),
+                }
+            });
+            if any_unshadowed {
+                for d in &rule.declarations {
+                    if d.property.starts_with("--") {
+                        let ok = match anc_idx {
+                            Some(idx) => !var_shadowed_between(
+                                &doc,
+                                &dom,
+                                &chain,
+                                Some(idx),
+                                &d.property,
+                                viewport_width_px,
+                            ),
+                            None => decl_beats_inline(&d.property, d.important),
+                        };
+                        if ok {
+                            effective_seed_vars.insert(d.property.as_str());
+                        }
+                    }
+                }
+                kept_clauses.push(clause);
+            }
+        }
+        if !kept_clauses.is_empty() {
+            active_rules.push((rule, kept_clauses));
+        }
+    }
+    if effective_seed_vars.is_empty() {
+        return if selectors.is_empty() {
+            AncestorStateVars::None
+        } else {
+            AncestorStateVars::Selectors(selectors)
+        };
+    }
+
+    let all_vars = collect_mutated_var_closure(&doc, &effective_seed_vars);
+    let inline_uses_var = subject.attr("style").is_some_and(|st| {
+        crate::page_code::parse_declarations(&st).into_iter().any(|(k, v)| {
+            declaration_covers_property(&k, property) && all_vars.iter().any(|var| v.contains(var))
+        })
+    });
+    let rule_uses_var = doc.rules.iter().any(|rule| {
+        if !rule.media_applies(viewport_width_px) {
+            return false;
+        }
+        let uses_decl = rule.declarations.iter().any(|d| {
+            declaration_covers_property(&d.property, property)
+                && all_vars.iter().any(|v| d.value.contains(v))
+        });
+        uses_decl
+            && rule.selectors.iter().any(|arm| {
+                let base = arm.base_selector.trim();
+                !base.is_empty()
+                    && dom
+                        .try_select(base)
+                        .is_some_and(|set| set.nodes().iter().any(|n| n.id == subject.id))
+            })
+    });
+    if inline_uses_var || rule_uses_var {
+        for (rule, matched_sels) in active_rules {
+            if !rule
+                .declarations
+                .iter()
+                .any(|d| d.property.starts_with("--") && all_vars.contains(d.property.as_str()))
+            {
+                continue;
+            }
+            for sel in matched_sels {
+                let lower = sel.to_ascii_lowercase();
+                if lower.contains("::") || lower.contains(":before") || lower.contains(":after") {
+                    return AncestorStateVars::Unsupported;
+                }
+                if !selectors.contains(&sel) {
+                    selectors.push(sel);
+                }
+            }
+        }
+    }
+    if selectors.is_empty() {
+        AncestorStateVars::None
+    } else {
+        AncestorStateVars::Selectors(selectors)
+    }
+}
+
+pub(crate) fn target_has_own_state_var_or_decl(
+    html: &str,
+    css: &str,
+    id: Uuid,
+    state: InteractionState,
+    property: &str,
+    viewport_width_px: f64,
+) -> bool {
+    let mut combined_css = css.to_owned();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let doc = CssDocument::parse(&combined_css);
+    let dom = dom_query::Document::from(html);
+    let wrapped = crate::page_code::is_wrapped_control_html(html, id)
+        && crate::page_code::is_wrapped_control_visual_property(property);
+    let subject_sel = if wrapped {
+        format!(
+            r#"[data-d="{id}"] > button:only-child, [data-d="{id}"] > a:only-child, [data-d="{id}"] > input:only-child, [data-d="{id}"] > select:only-child, [data-d="{id}"] > textarea:only-child, [data-desegnos-id="{id}"] > button:only-child, [data-desegnos-id="{id}"] > a:only-child, [data-desegnos-id="{id}"] > input:only-child, [data-desegnos-id="{id}"] > select:only-child, [data-desegnos-id="{id}"] > textarea:only-child"#
+        )
+    } else {
+        format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#)
+    };
+    let subject_nodes = dom.select(&subject_sel);
+    let Some(&subject) = subject_nodes.nodes().first() else {
+        return false;
+    };
+    for rule in &doc.rules {
+        if !rule.media_applies(viewport_width_px) {
+            continue;
+        }
+        let touches = rule.declarations.iter().any(|d| {
+            declaration_covers_property(&d.property, property) || d.property.starts_with("--")
+        });
+        if !touches {
+            continue;
+        }
+        for arm in &rule.selectors {
+            if !arm.states.contains(&state) {
+                continue;
+            }
+            if selector_has_non_subject_state(&arm.full_selector) {
+                continue;
+            }
+            let base = arm.base_selector.trim();
+            if !base.is_empty()
+                && dom
+                    .try_select(base)
+                    .is_some_and(|set| set.nodes().iter().any(|n| n.id == subject.id))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn has_state_dependent_property_for_element(
+    html: &str,
+    css: &str,
+    id: Uuid,
+    property: &str,
+    viewport_width_px: f64,
+) -> bool {
+    let mut combined_css = css.to_owned();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let doc = CssDocument::parse(&combined_css);
+    let mut has_direct = false;
+    let mut state_var_rules = Vec::new();
+    for rule in &doc.rules {
+        if !rule.media_applies(viewport_width_px) {
+            continue;
+        }
+        if !rule
+            .selectors
+            .iter()
+            .any(|arm| !arm.states.is_empty() || arm.has_non_base_pseudo || arm.has_negated_dynamic)
+        {
+            continue;
+        }
+        if rule.declarations.iter().any(|d| declaration_covers_property(&d.property, property)) {
+            has_direct = true;
+            break;
+        }
+        if rule.declarations.iter().any(|d| d.property.starts_with("--")) {
+            state_var_rules.push(rule);
+        }
+    }
+    if has_direct {
+        return true;
+    }
+    if state_var_rules.is_empty() || html.trim().is_empty() {
+        return false;
+    }
+    if !matches!(
+        ancestor_state_var_selectors(html, css, id, property, viewport_width_px),
+        AncestorStateVars::None
+    ) {
+        return true;
+    }
+    let dom = dom_query::Document::from(html);
+    let wrapped = crate::page_code::is_wrapped_control_html(html, id)
+        && crate::page_code::is_wrapped_control_visual_property(property);
+    let subject_sel = if wrapped {
+        format!(
+            r#"[data-d="{id}"] > button:only-child, [data-d="{id}"] > a:only-child, [data-d="{id}"] > input:only-child, [data-d="{id}"] > select:only-child, [data-d="{id}"] > textarea:only-child, [data-desegnos-id="{id}"] > button:only-child, [data-desegnos-id="{id}"] > a:only-child, [data-desegnos-id="{id}"] > input:only-child, [data-desegnos-id="{id}"] > select:only-child, [data-desegnos-id="{id}"] > textarea:only-child"#
+        )
+    } else {
+        format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#)
+    };
+    let subject_nodes = dom.select(&subject_sel);
+    let Some(&subject) = subject_nodes.nodes().first() else {
+        return false;
+    };
+    let mut mutated_vars = std::collections::BTreeSet::new();
+    for rule in state_var_rules {
+        let matches_subject_directly = rule.selectors.iter().any(|arm| {
+            !selector_has_non_subject_state(&arm.full_selector) && {
+                let base = arm.base_selector.trim();
+                !base.is_empty()
+                    && dom
+                        .try_select(base)
+                        .is_some_and(|set| set.nodes().iter().any(|n| n.id == subject.id))
+            }
+        });
+        if matches_subject_directly {
+            for d in &rule.declarations {
+                if d.property.starts_with("--") {
+                    let blocked_by_inline = node_inline_var_decl(subject, &d.property)
+                        .is_some_and(|(inline_imp, non_inherited)| {
+                            non_inherited && (inline_imp || !d.important)
+                        });
+                    if !blocked_by_inline {
+                        mutated_vars.insert(d.property.as_str());
+                    }
+                }
+            }
+        }
+    }
+    if mutated_vars.is_empty() {
+        return false;
+    }
+    let all_vars = collect_mutated_var_closure(&doc, &mutated_vars);
+    let inline_uses = subject.attr("style").is_some_and(|st| {
+        crate::page_code::parse_declarations(&st).into_iter().any(|(k, v)| {
+            declaration_covers_property(&k, property) && all_vars.iter().any(|var| v.contains(var))
+        })
+    });
+    inline_uses
+        || doc.rules.iter().any(|rule| {
+            rule.media_applies(viewport_width_px)
+                && rule.declarations.iter().any(|d| {
+                    declaration_covers_property(&d.property, property)
+                        && all_vars.iter().any(|var| d.value.contains(var))
+                })
+        })
+}
+
 pub(crate) fn rest_priority_override_values(css: &str, id: Uuid) -> BTreeMap<String,String> {
     if !css.contains("@layer desegnos-rest-default") {return BTreeMap::new();}
     let guards=[rest_override_guard(id,false),rest_override_guard(id,true)];
@@ -1541,9 +3641,6 @@ pub(crate) fn write_rest_priority_override(html:&str, css:&str, id:Uuid, propert
     let outer=rest_override_guard(id,false);
     let child=rest_override_guard(id,true);
     let mut selected=[false,false];
-    // Evaluate selectors against the tagged subject, independently of
-    // @media and @container activation: all potential rest wins are edited.
-    // Preserve matching criteria and scoping; don't rewrite author text.
     struct Context<'a> { html:&'a str, id:Uuid, property:&'a str, value:&'a str, guards:[&'a str;2], wrapped:bool }
     fn match_subject(cx:&Context<'_>, selector:&str, scopes:&[CssScopeContext], child:bool)->bool {
         crate::authored_geometry::scoped_selector_matches_hook(cx.html,scopes,
@@ -1615,8 +3712,6 @@ pub(crate) fn write_rest_priority_override(html:&str, css:&str, id:Uuid, propert
     }
     let cx=Context{html,id,property,value,guards:[&outer,&child],wrapped};
     let mut out=walk(&cx,css,None,&[],&mut selected,false)?;
-    // Opacity composes between wrapper and real control, rather than
-    // cascading across them. Avoid silently setting two multipliers.
     if wrapped&&property=="opacity"&&selected==[true,true] {return None}
     let fallback=if wrapped&&!selected[0]{&child}else{&outer};
     let declaration="@layer desegnos-rest-default;";
@@ -1625,7 +3720,6 @@ pub(crate) fn write_rest_priority_override(html:&str, css:&str, id:Uuid, propert
     Some(out)
 }
 
-/// Parse an inline HTML `style="..."` attribute via `lightningcss` with error recovery.
 pub fn parse_inline_style_declarations(inline_css: &str) -> Vec<CssDeclaration> {
     if inline_css.trim().is_empty() {
         return Vec::new();
@@ -1648,15 +3742,17 @@ fn convert_media_list(list: &MediaList<'_>) -> MediaQueryNode {
 }
 
 fn convert_media_query(mq: &MediaQuery<'_>) -> MediaQueryNode {
-    let media_type_matches = match mq.media_type {
-        MediaType::All | MediaType::Screen => true,
-        MediaType::Print | MediaType::Custom(_) => false,
+    let media_type = match mq.media_type {
+        MediaType::All => MediaTypeKind::All,
+        MediaType::Screen => MediaTypeKind::Screen,
+        MediaType::Print => MediaTypeKind::Print,
+        MediaType::Custom(_) => MediaTypeKind::Other,
     };
     let negated = mq.qualifier == Some(Qualifier::Not);
     let condition = mq.condition.as_ref().map(convert_media_condition);
     MediaQueryNode::Single {
         negated,
-        media_type_matches,
+        media_type,
         condition,
     }
 }
@@ -1735,7 +3831,7 @@ fn convert_media_condition(cond: &MediaCondition<'_>) -> MediaCondNode {
             op: *operator,
             items: conditions.iter().map(convert_media_condition).collect(),
         },
-        MediaCondition::Unknown(_) => MediaCondNode::Bool(true),
+        MediaCondition::Unknown(_) => MediaCondNode::Unknown,
     }
 }
 
@@ -1758,7 +3854,7 @@ fn convert_media_feature(feature: &QueryFeature<'_, MediaFeatureId>) -> MediaCon
         QueryFeature::Range { name, operator, value }
             if matches!(name, MediaFeatureName::Standard(MediaFeatureId::Width)) =>
         {
-            length_to_px(value).map_or(MediaCondNode::Bool(true), |px| MediaCondNode::WidthRange {
+            length_to_px(value).map_or(MediaCondNode::Unknown, |px| MediaCondNode::WidthRange {
                 op: *operator,
                 px,
             })
@@ -1766,10 +3862,28 @@ fn convert_media_feature(feature: &QueryFeature<'_, MediaFeatureId>) -> MediaCon
         QueryFeature::Plain { name, value }
             if matches!(name, MediaFeatureName::Standard(MediaFeatureId::Width)) =>
         {
-            length_to_px(value).map_or(MediaCondNode::Bool(true), |px| MediaCondNode::WidthRange {
+            length_to_px(value).map_or(MediaCondNode::Unknown, |px| MediaCondNode::WidthRange {
                 op: MediaFeatureComparison::Equal,
                 px,
             })
+        }
+        QueryFeature::Plain { name, value } => {
+            let Ok(raw_name) = name.to_css_string(PrinterOptions::default()) else {
+                return MediaCondNode::Unknown;
+            };
+            let Ok(raw_val) = value.to_css_string(PrinterOptions::default()) else {
+                return MediaCondNode::Unknown;
+            };
+            let canon_name = raw_name.trim().to_ascii_lowercase();
+            let canon_val = raw_val.trim().to_ascii_lowercase();
+            if known_discrete_feature_domain(&canon_name).is_some() && !canon_val.is_empty() {
+                MediaCondNode::Feature {
+                    name: canon_name,
+                    value: canon_val,
+                }
+            } else {
+                MediaCondNode::Unknown
+            }
         }
         QueryFeature::Interval {
             name,
@@ -1785,16 +3899,13 @@ fn convert_media_feature(feature: &QueryFeature<'_, MediaFeatureId>) -> MediaCon
                     end_op: *end_operator,
                     end_px,
                 },
-                _ => MediaCondNode::Bool(true),
+                _ => MediaCondNode::Unknown,
             }
         }
-        _ => MediaCondNode::Bool(true),
+        _ => MediaCondNode::Unknown,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared shorthand CSS parsers & surgical property override helpers (moved from UI)
-// ---------------------------------------------------------------------------
 
 pub fn strip_css_important(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -2299,9 +4410,6 @@ pub(crate) fn managed_selector_prefix(html: &str, id: Uuid) -> &'static str {
     }
 }
 
-/// Applies a base-element CSS property (`transition`, etc.) for `id` so it wins the CSS
-/// cascade even over higher-specificity authored `!important` rules (e.g. `main#hero a.download`),
-/// without rewriting shared authored rules.
 pub fn apply_base_css_override(
     html: &str,
     css: &str,
@@ -2359,8 +4467,6 @@ pub fn apply_base_css_override(
     (hi_css, hi_selector, Some(imp))
 }
 
-/// Removes a base-element CSS property (`transition`, etc.) for `id` without
-/// rewriting shared authored CSS rules.
 pub fn remove_base_css_override(
     html: &str,
     css: &str,
@@ -2634,11 +4740,9 @@ mod tests {
         let s1 = crate::resolve_element_style_from_shared_code_for_width(&live, id, &base, 1280.0);
         assert_eq!(s1.fill.as_deref(), Some("#112233"));
 
-        // Save an undo snapshot, mutate in-place via DerefMut, verify instant invalidation.
         let undo_snap = live.clone();
         assert!(live.same_snapshot(&undo_snap));
         let v_before_mut = live.version();
-        // With refcount > 1, DerefMut detaches and resets caches cleanly without mutating undo_snap.
         live.css = ".box { background-color: #aa1122; opacity: 0.9; }".into();
         assert_ne!(live.version(), v1);
         assert_eq!(undo_snap.version(), v_before_mut);
@@ -2648,12 +4752,10 @@ mod tests {
         assert_eq!(s2.fill.as_deref(), Some("#aa1122"));
         assert!((s2.opacity - 0.9).abs() < 1e-6);
 
-        // Also test unique-owner in-place DerefMut invalidation.
         live.css = ".box { background-color: #336699; opacity: 0.5; }".into();
         let s3 = crate::resolve_element_style_from_shared_code_for_width(&live, id, &base, 1280.0);
         assert_eq!(s3.fill.as_deref(), Some("#336699"));
 
-        // Restoring the undo snapshot yields exact original styles with zero stale state.
         let restored = crate::resolve_element_style_from_shared_code_for_width(&undo_snap, id, &base, 1280.0);
         assert_eq!(restored, s1);
     }
@@ -2696,9 +4798,7 @@ mod tests {
         )
         .style;
         let desktop = crate::resolve_element_style_from_shared_code_for_width(&code, box_id, &base, 1280.0);
-        // Earlier @layer (base) !important beats later @layer (theme) !important and unlayered !important.
         assert_eq!(desktop.fill.as_deref(), Some("#111111"));
-        // Unlayered normal beats @layer normal.
         assert!((desktop.opacity - 0.8).abs() < 1e-6);
         assert!((desktop.text_style.letter_spacing - 2.0).abs() < 1e-6);
 

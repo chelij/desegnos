@@ -457,9 +457,6 @@ pub struct PageSize {
     source: crate::SharedPageCode,
 }
 
-/// The v15 inline layout record. SQLite usually attaches the source files
-/// separately. Keep compatibility input shape out of the live layout serde
-/// implementation so retiring the legacy store does not change old files.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredPageSize {
@@ -520,9 +517,6 @@ impl From<PageSize> for StoredPageSize {
     }
 }
 
-/// The historic boundary record shared by inline JSON and SQLite parts.
-/// Source text sits in separate SQLite parts; standalone artwork never
-/// writes a parallel element tree into this record.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutFileMetadata<'a> {
@@ -551,9 +545,6 @@ impl Serialize for PageSize {
     }
 }
 
-/// Read view of the only artwork an editor consumer should use for a layout.
-/// Historical wire fields are interpreted here; a document never exposes an
-/// Element tree through this view.
 pub enum LayoutArtwork<'a> {
     Document(&'a crate::SharedPageCode),
     Compatibility {
@@ -563,7 +554,6 @@ pub enum LayoutArtwork<'a> {
 }
 
 impl PageSize {
-    /// New editor artboards start with document ownership immediately.
     pub fn new_document(
         id: Uuid, label: String, width: u32, height: u32,
         kind: BoundaryKind, x: f64, y: f64,
@@ -576,7 +566,6 @@ impl PageSize {
         }
     }
 
-    /// Empty destination data before a command copies or initializes source.
     #[doc(hidden)]
     pub fn new_layout_draft(
         id: Uuid, label: String, width: u32, height: u32, kind: BoundaryKind, x: f64, y: f64,
@@ -630,8 +619,6 @@ impl PageSize {
         }
     }
 
-    /// Create a checked render snapshot without exposing a mutable reference
-    /// to the active artwork. Live editor changes still use DocTransaction.
     pub fn with_preview_code(&self, code: crate::SharedPageCode) -> Result<Self> {
         let mut snapshot = self.clone();
         #[cfg(feature = "legacy-layout-fixtures")]
@@ -643,10 +630,6 @@ impl PageSize {
         Ok(snapshot)
     }
 
-    /// Trusted, ephemeral Play rendering. The caller passes the original
-    /// layout's generated runtime snapshot and its explicit visibility state.
-    /// Author edits continue through install_document_source; a Play program
-    /// is not published to canonical source or history.
     pub fn with_play_preview_code(&self, mut code: crate::SharedPageCode,
         visibility: &std::collections::BTreeMap<Uuid,bool>) -> Result<Self> {
         let Some(original)=self.document_source()else{return self.with_preview_code(code)};
@@ -692,7 +675,6 @@ impl PageSize {
         }
     }
 
-    /// Legacy mutation cannot turn a document layout back into a model.
     pub fn legacy_model_mut(&mut self) -> Option<&mut RootElements> {
         #[cfg(not(feature = "legacy-layout-fixtures"))]
         return None;
@@ -703,8 +685,6 @@ impl PageSize {
         }
     }
 
-    /// Construct historical fixture/input state before opening a session.
-    /// Do not use this for mutations of live project artwork.
     #[doc(hidden)]
     #[cfg(feature = "legacy-layout-fixtures")]
     pub fn legacy_elements_mut(&mut self) -> &mut RootElements {
@@ -727,7 +707,6 @@ impl PageSize {
         }
     }
 
-    /// Reattach an existing compatibility source, including SQLite parts.
     #[doc(hidden)]
     #[cfg(feature = "legacy-layout-fixtures")]
     pub fn replace_file_code(&mut self, code: Option<crate::SharedPageCode>) {
@@ -759,7 +738,6 @@ impl PageSize {
         ensure(elements.is_empty(), "This layout uses an older artwork format.")
     }
 
-    /// Stage model-backed input. Ordinary document edits do not use it.
     #[doc(hidden)]
     #[cfg(feature = "legacy-layout-fixtures")]
     pub fn replace_legacy_elements(&mut self, elements: RootElements) {
@@ -774,7 +752,6 @@ impl PageSize {
             if elements.is_empty() && !code.has_model_slots())
     }
 
-    /// A layout may be blank but must not need the old artwork tree or slots.
     pub fn document_source(&self) -> Option<&crate::SharedPageCode> {
         #[cfg(not(feature = "legacy-layout-fixtures"))]
         return Some(&self.source);
@@ -785,21 +762,28 @@ impl PageSize {
         }
     }
 
-    /// Install a checked standalone document, never a second model mirror.
-    /// Conversion and explicit layout replacement validate their ownership
-    /// and fidelity before calling this representation boundary.
     pub(crate) fn install_document_source(&mut self, mut source: crate::SharedPageCode) -> Result<()> {
         ensure(!source.has_model_slots(),
             "This layout has no legacy artwork to expand. Replace the model placeholder with actual HTML or SVG.")?;
-        // Negative Stack gap is an owned, derived CSS modifier. Reconcile
-        // its participants and authored terms in the same canonical source
-        // transaction for every publishing route, including Code/AI, layer
-        // insertion, visibility, Position and duplicate. Normal documents
-        // never incur this additional cascade work.
         if (source.css.contains("/* desegnos-negative-stack-gap:")||source.css.contains("/* end desegnos-negative-stack-gap:")||source.css.contains(":not(#__desegnos_gap)"))
             && self.document_source().is_none_or(|before|!before.same_snapshot(&source)){
             let css=crate::document_stack::reconcile_negative_stack_gaps(&source,f64::from(self.width))?;
             if css!=source.css{source.css=css;}
+        }
+        if (source.html.contains("data-d-stroke-box-align")
+            || source.html.contains("desegnos:stroke-align")
+            || source.css.contains("/* desegnos-stroke-align:")
+            || source.css.contains("/* end desegnos-stroke-align:"))
+            && self.document_source().is_none_or(|before| !before.same_snapshot(&source))
+        {
+            let (html, css) =
+                crate::document_vector::reconcile_box_stroke_alignments(&source, f64::from(self.width))?;
+            if html != source.html {
+                source.html = html;
+            }
+            if css != source.css {
+                source.css = css;
+            }
         }
         if self.document_source().is_none_or(|before| !before.same_layer_structure(&source)) {
             source.layer_index().map_err(|error| Error(format!("{}: {error}", self.label)))?;
@@ -1044,8 +1028,6 @@ pub struct ReferencePlacement {
     pub y: f64,
 }
 
-/// The picture on the reference board is only a preview. The editable
-/// artwork remains an owned document fragment, including its exact hooks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentReferenceArtwork {
@@ -1189,13 +1171,21 @@ pub enum PlayAction {
     Swap { element: Uuid, with_element: Uuid },
     OpenOverlay { settings: OverlaySettings },
     ScrollToSection { settings: ScrollToSectionSettings },
+    GoToPage { settings: GoToPageSettings },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoToPageSettings {
+    #[serde(default)]
+    pub owned: bool,
+    #[serde(default)]
+    pub previous_kind: PointerKind,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScrollToSectionSettings {
-    /// Only a generated Behaviour action owns the pointer itself. Existing
-    /// annotated pointers retain their original kind when the action is removed.
     #[serde(default)]
     pub owned: bool,
     #[serde(default)]
@@ -1213,8 +1203,6 @@ pub struct OverlaySettings {
     pub dim: bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub close: Option<Uuid>,
-    /// Only a generated Behaviour action owns the pointer itself. Existing
-    /// annotated pointers retain their original kind when the action is removed.
     #[serde(default)] pub owned: bool,
     #[serde(default)] pub previous_kind: PointerKind,
 }
@@ -1229,9 +1217,51 @@ impl Pointer {
             _ => None,
         }
     }
-    pub fn has_builtin_web_action(&self) -> bool {
-        self.overlay().is_some() || self.scroll_to_section().is_some()
+    pub fn go_to_page(&self) -> Option<&GoToPageSettings> {
+        match &self.play {
+            Some(PlayAction::GoToPage { settings }) => Some(settings),
+            _ => None,
+        }
     }
+    pub fn has_builtin_web_action(&self) -> bool {
+        self.overlay().is_some() || self.scroll_to_section().is_some() || self.go_to_page().is_some()
+    }
+}
+
+pub fn suggested_page_path(name: &str, paths: &[String]) -> String {
+    const RESERVED: [&str; 20] = [
+        "assets", "src", "node_modules", "con", "prn", "aux", "nul", "com1", "com2", "com3",
+        "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
+    ];
+    let mut slug = String::new();
+    let mut dash = false;
+    for character in name.trim().to_lowercase().chars() {
+        if character.is_alphanumeric() {
+            slug.push(character);
+            dash = false;
+        } else if !slug.is_empty() && !dash {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    let mut slug = slug.trim_end_matches('-').to_owned();
+    if slug.is_empty() {
+        slug = "page".into();
+    }
+    if RESERVED.contains(&slug.as_str()) {
+        slug.push_str("-page");
+    }
+    let base = format!("/{slug}");
+    let mut path = base.clone();
+    let mut suffix = 2;
+    while paths
+        .iter()
+        .any(|existing| existing.to_lowercase() == path.to_lowercase())
+    {
+        path = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    path
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1271,6 +1301,108 @@ pub struct ExportRecord {
     pub behaviours: BTreeMap<Uuid, crate::export::ExportBehaviour>,
 }
 
+pub fn is_portable_absolute_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return false;
+    }
+    let normalized = path.replace('\\', "/");
+    if let Some(after_slashes) = normalized.strip_prefix("//") {
+        let mut parts = after_slashes.split('/');
+        let first = parts.next().unwrap_or("");
+        if first == "." {
+            return false;
+        }
+        if first == "?" {
+            let Some(rest) = path.strip_prefix(r"\\?\") else {
+                return false;
+            };
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.starts_with("globalroot")
+                || rest_lower.starts_with("device")
+                || rest_lower.starts_with("pipe")
+                || rest_lower.starts_with("volume")
+            {
+                return false;
+            }
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return true;
+            }
+            if let Some(unc) = rest.strip_prefix(r"UNC\").or_else(|| rest.strip_prefix(r"unc\")) {
+                let mut unc_parts = unc.split(['\\', '/']).filter(|s| !s.is_empty());
+                let Some(server) = unc_parts.next() else {
+                    return false;
+                };
+                let Some(share) = unc_parts.next() else {
+                    return false;
+                };
+                return server != "." && server != "?" && share != "." && share != "?";
+            }
+            return false;
+        }
+        if !path.starts_with(r"\\") {
+            return false;
+        }
+        let share = parts.find(|s| !s.is_empty());
+        return !first.is_empty()
+            && first != "."
+            && first != "?"
+            && !matches!(share, None | Some("." | "?"));
+    }
+    if path.starts_with('/') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    false
+}
+
+pub fn is_safe_host_absolute_dir(path: &std::path::Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if !is_portable_absolute_path(raw) || !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut comps = path.components();
+        let Some(Component::Prefix(prefix)) = comps.next() else {
+            return false;
+        };
+        match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                matches!(comps.next(), Some(Component::RootDir))
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let server_ok = !matches!(server.to_str(), None | Some("" | "." | ".." | "?"));
+                let share_ok = !matches!(share.to_str(), None | Some("" | "." | ".." | "?"));
+                server_ok && share_ok
+            }
+            Prefix::DeviceNS(_) | Prefix::Verbatim(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 impl ExportRecord {
     pub fn validate(&self) -> Result<()> {
         ensure(!self.id.is_nil(), "An export needs a nonempty identifier.")?;
@@ -1282,7 +1414,7 @@ impl ExportRecord {
         ensure(
             self.destination.len() <= MAX_EXPORT_DESTINATION
                 && (!self.destination.contains('\0'))
-                && (std::path::Path::new(&self.destination).is_absolute()
+                && (is_portable_absolute_path(&self.destination)
                     || (self.destination.is_empty() && self.pages.is_empty() && self.version == 0)),
             "An export destination must be absolute, or empty for a behaviour-only cache.",
         )?;
@@ -1451,6 +1583,33 @@ impl Pointer {
                     ) if a == b && s == t && x != y
                 ),
                 "Choose distinct trigger and target layers in the same layout.",
+            )?;
+        }
+        if self.go_to_page().is_some() {
+            ensure(
+                self.kind == PointerKind::Change,
+                "A go-to-page action must be a change pointer.",
+            )?;
+            let valid_endpoints = match (&self.from, &self.to) {
+                (
+                    PointerSource::Element {
+                        page_id: a,
+                        size_id: Some(_),
+                        ..
+                    },
+                    PointerTarget::Boundary { page_id: b, .. },
+                ) => a != b && !b.is_nil(),
+                (
+                    PointerSource::Element {
+                        size_id: Some(_), ..
+                    },
+                    PointerTarget::Url { url },
+                ) => !url.trim().is_empty(),
+                _ => false,
+            };
+            ensure(
+                valid_endpoints,
+                "Choose a trigger layer and a distinct destination page or URL.",
             )?;
         }
         Ok(())
@@ -1898,22 +2057,19 @@ impl DesignTokens {
             )
         })?;
         let mut ids = BTreeSet::new();
-        for entry in self
+        for (kind, entry) in self
             .spacing
             .iter()
-            .chain(self.radii.iter())
-            .chain(self.shadows.iter())
+            .map(|e| ("spacing", e))
+            .chain(self.radii.iter().map(|e| ("radii", e)))
+            .chain(self.shadows.iter().map(|e| ("shadows", e)))
         {
             ensure(
                 !entry.id.is_nil() && ids.insert(entry.id),
                 "Design token identifiers must be nonempty and unique.",
             )?;
             validate_text(&entry.name, "Token name", crate::limits::MAX_NAME_CHARS, true)?;
-            validate_text(&entry.value, "Token value", 256, true)?;
-            ensure(
-                !entry.value.contains([';', '{', '}']),
-                "Token value cannot contain CSS delimiters.",
-            )?;
+            validate_design_token_value(kind, &entry.value)?;
         }
         let mut dark_ids = BTreeSet::new();
         for colour in &self.dark_colours {
@@ -1931,6 +2087,330 @@ impl DesignTokens {
         }
         Ok(())
     }
+}
+
+fn css_parens_balanced_and_clean(raw: &str) -> bool {
+    if raw.contains([';', '{', '}', '"', '\'', '\\', '\n', '\r'])
+        || raw.contains("/*")
+        || raw.contains("*/")
+    {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("url(") || lower.contains("!important") {
+        return false;
+    }
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn find_first_css_var(raw: &str) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let lower = raw.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 <= lbytes.len() {
+        if &lbytes[i..i + 4] == b"var(" {
+            let boundary = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_');
+            if boundary {
+                let mut depth = 0i32;
+                for (j, &b) in bytes.iter().enumerate().skip(i + 3) {
+                    match b {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some((i, j + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_var_name_and_fallback(inner: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    let mut comma_pos = None;
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                comma_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (name, fallback) = match comma_pos {
+        Some(pos) => (inner[..pos].trim(), Some(inner[pos + 1..].trim())),
+        None => (inner.trim(), None),
+    };
+    let valid_name = name.starts_with("--")
+        && name.len() > 2
+        && name[2..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !valid_name {
+        return None;
+    }
+    if fallback.is_some_and(str::is_empty) {
+        return None;
+    }
+    Some((name, fallback))
+}
+
+fn split_top_level_css_whitespace(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    parts.push(&raw[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&raw[s..]);
+    }
+    parts
+}
+
+fn split_top_level_css_slash(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in raw.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => {
+                parts.push(raw[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(raw[start..].trim());
+    parts
+}
+
+fn has_nonzero_unitless_top_level_length(raw: &str) -> bool {
+    let mut input = cssparser::ParserInput::new(raw);
+    let mut parser = cssparser::Parser::new(&mut input);
+    while let Ok(token) = parser.next() {
+        if let cssparser::Token::Number { value, .. } = token
+            && *value != 0.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn css_length_text_is_negative(css_text: &str) -> bool {
+    let trimmed = css_text.trim();
+    let Some(rest) = trimmed.strip_prefix('-') else {
+        return false;
+    };
+    let end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if end == 0 {
+        return false;
+    }
+    rest[..end].parse::<f64>().is_ok_and(|n| n > 0.0)
+}
+
+fn is_negative_css_length(len: &lightningcss::values::length::Length) -> bool {
+    use lightningcss::stylesheet::PrinterOptions;
+    use lightningcss::traits::ToCss;
+    len.to_css_string(PrinterOptions::default())
+        .is_ok_and(|s| css_length_text_is_negative(&s))
+}
+
+fn is_negative_css_length_percentage(
+    len: &lightningcss::values::length::LengthPercentage,
+) -> bool {
+    use lightningcss::stylesheet::PrinterOptions;
+    use lightningcss::traits::ToCss;
+    len.to_css_string(PrinterOptions::default())
+        .is_ok_and(|s| css_length_text_is_negative(&s))
+}
+
+fn parse_spacing_with_lightningcss(raw: &str) -> bool {
+    use lightningcss::traits::Parse;
+    use lightningcss::values::length::LengthPercentage;
+    if has_nonzero_unitless_top_level_length(raw) {
+        return false;
+    }
+    let mut input = cssparser::ParserInput::new(raw);
+    let mut parser = cssparser::Parser::new(&mut input);
+    let mut count = 0usize;
+    while !parser.is_exhausted() {
+        if count >= 4 {
+            return false;
+        }
+        if LengthPercentage::parse(&mut parser).is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    (1..=4).contains(&count)
+}
+
+fn parse_radius_with_lightningcss(raw: &str) -> bool {
+    use lightningcss::properties::{Property, PropertyId};
+    use lightningcss::stylesheet::ParserOptions;
+    use lightningcss::vendor_prefix::VendorPrefix;
+    if has_nonzero_unitless_top_level_length(raw) {
+        return false;
+    }
+    let halves = split_top_level_css_slash(raw);
+    if !(1..=2).contains(&halves.len())
+        || halves.iter().any(|half| {
+            let parts = split_top_level_css_whitespace(half);
+            parts.is_empty() || parts.iter().any(|p| p.starts_with('-'))
+        })
+    {
+        return false;
+    }
+    match Property::parse_string(
+        PropertyId::BorderRadius(VendorPrefix::None),
+        raw,
+        ParserOptions::default(),
+    ) {
+        Ok(Property::BorderRadius(br, _)) => ![
+            &br.top_left.0,
+            &br.top_left.1,
+            &br.top_right.0,
+            &br.top_right.1,
+            &br.bottom_right.0,
+            &br.bottom_right.1,
+            &br.bottom_left.0,
+            &br.bottom_left.1,
+        ]
+        .into_iter()
+        .any(is_negative_css_length_percentage),
+        _ => false,
+    }
+}
+
+fn parse_shadow_with_lightningcss(raw: &str) -> bool {
+    use lightningcss::properties::{Property, PropertyId};
+    use lightningcss::stylesheet::ParserOptions;
+    use lightningcss::vendor_prefix::VendorPrefix;
+    if raw.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    if has_nonzero_unitless_top_level_length(raw) {
+        return false;
+    }
+    match Property::parse_string(
+        PropertyId::BoxShadow(VendorPrefix::None),
+        raw,
+        ParserOptions::default(),
+    ) {
+        Ok(Property::BoxShadow(shadows, _)) => {
+            !shadows.is_empty() && shadows.iter().all(|s| !is_negative_css_length(&s.blur))
+        }
+        _ => false,
+    }
+}
+
+fn validate_design_token_inner(kind: &str, raw: &str, depth: usize) -> Result<()> {
+    let trimmed = raw.trim();
+    ensure(
+        !trimmed.is_empty() && depth <= 8 && css_parens_balanced_and_clean(trimmed),
+        "Token value cannot contain CSS delimiters, unbalanced parentheses, or empty expressions.",
+    )?;
+    if let Some((start, end)) = find_first_css_var(trimmed) {
+        let inner = &trimmed[start + 4..end - 1];
+        let Some((_name, fallback)) = split_var_name_and_fallback(inner) else {
+            return Err(Error("CSS var() token must reference a valid --custom-property name with a non-empty fallback if given.".into()));
+        };
+        let is_whole = start == 0 && end == trimmed.len();
+        if let Some(fb) = fallback {
+            if is_whole {
+                return validate_design_token_inner(kind, fb, depth + 1);
+            }
+            let substituted = format!("{}{}{}", &trimmed[..start], fb, &trimmed[end..]);
+            return validate_design_token_inner(kind, &substituted, depth + 1);
+        }
+        if is_whole {
+            return Ok(());
+        }
+        let as_length = format!("{}1px{}", &trimmed[..start], &trimmed[end..]);
+        if validate_design_token_inner(kind, &as_length, depth + 1).is_ok() {
+            return Ok(());
+        }
+        if matches!(kind, "shadows" | "shadow") {
+            let as_color = format!("{}#000000{}", &trimmed[..start], &trimmed[end..]);
+            if validate_design_token_inner(kind, &as_color, depth + 1).is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(Error("CSS var() expression is not valid in this design token.".into()));
+    }
+
+    match kind {
+        "spacing" => ensure(
+            parse_spacing_with_lightningcss(trimmed),
+            "Spacing token value must be a valid CSS length (for example 16px, 1rem, or calc(1rem + 4px)).",
+        ),
+        "radii" | "radius" => ensure(
+            parse_radius_with_lightningcss(trimmed),
+            "Radius token value must be a non-negative CSS length (for example 8px, 50%, calc(12px / 2), or var(--radius-md)).",
+        ),
+        "shadows" | "shadow" => ensure(
+            parse_shadow_with_lightningcss(trimmed),
+            "Shadow token value must be valid CSS box-shadow syntax (for example 0 4px 12px rgba(0, 0, 0, 0.12) or none).",
+        ),
+        _ => Err(Error("Unsupported design token category.".into())),
+    }
+}
+
+pub fn validate_design_token_value(kind: &str, value: &str) -> Result<()> {
+    validate_text(value, "Token value", 256, true)?;
+    validate_design_token_inner(kind, value, 0)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2049,9 +2529,6 @@ pub struct ProjectStyles {
     pub page_backgrounds: BTreeMap<Uuid, Uuid>,
 }
 impl ProjectStyles {
-    /// Older files stored Dark entries separately, sometimes by name only.
-    /// Prefer exact token identity; accept a unique legacy name match until
-    /// the token is edited, when the command canonicalizes the pair.
     pub fn dark_colour_style(&self, id: Uuid) -> Option<&ColourStyle> {
         let light=self.colours.iter().find(|c|c.id==id)?;
         self.tokens.dark_colours.iter().find(|c|c.id==id).or_else(||{
@@ -2199,7 +2676,6 @@ impl ProjectStyles {
     }
 }
 
-/// An editor-only guide in project canvas coordinates.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RulerGuide {
@@ -2208,8 +2684,6 @@ pub struct RulerGuide {
     pub position: f64,
 }
 
-/// Private editor notes, kept out of the authored/exported document.
-/// There is no layout, styling, or geometry here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentLayerNotes {
@@ -2266,6 +2740,8 @@ pub struct Project {
     pub imported_identity: Option<crate::identity::ImportedIdentity>,
     #[serde(default)]
     pub pictures: BTreeMap<Uuid, crate::project_assets::PictureData>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub staged_picture_ids: BTreeSet<Uuid>,
     #[serde(default)]
     pub reference: Vec<ReferenceItem>,
     #[serde(default)]
@@ -2315,8 +2791,6 @@ impl Project {
     }
 
     pub(crate) fn normalize_document_layout_storage(&mut self) -> Result<()> {
-        // Do not clone untouched page/layout vectors. Only a legacy command
-        // removing the last stored root can leave a now-standalone record.
         let ready: Vec<_> = self.pages.iter().flat_map(|page| page.sizes.iter()
             .filter(|layout| layout.needs_document_normalization())
             .map(|layout| (page.id,layout.id))).collect();
@@ -2376,8 +2850,6 @@ impl Project {
         validate_text(name, "Project name", crate::limits::MAX_NAME_CHARS, true)
     }
 
-    /// Incremental validation for compact root-rectangle edits on one already-validated layout.
-    /// Avoids re-validating every page, layout, request, pointer, and picture across the project.
     pub fn validate_layout_rects(
         &self,
         page_id: Uuid,
@@ -2410,7 +2882,6 @@ impl Project {
         Ok(())
     }
 
-    /// Incremental validation for a single layout on an already-validated project.
     pub fn validate_layout(&self, page_id: Uuid, size_id: Uuid) -> Result<()> {
         ensure(
             self.schema_version == SCHEMA_VERSION,
@@ -2626,8 +3097,6 @@ impl Project {
         let mut paths = BTreeSet::new();
         let mut element_count = 0_usize;
         let mut layout_links = BTreeMap::new();
-        // v14 stored one tree for as many as eight layouts. Keep the largest ordinary
-        // pre-migration project valid after materializing those layouts.
         let element_limit = crate::limits::MAX_ELEMENTS * MAX_PAGE_SIZES;
         for page in &self.pages {
             ensure(ids.insert(page.id), "Project identifiers must be unique.")?;
@@ -2808,7 +3277,7 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod shared_code_tests {
-    use super::{BoundaryKind, PageSize, RootElements, SharedSizes};
+    use super::{BoundaryKind, RootElements, SharedSizes};
     use crate::PageCode;
     use uuid::Uuid;
 
@@ -2890,8 +3359,6 @@ mod physical_layout_artwork_tests {
         let rendered = size.with_preview_code(preview.clone()).unwrap();
         assert!(rendered.document_source().unwrap().same_snapshot(&preview));
         assert!(size.document_source().unwrap().same_snapshot(&source));
-        // Preview drafts cannot reintroduce historical slots despite being
-        // temporary. Fixture-only mutation still exercises validation itself.
         preview.html = format!(
             r#"<main><template data-d="{}" data-desegnos-model></template></main>"#,
             Uuid::new_v4(),
@@ -2900,5 +3367,99 @@ mod physical_layout_artwork_tests {
         assert!(size.document_source().unwrap().same_snapshot(&source));
         size.code_mut().unwrap().html = preview.html.clone();
         assert!(size.validate().unwrap_err().0.contains("cannot use a legacy model placeholder"));
+    }
+
+    #[test]
+    fn portable_absolute_export_destinations_validate_across_operating_systems() {
+        for valid in [
+            "/home/alice/exports/my-site",
+            "/Users/alice/Desktop/site",
+            r"C:\Users\alice\Exports\my-site",
+            "D:/Exports/my-site",
+            r"\\?\C:\Users\alice\Exports\my-site",
+            r"\\?\UNC\fileserver\share",
+            r"\\?\UNC\fileserver\share\",
+            r"\\?\UNC\fileserver\share\site",
+            r"\\fileserver\share",
+            r"\\fileserver\share\",
+            r"\\fileserver\share\site",
+        ] {
+            assert!(is_portable_absolute_path(valid), "expected valid portable absolute path: {valid}");
+            let record = ExportRecord {
+                id: Uuid::new_v4(),
+                project_id: Uuid::new_v4(),
+                version: 1,
+                destination: valid.into(),
+                exported_at: "2026-12-26T00:00:00Z".into(),
+                pages: vec![],
+                pointers: BTreeMap::new(),
+                behaviours: BTreeMap::new(),
+            };
+            record.validate().unwrap_or_else(|e| panic!("ExportRecord failed for {valid}: {e}"));
+        }
+        #[cfg(windows)]
+        {
+            for native_valid in [
+                r"C:\",
+                "C:/",
+                r"C:\Users\alice\My Site",
+                "D:/Exports/my site",
+                r"\\?\C:\",
+                r"\\?\C:\Users\alice\Exports",
+                r"\\?\UNC\fictional-desegnos-fixture\share",
+                r"\\?\UNC\fictional-desegnos-fixture\share\",
+                r"\\?\UNC\fictional-desegnos-fixture\share\nested",
+                r"\\fictional-desegnos-fixture\share",
+                r"\\fictional-desegnos-fixture\share\",
+                r"\\fictional-desegnos-fixture\share\nested",
+            ] {
+                assert!(
+                    is_safe_host_absolute_dir(std::path::Path::new(native_valid)),
+                    "expected valid Windows host absolute dir: {native_valid}"
+                );
+            }
+            for native_invalid in [
+                "/home/alice/exports",
+                "C:relative",
+                r"\\.\C:\",
+                r"\\./pipe\fixture",
+                r"\\./C:\fixture",
+                r"\\?/GLOBALROOT\fixture",
+                r"/\.\pipe\fixture",
+                r"/\?\GLOBALROOT\fixture",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+                r"\\?\UNC\.\share",
+                r"\\?\UNC\?\share",
+                r"\\?\UNC\server\.",
+                r"\\server\.",
+            ] {
+                assert!(
+                    !is_safe_host_absolute_dir(std::path::Path::new(native_invalid)),
+                    "expected rejected Windows host dir: {native_invalid}"
+                );
+            }
+        }
+        for invalid in [
+            "",
+            "relative/path",
+            "C:relative-without-slash",
+            "/home/alice/../etc/passwd",
+            r"C:\Users\alice\..\secret",
+            r"\\onlyserver",
+            r"\\.\C:\",
+            r"\\.\pipe\docker_engine",
+            r"\\./pipe\fixture",
+            r"\\./C:\fixture",
+            r"\\?/GLOBALROOT\fixture",
+            r"/\.\pipe\fixture",
+            r"/\?\GLOBALROOT\fixture",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"\\?\Device\HarddiskVolume1",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\",
+            "//./C:/Users/alice",
+            "bad\0path",
+        ] {
+            assert!(!is_portable_absolute_path(invalid), "expected invalid path rejected: {invalid}");
+        }
     }
 }

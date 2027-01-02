@@ -1,6 +1,3 @@
-// Test-only: observe the statuses that CEF's own Linux parents reap, without
-// ptrace, sandbox changes, or replacing any signal handler. PIDs in zygote
-// records are relative to its PID namespace; the /proc probe tracks host PIDs.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -17,8 +14,6 @@ static int audit_target(pid_t pid) {
     if (strncmp(executable, "desegnos-cef-worker", sizeof("desegnos-cef-worker")-1) == 0) return 1;
     if (pid <= 0 || strcmp(executable, "desegnos-gpui") != 0) return 0;
     int saved_errno = errno;
-    // Check the GPUI worker before the wait consumes /proc/<pid>. Other
-    // editor children (backend, portal helpers) are outside this assertion.
     char path[80], name[24];
     snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);

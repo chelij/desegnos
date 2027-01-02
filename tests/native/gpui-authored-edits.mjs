@@ -39,7 +39,6 @@ export async function verifyAuthoredCanvas({
   await sleep(310);
   await input({action:'drag',from:at,to:afterPoint});
   await sleep(600);
-  // Inspect actual artwork without the selected layer's handles or toolbar.
   await input({action:'click',point:{x:at.x+230,y:at.y+150}});
   const moved=await wait(async()=>{
     const paintBounds=await paint();
@@ -54,8 +53,6 @@ export async function verifyAuthoredCanvas({
   if (process.env.GPUI_TEST_STALE_ARTBOARD_PICK === '1') {
     await withPendingEdit(async()=>{
       await resize();
-      // This coordinate was outside the old button, but lies well inside its
-      // new painted width. CEF's previous revision cannot authorize Delete.
       const point={x:seHandle.x+25,y:moved.y+Math.floor(moved.height/2)};
       await waitForCanvasPixel(point,[229,27,169],'The uncommitted resize must visibly cover the new click',2000,5);
       await input({action:'click',point});
@@ -68,16 +65,12 @@ export async function verifyAuthoredCanvas({
     await input({action:'click',point:{x:at.x+230,y:at.y+150}});
     const resized = await wait(async()=>{
       const paintBounds=await paint();
-      // This is a southeast resize. A transition frame that also paints
-      // the pink elsewhere on the artboard is not the settled button.
       return paintBounds && Math.abs(paintBounds.x-moved.x)<3 && Math.abs(paintBounds.y-moved.y)<3
         && Math.abs(paintBounds.width-moved.width-60)<8
         && Math.abs(paintBounds.height-moved.height-30)<8 && paintBounds;
     },`Authored button must stay resized on canvas (before: ${moved.width}x${moved.height}, after: ${JSON.stringify(await paint())})`);
     await shot('authored-button-resized');
     const resizedCentre={x:resized.x+Math.floor(resized.width/2),y:resized.y+Math.floor(resized.height/2)};
-    // The blank artboard body activates its layout but must not arm an
-    // irreversible layout Delete, even when an earlier layer pick missed.
     await input({action:'click',point:{x:resized.x-24,y:resizedCentre.y}});
     await sleep(600);
     await key('Delete');
@@ -105,7 +98,6 @@ export async function verifyAuthoredCanvas({
   await wait(async()=>!(await paint()),'One Undo must remove just the pasted snapshot');
   await key('z',['Control']);
   await wait(paint,'The second Undo must restore the original source');
-  // The original clipboard snapshot still exists after both history steps.
   await key('v',['Control']);
   await sleep(650);
   await key('s',['Control']);
@@ -159,9 +151,6 @@ export async function verifySavedAuthoredEdits({binary,path,folder,canonical=fal
       assert.equal(buttons.length,2,'The two buttons must be real saved source nodes');
       assert.ok(buttons.some(button=>button.id===workflowTarget.id),'The original source identity must survive');
       assert.equal(new Set(buttons.map(button=>button.id)).size,2);
-      // Moving source artwork uses the editor's captured-document command,
-      // covered by the cross-artboard GUI probe. MoveElements below is the
-      // older serialized command for stored Element trees only.
       const destination=join(folder,'exports');await mkdir(destination);
       const result=await call('prepare_export',{projectId:project.id,revision:project.revision,pageIds:[],preview:false,destination,buildBehaviours:false});
       assert.equal(result.status,'ready');
@@ -199,7 +188,6 @@ export async function verifySavedAuthoredEdits({binary,path,folder,canonical=fal
   }
 }
 
-// Authored HTML keeps the label as a sibling although Layers groups it.
 const groupLabelId = randomUUID();
 export const authoredGroup = {
   id:randomUUID(), name:'Grouped screenshot', color:'#913bb6', rect:{x:260,y:210,width:240,height:185},
@@ -222,16 +210,12 @@ export const authoredGroupCode = {
   js:'',
 };
 
-// The tested migration requires the logical child to really be a DOM
-// descendant. Keep the legacy sibling fixture separate: its old model
-// grouping can still be exercised through the compatibility opener.
 export const authoredNestedGroupCode = {
   ...authoredGroupCode,
   html:`<!doctype html><html><body><main><div data-d="${authoredGroup.id}" id="grouped-art"><div data-d="${groupLabelId}" id="label"></div></div></main></body></html>`,
   css:authoredGroupCode.css.replace('#label{left:298px;top:260px;', '#label{left:38px;top:50px;'),
 };
 
-// Separate real siblings, with a non-painting editor group anchor.
 export const flatGroupMembers = [randomUUID(), groupLabelId];
 export const authoredFlatGroupCode = {
   ...authoredGroupCode,
@@ -240,7 +224,6 @@ export const authoredFlatGroupCode = {
   js:"document.body.dataset.fixtureChildren=document.querySelector('main').children.length;document.querySelector('#grouped-art')?.addEventListener('click',()=>{document.querySelector('#label').dataset.touched='yes';});",
 };
 
-// Different real DOM parents, with opposite world-to-parent scales.
 if(process.env.GPUI_TEST_GROUP_SPLIT_WRAPPERS==='1'){
   authoredFlatGroupCode.html=authoredFlatGroupCode.html
     .replace(`<div data-d="${flatGroupMembers[0]}" id="grouped-art"></div>`,
@@ -281,18 +264,15 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
     await shot('failed-authored-group-positions');
     assert.fail(why+'; last pixels: '+JSON.stringify(last));
   };
-  const tolerance=8; // The fractional canvas scale can blend the label across scanlines.
+  const tolerance=8;
   const before=await wait(()=>pixelBounds(colors,{tolerance}),boxes=>boxes.every(Boolean),'Both authored shapes must render');
   const delta1=[87,48],delta2=[102,-24];
   const around = (offset) => Promise.all(before.map(async (box,i) => {
-    // The selection toolbar has a same-color swatch; it is not artwork.
     const x=box.x+offset[0],y=box.y+offset[1];
     return (await pixelBounds([colors[i]],{
       left:x-9,top:y-10,right:x+box.width+9,bottom:y+box.height+10,tolerance,
     }))[0];
   }));
-  // At fractional zoom the exact-color mask of a tiny paint may only
-  // have a couple of solid rows. The disjoint x positions rule out old paint.
   const follow=boxes=>boxes.every((box,i)=>box&&box.width>before[i].width*.65
     && box.height>Math.min(2, before[i].height*.20));
   let from={x:before[0].x+Math.round(before[0].width*.72),y:before[0].y+Math.round(before[0].height*.62)};
@@ -300,9 +280,6 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
   await input({action:'drag',from,to:at(from,delta1)});
   await wait(()=>around(delta1),follow,'A grouped label must follow the first committed drag');
   if (process.env.GPUI_TEST_NESTED_AUTHORED_GROUP==='1' || process.env.GPUI_TEST_FLAT_EDITOR_GROUP==='1') {
-    // A source-only drag can already be showing the committed-looking overlay
-    // while its first document edit is still being acknowledged. Complete the
-    // first save before intentionally holding the backend for the second edit.
     await key('s',['Control']);
     await wait(async()=> (await input({action:'inspect'})).window.title,
       title=>title==='Authored group fixture — Desegnos',
@@ -315,7 +292,6 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
   const edge=(offset)=>{
     const {x,y,height}=before[0];
     const probeY=Math.round(y+height*.37+offset[1]);
-    // Fractional zoom can shift the actual left border by a few pixels.
     return Array.from({length:11},(_,i)=>({x:x+offset[0]+i-5,y:probeY}));
   };
   const points=[at(center,delta1),at(center,total),...edge(delta1),...edge(total)];
@@ -471,15 +447,11 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
       const atDrop=await wait(()=>around(total),follow,'Both physical roots must paint before Ungroup');
       await key('G',['Control','Shift']);
       await wait(()=>around(total),follow,'Ungroup must keep both original paints in place');
-      // The pixels deliberately do not change when membership changes.
-      // Wait for that edit to be acknowledged before verifying later picks.
       await key('s',['Control']);
       await wait(async()=>(await input({action:'inspect'})).window.title,
         title=>title==='Authored group fixture — Desegnos','Ungroup must finish saving before independent drag');
       const moved=[total[0]+94,total[1]];
       const from=at(center,total);
-      // Ungroup selects the released layers; clear that real multiselection
-      // before testing what happens when only the former anchor is dragged.
       await input({action:'click',point:{x:from.x+11,y:from.y+80}});
       await wait(()=>outlineAt(total),value=>!value,'Blank canvas click must clear the released multiselection');
       await input({action:'click',point:{x:from.x+11,y:from.y+7}});
@@ -490,9 +462,6 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
       await key('z',['Control']);
       await wait(()=>around(total),follow,'Undo the independent move');
       await key('z',['Control']);
-      // Undo restores membership, not necessarily the selected root. The
-      // previously selected physical child intentionally stays selectable.
-      // Deselect it before a fresh ordinary click that should pick the group.
       await key('s',['Control']);
       await wait(async()=>(await input({action:'inspect'})).window.title,
         title=>title==='Authored group fixture — Desegnos','Restored group must finish saving');
@@ -504,16 +473,11 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
       console.log('Ungroup kept both original paints, released independent selection, and one Undo restored membership.');
     }
     if(process.env.GPUI_TEST_GROUP_ALT_DRAG==='1'){
-      // After the Undo/reselect above a second press at the same position
-      // within the double-click interval enters the group instead of
-      // initiating a group-wide drag. Let that intentional click settle.
       await sleep(600);
       const from=at(center,total);
       const shifted=[total[0]+112,total[1]+62];
       await input({action:'drag',from,to:{x:from.x+112,y:from.y+62},modifiers:['Alt']});
       await wait(()=>around(shifted),follow,'Alt-drag must duplicate and displace both real roots');
-      // The floating toolbar for the newly selected copy can cover the
-      // original label. Deselect on blank canvas before sampling both paints.
       await input({action:'click',point:{x:from.x-120,y:from.y+86}});
       await wait(()=>around(total),follow,'Alt-drag must leave both original paints intact');
       await key('z',['Control']);
@@ -527,8 +491,6 @@ export async function verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPe
       const same=(offset)=>input({action:'click',point:at(center,offset)});
       const pointer=async()=>{await input({action:'move',point:at(center,next)});await sleep(120);};
       const missing=boxes=>boxes.every(box=>!box);
-      // A previous group reselect at this same point can be interpreted as
-      // a double-click into a physical child. This case wants a whole group.
       await sleep(600);
       await same(total);
       await key('c',['Control']);

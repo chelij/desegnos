@@ -48,25 +48,42 @@ fn layer_label(page: &Page, size: Option<Uuid>, id: Uuid) -> Option<String> {
     })
 }
 
-/// Resolve a visible editor hook and its display label inside an optional
-/// owning scope. Archived records can still carry v14's unaliased ID.
 pub fn editor_layer_description(
     project: &Project, page_id: Option<Uuid>, size_id: Option<Uuid>, id: Uuid,
 ) -> Option<(Uuid, Uuid, String)> {
-    let mut layouts = project.pages.iter().filter(|page| page_id.is_none_or(|id| id == page.id))
+    let matches: Vec<(Uuid, Uuid, String)> = project
+        .pages
+        .iter()
+        .filter(|page| page_id.is_none_or(|pid| pid == page.id))
         .flat_map(|page| page.sizes.iter().map(move |size| (page, size)))
-        .filter(|(_, size)| size_id.is_none_or(|id| id == size.id))
+        .filter(|(_, size)| size_id.is_none_or(|sid| sid == size.id))
         .filter_map(|(page, size)| {
-            layer_label(page, Some(size.id), id).or_else(|| {
-                if (page_id, size_id) != (Some(page.id), Some(size.id)) || size.id == page.base_size_id() {
-                    return None;
-                }
-                let alias = crate::legacy_layout_element_id(project.id, page.id, size.id, id);
-                layer_label(page, Some(size.id), alias)
-            }).map(|label| (page.id, size.id, label))
-        });
-    let description = layouts.next()?;
-    layouts.next().is_none().then_some(description)
+            layer_label(page, Some(size.id), id)
+                .or_else(|| {
+                    if (page_id, size_id) != (Some(page.id), Some(size.id))
+                        || size.id == page.base_size_id()
+                    {
+                        return None;
+                    }
+                    let alias = crate::legacy_layout_element_id(project.id, page.id, size.id, id);
+                    layer_label(page, Some(size.id), alias)
+                })
+                .map(|label| (page.id, size.id, label))
+        })
+        .collect();
+    let first = matches.first()?;
+    if matches.len() == 1 {
+        return Some(first.clone());
+    }
+    if size_id.is_none() && matches.iter().all(|(p, _, _)| *p == first.0) {
+        let base_size = project.page(first.0).ok().map(|p| p.base_size_id());
+        return matches
+            .iter()
+            .find(|(_, s, _)| Some(*s) == base_size)
+            .or(Some(first))
+            .cloned();
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -264,11 +281,24 @@ impl Project {
         page_id: Uuid,
         element_id: Uuid,
     ) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
-        let mut elements = self.element_subtree_ids(element_id);
+        self.editable_element_ids_in_layout(page_id, None, element_id)
+    }
+
+    pub fn editable_element_ids_in_layout(
+        &self,
+        page_id: Uuid,
+        explicit_size_id: Option<Uuid>,
+        element_id: Uuid,
+    ) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
+        let resolved_size = self.resolve_layer_layout(page_id, explicit_size_id, element_id);
+        let mut elements = match resolved_size {
+            Some(s) => self.element_subtree_ids_in_layout(page_id, s, element_id),
+            None => self.element_subtree_ids(element_id),
+        };
         let mut pages = BTreeSet::new();
-        let layout = self.layout_owner(element_id);
+        let layout = resolved_size.map(|s| (page_id, s));
         let within = |size: Option<Uuid>| {
-            size.is_none_or(|size| layout == Some((page_id, size)))
+            size.is_none_or(|size| layout.is_none_or(|(p, s)| (p, s) == (page_id, size)))
         };
         for pointer in &self.pointers {
             let source_matches = match &pointer.from {
@@ -291,25 +321,40 @@ impl Project {
                     element_id: target_element,
                     size_id,
                 } => {
-                    if !self.layout_owner(*target_element).is_some_and(|(owner, size)| {
-                            owner == *target_page && size_id.is_none_or(|id| id == size)
-                        })
-                    {
+                    let Some(target_size) =
+                        self.resolve_layer_layout(*target_page, *size_id, *target_element)
+                    else {
+                        continue;
+                    };
+                    if size_id.is_some_and(|explicit| explicit != target_size) {
                         continue;
                     }
-                    elements.extend(self.element_subtree_ids(*target_element));
+                    elements.extend(self.element_subtree_ids_in_layout(
+                        *target_page,
+                        target_size,
+                        *target_element,
+                    ));
                     pages.insert(*target_page);
                 }
-                PointerTarget::Boundary { page_id, size_id } => {
-                    pages.insert(*page_id);
-                    if let Some(page) = self.pages.iter().find(|page| page.id == *page_id) {
-                        // An unqualified boundary stays on the source layout on the same
-                        // page; on a different page it refers to its base layout.
-                        let target = Some(size_id
-                            .or_else(|| layout.filter(|(source, _)| source == page_id).map(|(_, size)| size))
-                            .unwrap_or_else(|| page.base_size_id()));
-                        for roots in layer_trees(page, target) {
+                PointerTarget::Boundary { page_id: target_page, size_id } => {
+                    pages.insert(*target_page);
+                    if let Some(page) = self.pages.iter().find(|page| page.id == *target_page) {
+                        let chosen = size_id
+                            .or_else(|| {
+                                layout
+                                    .filter(|(source, _)| source == target_page)
+                                    .map(|(_, size)| size)
+                            })
+                            .unwrap_or_else(|| page.base_size_id());
+                        for roots in layer_trees(page, Some(chosen)) {
                             crate::elements::collect_ids(roots, &mut elements);
+                        }
+                        if let Some(doc_index) = page
+                            .size(chosen)
+                            .and_then(|s| s.document_source())
+                            .and_then(|c| c.layer_index().ok())
+                        {
+                            elements.extend(doc_index.document_order().iter().copied());
                         }
                     }
                 }
@@ -320,7 +365,11 @@ impl Project {
     }
 
     pub fn pointers_touching(&self, page_id: Uuid, element_id: Uuid) -> Vec<&Pointer> {
-        let ids = self.element_subtree_ids(element_id);
+        let resolved_size = self.resolve_layer_layout(page_id, None, element_id);
+        let ids = match resolved_size {
+            Some(s) => self.element_subtree_ids_in_layout(page_id, s, element_id),
+            None => self.element_subtree_ids(element_id),
+        };
         let layout = self.layout_owner(element_id);
         self.pointers_touching_owned(page_id, layout, &ids)
     }
@@ -332,7 +381,7 @@ impl Project {
 
     fn pointers_touching_owned(&self, page_id: Uuid, layout: Option<(Uuid, Uuid)>, ids: &BTreeSet<Uuid>) -> Vec<&Pointer> {
         let within = |size: Option<Uuid>| {
-            size.is_none_or(|size| layout == Some((page_id, size)))
+            size.is_none_or(|size| layout.is_none_or(|(p, s)| (p, s) == (page_id, size)))
         };
         self.pointers
             .iter()

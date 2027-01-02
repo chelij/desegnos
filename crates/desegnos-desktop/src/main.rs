@@ -4,11 +4,12 @@ use std::ffi::OsString;
 
 fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
     let backend_mode = raw_args.iter().any(|arg| arg == "--gpui-backend");
-    let software_flag = raw_args.iter().any(|arg| arg == "--software");
-    let software_env = std::env::var_os("DESEGNOS_SOFTWARE_RENDERING")
-        .is_some_and(|value| !value.is_empty() && value != "0");
-    let software_mode = software_flag || software_env;
+    #[cfg(target_os = "linux")]
+    let software_mode = raw_args.iter().any(|arg| arg == "--software")
+        || std::env::var_os("DESEGNOS_SOFTWARE_RENDERING")
+            .is_some_and(|value| !value.is_empty() && value != "0");
     let forwarded_args: Vec<OsString> = raw_args
         .into_iter()
         .filter(|arg| arg != "--software")
@@ -59,8 +60,6 @@ fn build_command(executable: &std::path::Path, args: &[OsString]) -> std::proces
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        // The GPUI executable also serves the stdio backend. Keep its pipes,
-        // but do not allocate a console when the GUI launcher starts it.
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
     }

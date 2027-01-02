@@ -1,4 +1,3 @@
-// Run through gpui-editor.mjs --passive-drag --entry on a private display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -111,12 +110,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   assert.deepEqual(moved.geometry['Action Button'],original['Action Button']);
   assert.match(moved.css,/#grid,#hidden[^}]*pointer-events:none/);
   const [painted] = await pixelBounds([gridColor],{tolerance:5});
-  // Measure the bottom-right edge so the floating selection bar's fill swatch
-  // (which sits above the live-aligned selection box with the same green) does
-  // not skew the top-left union bound.
-  // The pointer is not the committed displacement when snap is on. Derive
-  // the expected physical displacement independently from the visible zoom
-  // and the actual saved layer, then compare it with the rendered artwork.
   const zoom = (rect.width/original['Grid Sweep'].width + rect.height/original['Grid Sweep'].height)/2;
   const dx = (moved.geometry['Grid Sweep'].x-original['Grid Sweep'].x)*zoom;
   const dy = (moved.geometry['Grid Sweep'].y-original['Grid Sweep'].y)*zoom;

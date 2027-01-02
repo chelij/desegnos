@@ -117,7 +117,6 @@ fn scan_css_tokens(
             if val.is_empty() || val.starts_with("var(") || val == "none" || val == "0" || val == "0px" {
                 continue;
             }
-            // Scan hex colours ONLY from declaration values, never selectors.
             if !prop.starts_with("--") {
                 scan_css_value_hex_colours(val, colours);
             }
@@ -181,8 +180,6 @@ fn scan_css_tokens(
     }
 }
 
-/// Extract deduplicated starter colours, text styles, and design tokens
-/// (spacing, radii, shadows) from a project's pages, authored CSS, and references.
 pub fn extract_project_tokens(project: &Project) -> ExtractedStyles {
     let mut colour_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut text_counts: TextStyleCounts = BTreeMap::new();
@@ -598,7 +595,6 @@ mod tests {
                 },
             )
             .unwrap();
-        // Second extraction is idempotent — no duplicates produced.
         let second = extract_project_tokens(&updated);
         assert!(second.is_empty());
     }

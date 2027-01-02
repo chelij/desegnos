@@ -42,8 +42,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  const phase=process.env.GPUI_EDITOR_OVERLAY_PHASE??'behaviour';
  if(phase==='pointer'){
    await click(window.x+50,window.y+398);await cw(300,165);await delay(250);await cw(650,385);await delay(500);await shot('pointer-composer');
-   // The ordinary pointer Request remains available, with a separate
-   // deterministic Open overlay action that does not send a request.
    let action=await seek('Open overlay','pointer-overlay-action',canvas);await at(action);await delay(600);
    let st=await save();assert.equal(pointers(st).length,1);assert.equal(pointers(st)[0].play.kind,'openOverlay');onlyPointers(base,st);
    await shot('pointer-configured');await writeFile(join(folder,'overlay-source.json'),JSON.stringify(source(st)));
@@ -68,7 +66,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  let close=await seek('Close target','close-target',dock,true);await click(dock.left+178,close.top+close.height/2);await delay(250);await at(await seek('Close control','close-option',dock));await delay(500);
  let configured=await save();let settings=pointers(configured)[0].play.settings;assert.deepEqual([settings.placement,settings.dim,settings.close],['right',false,ids.close]);onlyPointers(base,configured);
  await writeFile(join(folder,'overlay-source.json'),JSON.stringify(source(configured)));await shot('overlay-settings');
- // Actual Preview at Desktop width. Its frame marker yields exact viewport scale.
  await cw(350,700);await key('Return',['Control']);
  const waitPaint=async(rgb,filter,region=all)=>{let until=Date.now()+9000;while(Date.now()<until){let [r]=await pixelBounds([rgb],{...region,tolerance:5});if(r&&filter(r))return r;await delay(130)}throw Error('No paint '+rgb)};
  const previewFrame=await waitPaint([226,193,145],r=>r.width>800&&r.height>500);
@@ -77,22 +74,20 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  const previewRegion={left:previewFrame.x,top:previewFrame.y,right:previewFrame.x+previewFrame.width,bottom:previewFrame.y+previewFrame.height};
  await pvc(300,165);let modal=await waitPaint([19,182,154],r=>r.width>150,previewRegion);await shot('right-overlay-preview');
  assert.ok(Math.abs(modal.x+modal.width-previewRegion.right)<10,'drawer reaches right edge '+JSON.stringify({modal,previewRegion}));assert.ok(Math.abs(modal.width-340*ps)<10,'drawer width '+JSON.stringify({modal,ps}));
- await waitPaint([255,255,0],r=>r.width>60,previewRegion); // first input focus
+ await waitPaint([255,255,0],r=>r.width>60,previewRegion);
  await key('Tab');await waitPaint([249,166,26],r=>r.width>100,previewRegion);
  await key('Tab');await waitPaint([255,255,0],r=>r.width>60,previewRegion);
  await key('Escape');await delay(450);await waitPaint([108,34,193],r=>r.width>80,previewRegion);await shot('escape-focus-restored');
  await pvc(300,165);await waitPaint([19,182,154],r=>r.width>150,previewRegion);
  await click(modal.x+modal.width/2,modal.y+100*ps);await delay(350);
- await waitPaint([108,34,193],r=>r.width>80,previewRegion); // explicit close control
+ await waitPaint([108,34,193],r=>r.width>80,previewRegion);
  await pvc(300,165);await waitPaint([19,182,154],r=>r.width>150,previewRegion);
- // Backdrop click is unambiguously outside the drawer.
  await pvc(100,700);await waitPaint([108,34,193],r=>r.width>80,previewRegion);
  await key('Escape');await delay(650);await shot('preview-closed');
  await key('space',['Shift']);await waitPaint([165,31,229],r=>r.width>45);await pvc(300,165);
  await waitPaint([19,182,154],r=>r.width>150,previewRegion);await shot('play-overlay');
  await key('Escape');await delay(400);await waitPaint([108,34,193],r=>r.width>80,previewRegion);
  await key('Escape');await delay(650);
- // Behaviour removal atomically deletes its owned pointer; undo restores.
  await cw(300,165);await delay(400);await scroll('down',10);let hdr=await seek('Open overlay','remove-overlay',dock,true);await click(dock.right-22,hdr.top+hdr.height/2);await delay(500);
  let removed=await save();assert.equal(pointers(removed).length,0);onlyPointers(base,removed);
  await key('z',['Control']);await delay(350);assert.deepEqual(await save(),configured);

@@ -15,8 +15,6 @@ pub fn supports_interface_size() -> bool {
     }
 }
 
-/// The live button state from X11, independent of an individual motion event.
-/// Other backends use their own event state.
 pub fn x11_primary_button_down() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -59,11 +57,6 @@ fn x11_pointer_primary_down() -> Option<bool> {
     })
 }
 
-/// Confirm an already-armed temporary in-app camera hold on X11 before
-/// starting a new canvas gesture. Alt/IME and window-manager grabs can
-/// consume a key-up. This is a one-shot query of the named key only, not a
-/// keyboard hook or a motion/polling loop; event handling remains primary.
-/// Other backends return unknown, leaving their native key-up path intact.
 pub fn x11_shortcut_key_down(key:&str)->Option<bool>{
     #[cfg(target_os="linux")]
     {
@@ -138,9 +131,6 @@ pub fn prefers_reduced_motion() -> bool {
     false
 }
 
-/// A known desktop preference, distinct from an unknown preference on a
-/// system with no settings portal. Do not override Chromium's own OS media
-/// defaults on platforms where Desegnos has not read a preference.
 pub fn reduced_motion_preference() -> Option<bool> {
     #[cfg(target_os = "linux")]
     { portal::preference() }
@@ -161,7 +151,6 @@ mod portal {
     const NAMESPACE: &str = "org.freedesktop.appearance";
     const KEY: &str = "reduced-motion";
 
-    // 0 = unknown, 1 = false, 2 = true
     static PREFERENCE: AtomicU8 = AtomicU8::new(0);
 
     pub(super) fn start() {

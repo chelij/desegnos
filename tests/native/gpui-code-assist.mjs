@@ -1,5 +1,3 @@
-// Actual draft-only diagnostics/completion through physical input on the
-// guarded private X11 display, including local history and committed source.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
@@ -30,8 +28,6 @@ export async function verifyCodeAssist({folder,path,input,shot,key,window,pixelB
  const clickText=async(label,name='click-'+label)=>{let box;
    await wait(async()=>!!(box=phrase(await scan(name,label==='Line'?codeHeader:codeRegion),label)),'actual '+label+' control');await click({x:Math.round(box.left+box.width/2),y:Math.round(box.top+box.height/2)});await delay(250);
  };
- // Clipboard owner lives only on this guarded test display. Every paste is
- // a physical Ctrl+V into actual InputState (not set_text or source mutation).
  const paste=async(text)=>{
    assert.match(process.env.DISPLAY??'',/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
    assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
@@ -117,7 +113,6 @@ print(json.dumps({"head":head,"parts":json.loads(d.execute("select manifest from
  const [light,dark]=await pixelBounds([[170,68,136],[38,125,193]],swatchBounds);
  assert.ok(light?.width>=6&&dark?.width>=6,'actual Light and Dark token swatch halves');
 
- // Accept one token, then immediate Ctrl+Z must undo only that local edit.
  const prefix=':root{--draft-gap:12px}\n#proof{background:var(--Brand';
  await key('Return');await key('z',['Control']);assert.equal(await read(),prefix,'completion is one local undo step');
  await key('z',['Control','Shift']);assert.equal(await read(),':root{--draft-gap:12px}\n#proof{background:var(--colour-'+pin.id+')','one local redo inserts exact canonical variable');
@@ -162,14 +157,11 @@ print(json.dumps({"head":head,"parts":json.loads(d.execute("select manifest from
     assert.equal(await read(),':root{--phone-only:22px}\n.a{margin:var(--phone');
     await replace(phoneOriginal);await chooseLayout('Desktop');await tab('CSS');
     assert.equal(await read(),desktopDraft,'Desktop retains own uncommitted draft, independent of Phone');
-    // Actual project tabs; same colour UUID, different name & value and CSS.
     const globalClick=async(label,name)=>{let hit;await wait(async()=>!!(hit=phrase(await scan(name),label)),'actual '+label);
       await click({x:Math.round(hit.left+hit.width/2),y:Math.round(hit.top+hit.height/2)});await delay(400);};
     await end();await input({action:'text',text:'-'});await popup('desktop-only','before-other-project');
     await globalClick('Menu','owner-menu');await globalClick('Home','owner-home');await globalClick('Code assist second','owner-second');
     await delay(450);
-    // The Code drawer remains open across a project switch; if it was
-    // suppressed on Home, its active split reappears inside the new editor.
     await tab('CSS');const otherOriginal=await read();
     assert.ok(otherOriginal.includes('--other-only')&&!otherOriginal.includes('--desktop-only'),'new project owns independent Code state');
     await replace('.a{color:var(--Other');await popup('Other Brand','other-project-token-popup');
@@ -186,8 +178,6 @@ print(json.dumps({"head":head,"parts":json.loads(d.execute("select manifest from
     await noPopup('return-project-no-old-popup');
  }
 
- // Restore a valid draft, apply only explicitly. Before Apply the committed
- // head and manifest must remain byte exact despite all local edits/undo.
  const final=cssBase.replace('#6783a6','var(--colour-'+pin.id+')');
  await replace(final);await noDiag('valid-final-css');assert.deepEqual(db(),before,'local draft/diagnostics/completion never commit project');
  await key('Return',['Control']);await delay(500);await key('s',['Control']);await delay(400);

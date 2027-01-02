@@ -1,4 +1,3 @@
-// Run via gpui-editor.mjs --eyedropper --entry on a private display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';

@@ -16,6 +16,10 @@ fn main() -> anyhow::Result<()> {
         desegnos_desktop::run_stdio_backend();
         return Ok(());
     }
+    let startup_paths = parse_startup_project_args(
+        std::env::args_os().skip(1),
+        std::env::current_dir().ok().as_deref(),
+    );
     platform::init()?;
     let backend = backend::Backend::start()?;
     #[cfg(target_os = "linux")]
@@ -64,7 +68,11 @@ fn main() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| app::AppView::new(backend, interface_size, window, cx));
+                    let view = cx.new(|cx| {
+                        let mut app = app::AppView::new(backend, interface_size, window, cx);
+                        app.open_startup_projects(&startup_paths, cx);
+                        app
+                    });
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
@@ -93,5 +101,118 @@ fn apply_saved_interface_size(backend: &mut backend::Backend) -> Option<u64> {
         Some(percent)
     } else {
         None
+    }
+}
+
+pub(crate) fn parse_startup_project_args<I, S>(
+    args: I,
+    cwd: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut paths = Vec::new();
+    let mut after_double_dash = false;
+    for raw in args {
+        let os: std::ffi::OsString = raw.into();
+        let text = os.to_string_lossy();
+        if !after_double_dash {
+            if text == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if text.starts_with('-') {
+                continue;
+            }
+        }
+        let candidate = if let Some(uri_rest) = text
+            .strip_prefix("file://localhost")
+            .or_else(|| text.strip_prefix("file://"))
+        {
+            let decoded = percent_decode_uri_path(uri_rest);
+            #[cfg(windows)]
+            let decoded = if decoded.starts_with('/')
+                && decoded.as_bytes().get(2) == Some(&b':')
+            {
+                decoded[1..].replace('/', "\\")
+            } else {
+                decoded
+            };
+            std::path::PathBuf::from(decoded)
+        } else {
+            std::path::PathBuf::from(&os)
+        };
+        let is_desegnos = candidate
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("desegnos"));
+        if !is_desegnos {
+            continue;
+        }
+        let resolved = if candidate.is_relative() {
+            match cwd {
+                Some(base) => base.join(candidate),
+                None => candidate,
+            }
+        } else {
+            candidate
+        };
+        if !paths.contains(&resolved) {
+            paths.push(resolved);
+        }
+    }
+    paths
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_startup_project_args;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn des396_parses_positional_and_file_uri_desegnos_project_args() {
+        let base = if cfg!(windows) {
+            Path::new(r"C:\Users\demo\Sites")
+        } else {
+            Path::new("/home/demo/sites")
+        };
+        let uri = if cfg!(windows) {
+            "file:///C:/Users/demo/My%20Site.desegnos"
+        } else {
+            "file:///home/demo/My%20Site.desegnos"
+        };
+        let parsed = parse_startup_project_args(
+            ["--software", "landing.DESEGNOS", uri, "notes.txt", "landing.DESEGNOS"],
+            Some(base),
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], base.join("landing.DESEGNOS"));
+        let expected_uri = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\demo\My Site.desegnos")
+        } else {
+            PathBuf::from("/home/demo/My Site.desegnos")
+        };
+        assert_eq!(parsed[1], expected_uri);
     }
 }

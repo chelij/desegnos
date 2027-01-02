@@ -1,6 +1,4 @@
 (() => {
-  // Each static responsive variant is its own document. Inherit navigation
-  // state before author scripts run; media queries alone still choose layouts.
   let frame;
   let shell;
   try {
@@ -40,7 +38,6 @@
 
   syncAddress();
   document.addEventListener("DOMContentLoaded", revealFragment, { once: true });
-  // Another breakpoint's frame can be ready but hidden when a fragment arrives.
   window.addEventListener("resize", revealFragment);
   parent.addEventListener("hashchange", syncAddress);
   window.addEventListener("pagehide", event => {

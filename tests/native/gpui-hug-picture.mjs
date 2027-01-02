@@ -73,7 +73,6 @@ with sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True) as db:
   const fixed=await until(saved,v=>v.width===380,'typing a width updates the saved width');
   assert.deepEqual(fixed,{width:380,height:64,sizing:'fixed'},'Only the typed dimension changed');
 
-  // Deselect within Desktop so GPUI handles cannot hide the SVG’s edge pixels.
   await input({action:'click',point:{x:window.x+490,y:window.y+503}});
   await delay(300);
   await key('z',['Control']);

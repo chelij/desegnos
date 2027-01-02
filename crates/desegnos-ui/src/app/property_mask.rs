@@ -1,4 +1,3 @@
-//! Reversible Appearance paint modifiers backed by document CSS/DOM.
 use super::*;
 
 impl AppView {
@@ -44,9 +43,6 @@ impl AppView {
             .then(||top.clone())
     }
     pub(super) fn shape_mask_available(&self,hits:&[Hit])->bool{self.front_mask(hits).is_some()}
-    /// Actual untransformed CSS border boxes in an identity destination
-    /// containing block. Measured shift includes rotate/scale/translate and
-    /// transform-origin. Groups retain the authored transform after reparent.
     pub(super) fn mask_document_rects(&self,hits:&[Hit],release_group:Option<Uuid>)->Option<BTreeMap<Uuid,Rect>>{
         let first=hits.first()?;
         if !hits.iter().all(|h|h.page==first.page&&h.size==first.size&&h.editable&&self.is_document_hit(h)){return None;}
@@ -58,8 +54,6 @@ impl AppView {
         hits.iter().map(|h|{
             let q=self.cef_canvas.live_quad(artboard,h.element.id)?;
             if !q.basis_exact||q.containing_origin.is_none_or(|p|(p.0-current.0).abs()>0.001||(p.1-current.1).abs()>0.001){return None;}
-            // Reject nonidentity ancestor transform, rather than subtracting
-            // the element-local shift from a different coordinate basis.
             if q.matrix[..4].iter().zip(q.self_linear).any(|(a,b)|(a-b).abs()>0.001){return None;}
             let (dx,dy)=q.own_origin_shift?;
             Some((h.element.id,Rect{x:q.matrix[4]-dx-origin.0,y:q.matrix[5]-dy-origin.1,width:q.local_size.0,height:q.local_size.1}))
@@ -88,15 +82,12 @@ impl AppView {
         }
         let mut path=if let Some(path)=vector{path}else{match &mask.element.kind{
             ElementKind::Box|ElementKind::Ellipse=>{
-                match desegnos_core::document_mask_rectangle(code,mask.element.id,layout.width as f64,rects[&mask.element.id],mask.element.kind==ElementKind::Ellipse){
+                match desegnos_core::document_mask_rectangle_for_project(self.session.project(),code,mask.element.id,layout.width as f64,rects[&mask.element.id],mask.element.kind==ElementKind::Ellipse){
                     Ok(path)=>path,Err(error)=>{self.set_notice(&error.to_string(),false,cx);return;}
                 }
             },
             _=>{self.set_notice("Close the vector path before using it as a mask.",false,cx);return;}
         }};
-        // Normalize the source contour against its exact measured painted
-        // quad AABB. A rotated/scaled shape becomes a rotated clip contour,
-        // while its untouched source is still restorable on release.
         let aabb=mask_quad.aabb();
         if aabb.width<=0.001||aabb.height<=0.001{return;}
         let map=|x:f64,y:f64|{
@@ -121,7 +112,7 @@ impl AppView {
         let label=if group{"Use as mask"}else{"Clip to text"};
         let mut row=div().w_full().flex().items_center().gap(px(crate::theme::SPACE_2))
             .child(div().id(if group{"property-mask-label"}else{"property-text-clip-label"}).flex_1().min_w(px(0.)).child(label)
-                .when(group,|d|d.tooltip(crate::ui::tip("Ctrl-click the content to reframe it inside the mask"))));
+                .when(group,|d|d.tooltip(crate::ui::tip("Double-click or Ctrl-click the content to select it inside the mask"))));
         if group{
             let hit=&hits[0];let target=(hit.page,hit.element.id,hit.size);
             let edit=crate::ui::dock_action("property-mask-edit","Edit clip",cx).when(!busy,|btn|btn.on_click(cx.listener(move|s,_,_,cx|s.begin_vector_node_edit(target,true,cx))));

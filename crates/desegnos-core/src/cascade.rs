@@ -1,12 +1,8 @@
-//! Unified CSS cascade reader ([`CascadeLens`]), per-element scoped override writer
-//! ([`CascadeWriter`]), and declarative typed control binding ([`StyleBinding`]).
-//!
-//! Reads matched declarations directly over `lightningcss` AST + `dom_query` DOM without
-//! cloning `<body>` in JS or depending on live hover/animation timing, and preserves raw
-//! `var(--token)` expressions alongside their resolved rest values.
 
 use crate::authored_geometry::{
-    cascade_declarations_for_width, cascade_declarations_priorities_and_vars_for_width,
+    cascade_declarations_for_state, cascade_declarations_for_width,
+    cascade_declarations_priorities_and_vars_for_state,
+    cascade_declarations_priorities_and_vars_for_width,
     layer_base_declarations_priorities_and_vars, ranked_layer_states_for_width,
     read_ranked_layer_states_for_width, resolve_css_vars, has_css_var_function,
     resolve_element_style_from_code_for_width,
@@ -21,6 +17,58 @@ use crate::{ElementStyle, SharedPageCode};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub(crate) fn simplify_desegnos_unit_calc(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.to_ascii_lowercase().contains("calc(") {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(idx) = rest.to_ascii_lowercase().find("calc(") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 5..];
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            out.push_str(&rest[idx..]);
+            rest = "";
+            break;
+        };
+        let inner = after[..end].trim();
+        let simplified = inner.split_once('*').and_then(|(a, b)| {
+            let (a, b) = (a.trim(), b.trim());
+            if let (Ok(n), Some(u)) = (a.parse::<f64>(), b.strip_suffix("px").and_then(|s| s.parse::<f64>().ok())) {
+                Some(format!("{}px", n * u))
+            } else if let (Some(u), Ok(n)) = (a.strip_suffix("px").and_then(|s| s.parse::<f64>().ok()), b.parse::<f64>()) {
+                Some(format!("{}px", n * u))
+            } else {
+                None
+            }
+        });
+        if let Some(px_val) = simplified {
+            out.push_str(&px_val);
+        } else {
+            out.push_str(&rest[idx..idx + 5 + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn radius_shorthand_corner(value: &str, property: &str) -> Option<String> {
     let corner = match property {
         "border-top-left-radius" => 0,
@@ -29,7 +77,6 @@ fn radius_shorthand_corner(value: &str, property: &str) -> Option<String> {
         "border-bottom-left-radius" => 3,
         _ => return None,
     };
-    // Only a slash outside a function separates the two CSS radius axes.
     let mut depth = 0usize;
     let mut slash = None;
     for (offset, c) in value.char_indices() {
@@ -58,7 +105,6 @@ fn radius_shorthand_corner(value: &str, property: &str) -> Option<String> {
     Some(if x == y { x } else { format!("{x} {y}") })
 }
 
-/// Pseudo-state axis for [`CascadeLens`] reads and [`CascadeWriter`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CascadeState {
     Default,
@@ -136,7 +182,6 @@ impl CascadeState {
     }
 }
 
-/// Summary of the rule that won the CSS cascade for a property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleOrigin {
     AuthorRule {
@@ -153,33 +198,26 @@ pub enum RuleOrigin {
     },
 }
 
-/// A single winning CSS declaration returned by [`CascadeLens`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeDeclaration {
     pub property: String,
-    /// Raw authored value before `var(--token)` substitution (`!important` stripped).
     pub raw_value: String,
-    /// Resolved rest value after `:root` / element custom property substitution.
     pub resolved_value: String,
     pub origin: RuleOrigin,
 }
 
 impl CascadeDeclaration {
-    /// Returns the raw value if it references a CSS custom property (`var(--...)`).
     pub fn var_token(&self) -> Option<&str> {
         has_css_var_function(&self.raw_value)
             .then_some(self.raw_value.as_str())
     }
 }
 
-/// Result of a verified per-element scoped override written by [`CascadeWriter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CascadeWriteResult {
     pub css: String,
     pub selector: String,
     pub applied_value: Option<String>,
-    /// True when re-reading the resulting stylesheet via [`CascadeLens`] confirms
-    /// the written declaration wins the cascade for `(id, viewport_width_px, state)`.
     pub verified: bool,
 }
 
@@ -188,11 +226,11 @@ enum LensSource<'a> {
     Shared(&'a SharedPageCode),
 }
 
-/// Read-only matched-rule cascade lens over a layout's HTML/CSS and viewport width.
 pub struct CascadeLens<'a> {
     source: LensSource<'a>,
     viewport_width_px: f64,
     container_geometry: Option<&'a crate::BrowserLayerContainers>,
+    project_styles: Option<&'a crate::ProjectStyles>,
 }
 
 impl<'a> CascadeLens<'a> {
@@ -201,6 +239,7 @@ impl<'a> CascadeLens<'a> {
             source: LensSource::Borrowed { html, css },
             viewport_width_px,
             container_geometry: None,
+            project_styles: None,
         }
     }
 
@@ -209,19 +248,98 @@ impl<'a> CascadeLens<'a> {
             source: LensSource::Shared(code),
             viewport_width_px,
             container_geometry: None,
+            project_styles: None,
         }
     }
 
+    pub fn for_project(
+        project: &'a crate::Project,
+        code: &'a SharedPageCode,
+        viewport_width_px: f64,
+    ) -> Self {
+        Self::from_shared(code, viewport_width_px).with_project_styles(&project.styles)
+    }
+
+    pub fn with_project_styles(mut self, styles: &'a crate::ProjectStyles) -> Self {
+        self.project_styles = Some(styles);
+        self
+    }
+
     pub fn with_container_geometry(mut self, geometry: &'a crate::BrowserLayerContainers) -> Self {
+        if let LensSource::Shared(code) = self.source
+            && !code.has_container_queries()
+        {
+            return self;
+        }
         self.container_geometry = Some(geometry);
         self
     }
 
+    pub(crate) fn merge_project_vars(&self, mut vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        vars.entry("--desegnos-unit".into())
+            .or_insert_with(|| "1px".into());
+        if let Some(styles) = self.project_styles {
+            for colour in &styles.colours {
+                vars.entry(format!("--colour-{}", colour.id))
+                    .or_insert_with(|| colour.value.clone());
+                vars.entry(format!(
+                    "--token-{}",
+                    crate::web_codegen::token_slug(&colour.name)
+                ))
+                .or_insert_with(|| colour.value.clone());
+            }
+            for entry in styles
+                .tokens
+                .spacing
+                .iter()
+                .chain(styles.tokens.radii.iter())
+                .chain(styles.tokens.shadows.iter())
+            {
+                vars.entry(format!(
+                    "--token-{}",
+                    crate::web_codegen::token_slug(&entry.name)
+                ))
+                .or_insert_with(|| entry.value.trim().to_owned());
+            }
+            for text in &styles.text {
+                let family = if text.font_family.trim().is_empty() {
+                    "sans-serif".to_owned()
+                } else if text.font_family.contains(',') {
+                    text.font_family.clone()
+                } else {
+                    format!("\"{}\", sans-serif", text.font_family.replace('"', ""))
+                };
+                vars.entry(format!("--text-{}-font-family", text.id))
+                    .or_insert(family);
+                vars.entry(format!("--text-{}-font-size", text.id))
+                    .or_insert_with(|| format!("{}px", text.size));
+                vars.entry(format!("--text-{}-font-weight", text.id))
+                    .or_insert_with(|| text.weight.to_string());
+                vars.entry(format!("--text-{}-line-height", text.id))
+                    .or_insert_with(|| text.line_height.to_string());
+                vars.entry(format!("--text-{}-letter-spacing", text.id))
+                    .or_insert_with(|| format!("{}px", text.letter_spacing));
+                vars.entry(format!("--text-{}-font-style", text.id))
+                    .or_insert_with(|| if text.italic { "italic" } else { "normal" }.to_owned());
+            }
+        }
+        vars
+    }
+
     fn raw_layer_declarations(&self, id: Uuid) -> BTreeMap<String, String> {
-        if let (LensSource::Shared(code), Some(geometry)) = (&self.source, self.container_geometry) {
-            return crate::authored_geometry::measured_raw_layer_declarations(
-                code, id, self.viewport_width_px, geometry,
-            ).remove(&id).unwrap_or_default();
+        if let LensSource::Shared(code) = self.source {
+            if let Some(geometry) = self.container_geometry {
+                return code
+                    .cached_measured_cascade(id, self.viewport_width_px, geometry)
+                    .raw
+                    .clone();
+            }
+            return code
+                .cached_base_cascade(self.viewport_width_px)
+                .raw
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
         }
         let (html, css) = self.html_css();
         cascade_declarations_for_width(html, css, self.viewport_width_px, false)
@@ -242,21 +360,24 @@ impl<'a> CascadeLens<'a> {
         property: &str,
         priority: Option<CascadePriority>,
     ) -> RuleOrigin {
-        for prefix in ["", "desegnos:"] {
-            for suffix in state.all_state_suffixes() {
-                let hi_sel = format!("{prefix}{id}{suffix}{HIGH_SPECIFICITY_SELECTOR_SUFFIX}");
-                if let Some(val) = read_managed_css(css, &hi_sel, None).get(property) {
-                    return RuleOrigin::ManagedOverride {
-                        high_specificity: true,
-                        important: val.to_ascii_lowercase().contains("!important"),
-                    };
-                }
-                let base_sel = format!("{prefix}{id}{suffix}");
-                if let Some(val) = read_managed_css(css, &base_sel, None).get(property) {
-                    return RuleOrigin::ManagedOverride {
-                        high_specificity: false,
-                        important: val.to_ascii_lowercase().contains("!important"),
-                    };
+        let id_str = id.to_string();
+        if css.contains(&id_str) {
+            for prefix in ["", "desegnos:"] {
+                for suffix in state.all_state_suffixes() {
+                    let hi_sel = format!("{prefix}{id_str}{suffix}{HIGH_SPECIFICITY_SELECTOR_SUFFIX}");
+                    if let Some(val) = read_managed_css(css, &hi_sel, None).get(property) {
+                        return RuleOrigin::ManagedOverride {
+                            high_specificity: true,
+                            important: val.to_ascii_lowercase().contains("!important"),
+                        };
+                    }
+                    let base_sel = format!("{prefix}{id_str}{suffix}");
+                    if let Some(val) = read_managed_css(css, &base_sel, None).get(property) {
+                        return RuleOrigin::ManagedOverride {
+                            high_specificity: false,
+                            important: val.to_ascii_lowercase().contains("!important"),
+                        };
+                    }
                 }
             }
         }
@@ -311,6 +432,7 @@ impl<'a> CascadeLens<'a> {
             "top" | "right" | "bottom" | "left" => Some("inset"),
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => Some("margin"),
             "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => Some("padding"),
+            "list-style-type" | "list-style-position" => Some("list-style"),
             "flex-direction" | "flex-wrap" => Some("flex-flow"),
             "grid-template-columns" | "grid-template-rows" => Some("grid-template"),
             "grid-column-start" | "grid-column-end" => Some("grid-column"),
@@ -333,6 +455,12 @@ impl<'a> CascadeLens<'a> {
             .chain((longhand == "text-wrap-mode").then_some("white-space"))
             .chain((longhand == "font-variant-numeric").then_some("font-variant"))
             .chain(matches!(longhand,"font-variant-numeric"|"font-feature-settings").then_some("font"))
+            .chain(matches!(longhand, "padding-top" | "padding-bottom").then_some("padding-block"))
+            .chain((longhand == "padding-top").then_some("padding-block-start"))
+            .chain((longhand == "padding-bottom").then_some("padding-block-end"))
+            .chain(matches!(longhand, "padding-left" | "padding-right").then_some("padding-inline"))
+            .chain((longhand == "padding-left").then_some("padding-inline-start"))
+            .chain((longhand == "padding-right").then_some("padding-inline-end"))
     }
 
     fn extract_from_shorthand(longhand:&str, shorthand:&str, value:&str)->Option<String>{
@@ -352,6 +480,52 @@ impl<'a> CascadeLens<'a> {
             ("grid",_)=>crate::css_ast::css_shorthand_longhand(shorthand,value,longhand),
             ("background" | "background-position", "background-image" | "background-position" | "background-position-x" | "background-position-y" | "background-size" | "background-repeat" | "background-attachment" | "background-origin" | "background-clip") =>
                 crate::css_ast::css_shorthand_longhand(shorthand,clean,longhand),
+            ("padding-block", "padding-top" | "padding-bottom") => {
+                let parts = crate::authored_geometry::split_css_tokens(clean);
+                let first = *parts.first()?;
+                Some(if longhand == "padding-top" { first } else { parts.get(1).copied().unwrap_or(first) }.to_owned())
+            }
+            ("padding-block-start", "padding-top")
+            | ("padding-block-end", "padding-bottom")
+            | ("padding-inline-start", "padding-left")
+            | ("padding-inline-end", "padding-right") => Some(clean.to_owned()),
+            ("padding-inline", "padding-left" | "padding-right") => {
+                let parts = crate::authored_geometry::split_css_tokens(clean);
+                let first = *parts.first()?;
+                Some(if longhand == "padding-left" { first } else { parts.get(1).copied().unwrap_or(first) }.to_owned())
+            }
+            ("list-style", "list-style-type") => {
+                let tokens = crate::authored_geometry::split_css_tokens(clean);
+                tokens.iter().find_map(|tok| {
+                    let lower = tok.to_ascii_lowercase();
+                    matches!(
+                        lower.as_str(),
+                        "none"
+                            | "disc"
+                            | "circle"
+                            | "square"
+                            | "decimal"
+                            | "decimal-leading-zero"
+                            | "lower-roman"
+                            | "upper-roman"
+                            | "lower-alpha"
+                            | "upper-alpha"
+                            | "lower-latin"
+                            | "upper-latin"
+                    )
+                    .then_some(lower)
+                })
+            }
+            ("list-style", "list-style-position") => {
+                let tokens = crate::authored_geometry::split_css_tokens(clean);
+                tokens
+                    .iter()
+                    .find_map(|tok| {
+                        let lower = tok.to_ascii_lowercase();
+                        matches!(lower.as_str(), "inside" | "outside").then_some(lower)
+                    })
+                    .or_else(|| Some("outside".into()))
+            }
             _=>Self::extract_shorthand_longhand(longhand,value),
         }
     }
@@ -381,9 +555,6 @@ impl<'a> CascadeLens<'a> {
             }
             "border-top-left-radius" | "border-top-right-radius"
             | "border-bottom-right-radius" | "border-bottom-left-radius" => {
-                // A custom property may supply an entire shorthand. Retain its
-                // raw token expression until substitution; the resolved path
-                // below expands the resulting horizontal and vertical lists.
                 if has_css_var_function(clean) {
                     return Some(clean.to_owned());
                 }
@@ -399,8 +570,6 @@ impl<'a> CascadeLens<'a> {
                     return Some(clean.to_owned());
                 }
                 if lower.contains("gradient(") || lower.contains("url(") {
-                    // Check for a standalone color token outside parentheses (e.g. `linear-gradient(...) red`).
-                    // In CSS, `background` shorthand without a color resets `background-color` to `transparent`.
                     for token in crate::authored_geometry::split_css_tokens(clean).into_iter().rev()
                     {
                         let tl = token.to_ascii_lowercase();
@@ -427,8 +596,12 @@ impl<'a> CascadeLens<'a> {
                                     | "content-box"
                                     | "/"
                             )
+                            || tl == "0"
                             || tl.ends_with('%')
                             || tl.ends_with("px")
+                            || tl.ends_with("rem")
+                            || tl.ends_with("em")
+                            || tl.starts_with("calc(")
                         {
                             continue;
                         }
@@ -555,24 +728,32 @@ impl<'a> CascadeLens<'a> {
         }
     }
 
-    /// Returns all winning declarations for `(id, state)` at `viewport_width_px`.
-    ///
-    /// For pseudo-states (`Hover`, `Focus`, etc.), returns only declarations active
-    /// in that pseudo-state (layered over `Default` consumers as needed).
-    pub fn declarations(&self, id: Uuid, state: CascadeState) -> BTreeMap<String, CascadeDeclaration> {
+    pub(crate) fn declarations_with_priorities(
+        &self,
+        id: Uuid,
+    ) -> (
+        BTreeMap<String, CascadeDeclaration>,
+        BTreeMap<String, CascadePriority>,
+    ) {
         let (html, css) = self.html_css();
-        let mut out = BTreeMap::new();
-        let (resolved_map, priorities, local_vars) = match self.source {
-            LensSource::Shared(code) => {
-                let (mut vals, mut prios, mut vars) =
-                    self.container_geometry.map_or_else(
-                        || layer_base_declarations_priorities_and_vars(code, self.viewport_width_px),
-                        |geometry| crate::authored_geometry::measured_layer_declarations(code, id, self.viewport_width_px, geometry),
-                    );
+        let (resolved_map, raw_map, priorities, local_vars) = match self.source {
+            LensSource::Shared(code) if self.container_geometry.is_none() => {
+                let cached = code.cached_base_cascade(self.viewport_width_px);
                 (
-                    vals.remove(&id).unwrap_or_default(),
-                    prios.remove(&id).unwrap_or_default(),
-                    vars.remove(&id).unwrap_or_default(),
+                    cached.resolved.get(&id).cloned().unwrap_or_default(),
+                    cached.raw.get(&id).cloned().unwrap_or_default(),
+                    cached.priorities.get(&id).cloned().unwrap_or_default(),
+                    cached.vars.get(&id).cloned().unwrap_or_default(),
+                )
+            }
+            LensSource::Shared(code) => {
+                let geometry = self.container_geometry.expect("geometry checked above");
+                let cached = code.cached_measured_cascade(id, self.viewport_width_px, geometry);
+                (
+                    cached.resolved.clone(),
+                    cached.raw.clone(),
+                    cached.priorities.clone(),
+                    cached.vars.clone(),
                 )
             }
             LensSource::Borrowed { .. } => {
@@ -584,109 +765,213 @@ impl<'a> CascadeLens<'a> {
                     );
                 (
                     vals.remove(&id).unwrap_or_default(),
+                    self.raw_layer_declarations(id),
                     prios.remove(&id).unwrap_or_default(),
                     vars.remove(&id).unwrap_or_default(),
                 )
             }
         };
-        match state.to_interaction() {
-            None => {
-                let raw_map = self.raw_layer_declarations(id);
-                for (prop, val) in resolved_map {
-                    let raw_value = raw_map
-                        .get(&prop)
-                        .cloned()
-                        .unwrap_or_else(|| val.clone());
-                    let resolved_value = if has_css_var_function(&val) {
-                        resolve_css_vars(&val, &local_vars)
+        let local_vars = self.merge_project_vars(local_vars);
+        let mut out = BTreeMap::new();
+        for (prop, val) in resolved_map {
+            let raw_value = raw_map.get(&prop).cloned().unwrap_or_else(|| val.clone());
+            let resolved_value = if has_css_var_function(&val) {
+                resolve_css_vars(&val, &local_vars)
+            } else {
+                val
+            };
+            let resolved_value = simplify_desegnos_unit_calc(&resolved_value);
+            let origin = Self::origin_for(
+                css,
+                id,
+                CascadeState::Default,
+                &prop,
+                priorities.get(&prop).copied(),
+            );
+            out.insert(
+                prop.clone(),
+                CascadeDeclaration {
+                    property: prop,
+                    raw_value: strip_css_important(&raw_value).to_owned(),
+                    resolved_value: strip_css_important(&resolved_value).to_owned(),
+                    origin,
+                },
+            );
+        }
+        (out, priorities)
+    }
+
+    pub fn declarations(&self, id: Uuid, state: CascadeState) -> BTreeMap<String, CascadeDeclaration> {
+        let Some(interaction) = state.to_interaction() else {
+            return self.declarations_with_priorities(id).0;
+        };
+        let (html, css) = self.html_css();
+        if let LensSource::Shared(code) = self.source {
+            let ast = code.combined_css_ast();
+            if !ast
+                .rules
+                .iter()
+                .any(|r| r.selectors.iter().any(|s| s.states.contains(&interaction)))
+            {
+                return BTreeMap::new();
+            }
+        }
+        let ids = BTreeSet::from([id]);
+        let mut all_states = match self.source {
+            LensSource::Shared(code) => self.container_geometry.map_or_else(
+                || ranked_layer_states_for_width(code, &ids, self.viewport_width_px),
+                |geometry| {
+                    crate::authored_geometry::measured_ranked_layer_states(
+                        code,
+                        id,
+                        self.viewport_width_px,
+                        geometry,
+                    )
+                },
+            ),
+            LensSource::Borrowed { .. } => {
+                read_ranked_layer_states_for_width(html, css, &ids, self.viewport_width_px)
+            }
+        };
+        let state_decls = all_states.remove(&(id, interaction)).unwrap_or_default();
+        if state_decls.is_empty() {
+            return BTreeMap::new();
+        }
+        let (priorities, local_vars, has_negated_state) = match self.source {
+            LensSource::Shared(code) => {
+                if let Some(geometry) = self.container_geometry {
+                    let (_, mut prios, mut vars) =
+                        crate::authored_geometry::measured_layer_declarations(
+                            code,
+                            id,
+                            self.viewport_width_px,
+                            geometry,
+                        );
+                    (
+                        prios.remove(&id).unwrap_or_default(),
+                        vars.remove(&id).unwrap_or_default(),
+                        true,
+                    )
+                } else {
+                    let has_negated = code.combined_css_ast().rules.iter().any(|r| {
+                        r.selectors
+                            .iter()
+                            .any(|s| s.negated_states.contains(&interaction))
+                    });
+                    if !has_negated {
+                        let cached = code.cached_base_cascade(self.viewport_width_px);
+                        (
+                            cached.priorities.get(&id).cloned().unwrap_or_default(),
+                            cached.vars.get(&id).cloned().unwrap_or_default(),
+                            false,
+                        )
                     } else {
-                        val
-                    };
-                    let origin =
-                        Self::origin_for(css, id, CascadeState::Default, &prop, priorities.get(&prop).copied());
+                        let (_, mut prios, mut vars) = crate::authored_geometry::layer_base_declarations_priorities_and_vars_from_shared_for_state(
+                            code,
+                            self.viewport_width_px,
+                            interaction,
+                        );
+                        (
+                            prios.remove(&id).unwrap_or_default(),
+                            vars.remove(&id).unwrap_or_default(),
+                            true,
+                        )
+                    }
+                }
+            }
+            LensSource::Borrowed { .. } => {
+                let (_, mut prios, mut vars) = cascade_declarations_priorities_and_vars_for_state(
+                    html,
+                    css,
+                    self.viewport_width_px,
+                    Some(interaction),
+                );
+                (
+                    prios.remove(&id).unwrap_or_default(),
+                    vars.remove(&id).unwrap_or_default(),
+                    true,
+                )
+            }
+        };
+        let local_vars = self.merge_project_vars(local_vars);
+        let mut out = BTreeMap::new();
+        let state_vars = Self::build_state_vars(&local_vars, &priorities, &state_decls);
+        let vars_changed = state_vars != local_vars;
+        for (prop, (state_prio, raw_val)) in &state_decls {
+            if let Some(&base_prio) = priorities.get(prop)
+                && base_prio > *state_prio
+            {
+                continue;
+            }
+            let clean_raw = strip_css_important(raw_val).to_owned();
+            let resolved_value = if has_css_var_function(&clean_raw) {
+                resolve_css_vars(&clean_raw, &state_vars)
+            } else {
+                clean_raw.clone()
+            };
+            let origin = Self::origin_for(css, id, state, prop, Some(*state_prio));
+            out.insert(
+                prop.clone(),
+                CascadeDeclaration {
+                    property: prop.clone(),
+                    raw_value: clean_raw,
+                    resolved_value,
+                    origin,
+                },
+            );
+        }
+        if vars_changed {
+            let raw_base = match self.source {
+                LensSource::Shared(code) if !has_negated_state && self.container_geometry.is_none() => {
+                    code.cached_base_cascade(self.viewport_width_px)
+                        .raw
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+                LensSource::Shared(code) if self.container_geometry.is_none() => {
+                    crate::authored_geometry::raw_layer_declarations_from_shared_for_state(
+                        code,
+                        self.viewport_width_px,
+                        interaction,
+                    )
+                    .remove(&id)
+                    .unwrap_or_default()
+                }
+                _ => cascade_declarations_for_state(
+                    html,
+                    css,
+                    self.viewport_width_px,
+                    false,
+                    Some(interaction),
+                )
+                .remove(&id)
+                .unwrap_or_default(),
+            };
+            for (prop, raw_val) in raw_base {
+                if prop.starts_with("--") || out.contains_key(&prop) || !has_css_var_function(&raw_val) {
+                    continue;
+                }
+                let clean_raw = strip_css_important(&raw_val).to_owned();
+                let base_resolved = resolve_css_vars(&clean_raw, &local_vars);
+                let state_resolved = resolve_css_vars(&clean_raw, &state_vars);
+                if !state_resolved.eq_ignore_ascii_case(&base_resolved) {
+                    let origin = Self::origin_for(css, id, state, &prop, priorities.get(&prop).copied());
                     out.insert(
                         prop.clone(),
                         CascadeDeclaration {
                             property: prop,
-                            raw_value: strip_css_important(&raw_value).to_owned(),
-                            resolved_value: strip_css_important(&resolved_value).to_owned(),
-                            origin,
-                        },
-                    );
-                }
-            }
-            Some(interaction) => {
-                let ids = BTreeSet::from([id]);
-                let mut all_states = match self.source {
-                    LensSource::Shared(code) => {
-                        self.container_geometry.map_or_else(
-                            || ranked_layer_states_for_width(code, &ids, self.viewport_width_px),
-                            |geometry| crate::authored_geometry::measured_ranked_layer_states(code, id, self.viewport_width_px, geometry),
-                        )
-                    }
-                    LensSource::Borrowed { .. } => {
-                        read_ranked_layer_states_for_width(html, css, &ids, self.viewport_width_px)
-                    }
-                };
-                let state_decls = all_states.remove(&(id, interaction)).unwrap_or_default();
-                let state_vars = Self::build_state_vars(&local_vars, &priorities, &state_decls);
-                let vars_changed = state_vars != local_vars;
-                for (prop, (state_prio, raw_val)) in &state_decls {
-                    if let Some(&base_prio) = priorities.get(prop)
-                        && base_prio > *state_prio
-                    {
-                        continue;
-                    }
-                    let clean_raw = strip_css_important(raw_val).to_owned();
-                    let resolved_value = if has_css_var_function(&clean_raw) {
-                        resolve_css_vars(&clean_raw, &state_vars)
-                    } else {
-                        clean_raw.clone()
-                    };
-                    let origin = Self::origin_for(css, id, state, prop, Some(*state_prio));
-                    out.insert(
-                        prop.clone(),
-                        CascadeDeclaration {
-                            property: prop.clone(),
                             raw_value: clean_raw,
-                            resolved_value,
+                            resolved_value: state_resolved,
                             origin,
                         },
                     );
-                }
-                if vars_changed {
-                    let raw_base = cascade_declarations_for_width(html, css, self.viewport_width_px, false)
-                        .remove(&id)
-                        .unwrap_or_default();
-                    for (prop, raw_val) in raw_base {
-                        if prop.starts_with("--") || out.contains_key(&prop) || !has_css_var_function(&raw_val) {
-                            continue;
-                        }
-                        let clean_raw = strip_css_important(&raw_val).to_owned();
-                        let base_resolved = resolve_css_vars(&clean_raw, &local_vars);
-                        let state_resolved = resolve_css_vars(&clean_raw, &state_vars);
-                        if !state_resolved.eq_ignore_ascii_case(&base_resolved) {
-                            let origin = Self::origin_for(css, id, state, &prop, priorities.get(&prop).copied());
-                            out.insert(
-                                prop.clone(),
-                                CascadeDeclaration {
-                                    property: prop,
-                                    raw_value: clean_raw,
-                                    resolved_value: state_resolved,
-                                    origin,
-                                },
-                            );
-                        }
-                    }
                 }
             }
         }
         out
     }
 
-    /// Edit-preview declarations grouped by the actual tagged wrapper or
-    /// lone native child which supplied the winning state rule. The outer
-    /// geometry remains unchanged when a child's colour/opacity/scale changes.
     pub fn state_preview_declarations(&self,id:Uuid,state:CascadeState)
         -> (BTreeMap<String,String>,BTreeMap<String,String>)
     {
@@ -721,8 +1006,6 @@ impl<'a> CascadeLens<'a> {
         (outer,inner)
     }
 
-    /// Inspector state controls show effects that change the resting appearance,
-    /// not a managed suppression that deliberately restores the resting value.
     pub fn state_effect_declarations(
         &self, id: Uuid, state: CascadeState, resting_style: &ElementStyle,
     ) -> BTreeMap<String, CascadeDeclaration> {
@@ -735,10 +1018,6 @@ impl<'a> CascadeLens<'a> {
             if !owned.contains(prop) || !css_values_equivalent(prop, &decl.resolved_value, &rest) {
                 return true;
             }
-            // Explicitly adding the current resting value is a legitimate
-            // editable modifier. Hide it only if it suppresses a genuinely
-            // different underlying authored state; do not hide an empty field
-            // just because it starts at its neutral value.
             let stripped = CascadeWriter::remove_scoped_property(css, id, state, prop);
             let shared = SharedPageCode::new(crate::PageCode { html: html.to_owned(), css: stripped, js: String::new() });
             let lens = CascadeLens::from_shared(&shared, self.viewport_width_px);
@@ -747,51 +1026,158 @@ impl<'a> CascadeLens<'a> {
         }).collect()
     }
 
-    /// Returns the winning declaration for a single CSS property on `(id, state)`.
+    pub fn inspector_declarations(
+        &self,
+        id: Uuid,
+        state: CascadeState,
+    ) -> BTreeMap<String, CascadeDeclaration> {
+        let mut decls = self.declarations(id, state);
+        const VISUAL_HOST_PROPS: &[&str] = &["clip-path", "object-fit", "object-position"];
+        const SHORTHAND_EXPANSIONS: &[(&str, &[&str])] = &[
+            ("list-style", &["list-style-type", "list-style-position"]),
+            ("padding", &["padding-top", "padding-right", "padding-bottom", "padding-left"]),
+            ("padding-block", &["padding-top", "padding-bottom"]),
+            ("padding-inline", &["padding-left", "padding-right"]),
+            ("padding-block-start", &["padding-top"]),
+            ("padding-block-end", &["padding-bottom"]),
+            ("padding-inline-start", &["padding-left"]),
+            ("padding-inline-end", &["padding-right"]),
+            ("margin", &["margin-top", "margin-right", "margin-bottom", "margin-left"]),
+            ("gap", &["row-gap", "column-gap"]),
+            ("overflow", &["overflow-x", "overflow-y"]),
+            ("flex-flow", &["flex-direction", "flex-wrap"]),
+            ("grid-column", &["grid-column-start", "grid-column-end"]),
+            ("grid-row", &["grid-row-start", "grid-row-end"]),
+            ("border", &["border-color", "border-width"]),
+            (
+                "border-radius",
+                &[
+                    "border-top-left-radius",
+                    "border-top-right-radius",
+                    "border-bottom-right-radius",
+                    "border-bottom-left-radius",
+                ],
+            ),
+            ("font", &["font-size", "font-family", "font-weight", "font-style", "line-height"]),
+            ("text-decoration", &["text-decoration-line"]),
+            (
+                "background",
+                &[
+                    "background-color",
+                    "background-image",
+                    "background-position",
+                    "background-size",
+                    "background-repeat",
+                    "background-clip",
+                ],
+            ),
+        ];
+        for &prop in VISUAL_HOST_PROPS {
+            if !decls.contains_key(prop)
+                && let Some(decl) = self.get(id, state, prop)
+            {
+                decls.insert(prop.to_owned(), decl);
+            }
+        }
+        for &(shorthand, longhands) in SHORTHAND_EXPANSIONS {
+            if decls.contains_key(shorthand) {
+                for &longhand in longhands {
+                    if !decls.contains_key(longhand)
+                        && let Some(decl) = self.get(id, state, longhand)
+                    {
+                        decls.insert(longhand.to_owned(), decl);
+                    }
+                }
+            }
+        }
+        decls
+    }
+
     pub fn get(&self, id: Uuid, state: CascadeState, property: &str) -> Option<CascadeDeclaration> {
         let key = property.to_ascii_lowercase();
         let (html, css) = self.html_css();
-        let (resolved_map, priorities, local_vars) = match self.source {
-            LensSource::Shared(code) => {
-                let (mut vals, mut prios, mut vars) =
-                    self.container_geometry.map_or_else(
-                        || layer_base_declarations_priorities_and_vars(code, self.viewport_width_px),
-                        |geometry| crate::authored_geometry::measured_layer_declarations(code, id, self.viewport_width_px, geometry),
-                    );
-                (
-                    vals.remove(&id).unwrap_or_default(),
-                    prios.remove(&id).unwrap_or_default(),
-                    vars.remove(&id).unwrap_or_default(),
-                )
-            }
-            LensSource::Borrowed { .. } => {
-                let (mut vals, mut prios, mut vars) =
-                    cascade_declarations_priorities_and_vars_for_width(
-                        html,
-                        css,
-                        self.viewport_width_px,
-                    );
-                (
-                    vals.remove(&id).unwrap_or_default(),
-                    prios.remove(&id).unwrap_or_default(),
-                    vars.remove(&id).unwrap_or_default(),
-                )
-            }
-        };
         if let Some(interaction) = state.to_interaction() {
+            if let LensSource::Shared(code) = self.source {
+                let ast = code.combined_css_ast();
+                if !ast
+                    .rules
+                    .iter()
+                    .any(|r| r.selectors.iter().any(|s| s.states.contains(&interaction)))
+                {
+                    return None;
+                }
+            }
             let ids = BTreeSet::from([id]);
             let mut all_states = match self.source {
                 LensSource::Shared(code) => {
                     self.container_geometry.map_or_else(
-                            || ranked_layer_states_for_width(code, &ids, self.viewport_width_px),
-                            |geometry| crate::authored_geometry::measured_ranked_layer_states(code, id, self.viewport_width_px, geometry),
-                        )
+                        || ranked_layer_states_for_width(code, &ids, self.viewport_width_px),
+                        |geometry| crate::authored_geometry::measured_ranked_layer_states(code, id, self.viewport_width_px, geometry),
+                    )
                 }
                 LensSource::Borrowed { .. } => {
                     read_ranked_layer_states_for_width(html, css, &ids, self.viewport_width_px)
                 }
             };
             let state_decls = all_states.remove(&(id, interaction))?;
+            let (priorities, local_vars, has_negated_state) = match self.source {
+                LensSource::Shared(code) => {
+                    if let Some(geometry) = self.container_geometry {
+                        let (_, mut prios, mut vars) =
+                            crate::authored_geometry::measured_layer_declarations(
+                                code,
+                                id,
+                                self.viewport_width_px,
+                                geometry,
+                            );
+                        (
+                            prios.remove(&id).unwrap_or_default(),
+                            vars.remove(&id).unwrap_or_default(),
+                            true,
+                        )
+                    } else {
+                        let has_negated = code.combined_css_ast().rules.iter().any(|r| {
+                            r.selectors
+                                .iter()
+                                .any(|s| s.negated_states.contains(&interaction))
+                        });
+                        if !has_negated {
+                            let cached = code.cached_base_cascade(self.viewport_width_px);
+                            (
+                                cached.priorities.get(&id).cloned().unwrap_or_default(),
+                                cached.vars.get(&id).cloned().unwrap_or_default(),
+                                false,
+                            )
+                        } else {
+                            let (_, mut prios, mut vars) = crate::authored_geometry::layer_base_declarations_priorities_and_vars_from_shared_for_state(
+                                code,
+                                self.viewport_width_px,
+                                interaction,
+                            );
+                            (
+                                prios.remove(&id).unwrap_or_default(),
+                                vars.remove(&id).unwrap_or_default(),
+                                true,
+                            )
+                        }
+                    }
+                }
+                LensSource::Borrowed { .. } => {
+                    let (_, mut prios, mut vars) =
+                        cascade_declarations_priorities_and_vars_for_state(
+                            html,
+                            css,
+                            self.viewport_width_px,
+                            Some(interaction),
+                        );
+                    (
+                        prios.remove(&id).unwrap_or_default(),
+                        vars.remove(&id).unwrap_or_default(),
+                        true,
+                    )
+                }
+            };
+            let local_vars = self.merge_project_vars(local_vars);
             let state_vars = Self::build_state_vars(&local_vars, &priorities, &state_decls);
             let direct = state_decls
                 .get(&key)
@@ -813,9 +1199,33 @@ impl<'a> CascadeLens<'a> {
                 (None, Some(s)) => s,
                 (None, None) => {
                     if state_vars != local_vars {
-                        let raw_base = cascade_declarations_for_width(html, css, self.viewport_width_px, false)
+                        let raw_base = match self.source {
+                            LensSource::Shared(code) if !has_negated_state && self.container_geometry.is_none() => {
+                                code.cached_base_cascade(self.viewport_width_px)
+                                    .raw
+                                    .get(&id)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            }
+                            LensSource::Shared(code) if self.container_geometry.is_none() => {
+                                crate::authored_geometry::raw_layer_declarations_from_shared_for_state(
+                                    code,
+                                    self.viewport_width_px,
+                                    interaction,
+                                )
+                                .remove(&id)
+                                .unwrap_or_default()
+                            }
+                            _ => cascade_declarations_for_state(
+                                html,
+                                css,
+                                self.viewport_width_px,
+                                false,
+                                Some(interaction),
+                            )
                             .remove(&id)
-                            .unwrap_or_default();
+                            .unwrap_or_default(),
+                        };
                         let base_raw = raw_base.get(&key).cloned().or_else(|| {
                             Self::shorthand_sources(&key).find_map(|sh| raw_base.get(sh).and_then(|v|Self::extract_from_shorthand(&key,sh,v)))
                         });
@@ -874,7 +1284,43 @@ impl<'a> CascadeLens<'a> {
                 origin: Self::origin_for(css, id, state, origin_prop, Some(state_prio)),
             });
         }
-        let raw_decls=self.raw_layer_declarations(id);
+        let (resolved_map, raw_decls, priorities, local_vars) = match self.source {
+            LensSource::Shared(code) if self.container_geometry.is_none() => {
+                let cached = code.cached_base_cascade(self.viewport_width_px);
+                (
+                    cached.resolved.get(&id).cloned().unwrap_or_default(),
+                    cached.raw.get(&id).cloned().unwrap_or_default(),
+                    cached.priorities.get(&id).cloned().unwrap_or_default(),
+                    cached.vars.get(&id).cloned().unwrap_or_default(),
+                )
+            }
+            LensSource::Shared(code) => {
+                let geometry = self.container_geometry.expect("geometry checked above");
+                let cached = code.cached_measured_cascade(id, self.viewport_width_px, geometry);
+                (
+                    cached.resolved.clone(),
+                    cached.raw.clone(),
+                    cached.priorities.clone(),
+                    cached.vars.clone(),
+                )
+            }
+            LensSource::Borrowed { .. } => {
+                let (mut vals, mut prios, mut vars) =
+                    cascade_declarations_priorities_and_vars_for_state(
+                        html,
+                        css,
+                        self.viewport_width_px,
+                        None,
+                    );
+                (
+                    vals.remove(&id).unwrap_or_default(),
+                    self.raw_layer_declarations(id),
+                    prios.remove(&id).unwrap_or_default(),
+                    vars.remove(&id).unwrap_or_default(),
+                )
+            }
+        };
+        let local_vars = self.merge_project_vars(local_vars);
         let (raw_value,resolved_value,priority,origin_prop)=Self::default_value(&key,&raw_decls,&resolved_map,&priorities,&local_vars)?;
         Some(CascadeDeclaration {
             property:key,
@@ -932,9 +1378,6 @@ impl<'a> CascadeLens<'a> {
         Some((strip_css_important(&raw_value).to_owned(),strip_css_important(&resolved_value).to_owned(),priority,origin_prop.to_owned()))
     }
 
-    /// Resolve all marked base fills in a single shared cascade scan. The
-    /// selected-layer reader above and the full document projection must
-    /// use the exact same winning shorthand/longhand and variable values.
     pub(crate) fn document_base_fills(code:&SharedPageCode,width:f64)->BTreeMap<Uuid,crate::document_fills::BaseFillProjection>{
         if !code.css.contains("--desegnos-fill-base-") && !code.html.contains("--desegnos-fill-base-"){return BTreeMap::new();}
         let raw=crate::authored_geometry::raw_layer_declarations_from_shared(code,width);
@@ -953,22 +1396,19 @@ impl<'a> CascadeLens<'a> {
         }).collect()
     }
 
-    /// Returns the raw `var(--token)` expression when the winning declaration uses one.
     pub fn var_token(&self, id: Uuid, state: CascadeState, property: &str) -> Option<String> {
         self.get(id, state, property)
             .and_then(|decl| decl.var_token().map(str::to_owned))
     }
 
-    /// Resolves a layer's rest [`ElementStyle`] directly from the cascade AST.
     pub fn element_style(&self, id: Uuid, base: &ElementStyle) -> ElementStyle {
         if let (LensSource::Shared(code), Some(geometry)) = (&self.source, self.container_geometry) {
-            let (mut values, _, _) = crate::authored_geometry::measured_layer_declarations(
+            let (mut values, mut prios, _) = crate::authored_geometry::measured_layer_declarations(
                 code, id, self.viewport_width_px, geometry,
             );
             let mut style = base.clone();
             let values = values.remove(&id).unwrap_or_default();
-            // The projected base can contain declarations from static query
-            // evaluation. Reset properties that cease to have a winner.
+            let id_prios = prios.remove(&id);
             if let Some(static_values) = code.cached_declarations_for_width(self.viewport_width_px).get(&id) {
                 let mut defaults = crate::empty_element(crate::ElementKind::Box,
                     crate::Rect { x: 0., y: 0., width: 0., height: 0. });
@@ -977,7 +1417,7 @@ impl<'a> CascadeLens<'a> {
                 resets.retain(|property, _| static_values.contains_key(property) && !values.contains_key(property));
                 crate::authored_geometry::apply_css_style_changes(None, &resets, &mut style, None);
             }
-            crate::authored_geometry::apply_css_style_changes(None, &values, &mut style, None);
+            crate::authored_geometry::apply_css_style_changes_with_priorities(None, &values, id_prios.as_ref(), &mut style, None);
             if self.html_css().1.contains("--desegnos-fill-base-"){crate::document_fills::project_base_fill(self,id,&mut style);}
             return style;
         }
@@ -999,7 +1439,7 @@ impl<'a> CascadeLens<'a> {
         if style.references.fill.is_some() || style.references.stroke.is_some()
             || style.references.text_colour.is_some()
         {
-            let (mut declarations, _, _) = match self.source {
+            let (mut declarations, mut prios, _) = match self.source {
                 LensSource::Shared(code) => {
                     layer_base_declarations_priorities_and_vars(code, self.viewport_width_px)
                 }
@@ -1007,13 +1447,18 @@ impl<'a> CascadeLens<'a> {
                     cascade_declarations_priorities_and_vars_for_width(html, css, self.viewport_width_px)
                 }
             };
+            let id_prios = prios.remove(&id);
             if let Some(mut values) = declarations.remove(&id) {
                 values.retain(|property, _| matches!(property.as_str(),
                     "background" | "background-color" | "background-image" | "border-color"
                     | "border-top-color" | "border-right-color" | "border-bottom-color"
-                    | "border-left-color" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "color"
+                    | "border-left-color" | "border" | "border-top" | "border-right"
+                    | "border-bottom" | "border-left" | "border-style" | "border-top-style"
+                    | "border-right-style" | "border-bottom-style" | "border-left-style"
+                    | "border-width" | "border-top-width" | "border-right-width"
+                    | "border-bottom-width" | "border-left-width" | "color"
                 ));
-                crate::authored_geometry::apply_css_style_changes(None, &values, &mut style, None);
+                crate::authored_geometry::apply_css_style_changes_with_priorities(None, &values, id_prios.as_ref(), &mut style, None);
             }
         }
         if self.html_css().1.contains("--desegnos-fill-base-"){crate::document_fills::project_base_fill(self,id,&mut style);}
@@ -1021,9 +1466,6 @@ impl<'a> CascadeLens<'a> {
     }
 }
 
-/// A single paired raw/resolved CSS pass for code operations that inspect
-/// many layers. Reuse the same shorthand and priority logic as CascadeLens;
-/// do not reparse the full document for each sibling/property.
 pub(crate) struct DefaultCascadeSnapshot {
     raw:BTreeMap<Uuid,BTreeMap<String,String>>,
     values:BTreeMap<Uuid,BTreeMap<String,String>>,
@@ -1047,9 +1489,6 @@ impl DefaultCascadeSnapshot {
             self.raw.get(&id).unwrap_or(&empty),self.values.get(&id).unwrap_or(&empty),
             self.priorities.get(&id).unwrap_or(&empty_priorities),self.vars.get(&id).unwrap_or(&empty))?;
         Some(DefaultCascadeTerm{raw_value,resolved_value,inline_important:priority.is_some_and(|(important,inline,..)|important&&inline)})
-    }
-    pub(crate) fn has_direct(&self,id:Uuid,prop:&str)->bool{
-        self.raw.get(&id).is_some_and(|map|map.contains_key(prop))
     }
     pub(crate) fn verifies(&self,id:Uuid,prop:&str,value:&str)->bool{
         !self.get(id,"all").is_some_and(|d|d.inline_important)
@@ -1075,10 +1514,6 @@ pub(crate) fn verify_modifier_value(shared:&SharedPageCode,width:f64,target:Uuid
             || crate::css_ast::css_values_equivalent(prop,&d.resolved_value,value)))
 }
 
-/// Default per-element scoped override writer backed by [`CascadeLens`] verification.
-///
-/// Writes only to the selected element's scoped `[data-d="<id>"]` override block so
-/// shared `.class` rules, parent combinators, and sibling instances remain untouched.
 pub struct CascadeWriter;
 
 fn css_has_conditional_override_risk(css: &str, prop: &str) -> bool {
@@ -1156,8 +1591,6 @@ fn border_has_no_width(value: &str) -> bool {
 }
 
 impl CascadeWriter {
-    /// Applies a scoped property override for `(id, state)` and verifies with
-    /// [`CascadeLens`] that the written value wins the cascade at `viewport_width_px`.
     pub fn write_scoped_property(
         html: &str,
         css: &str,
@@ -1172,8 +1605,6 @@ impl CascadeWriter {
         )
     }
 
-    /// Verifies the override against browser-measured container geometry when
-    /// present, rather than inferring the containing size from authored CSS.
     pub fn write_scoped_property_with_geometry(
         html: &str,
         css: &str,
@@ -1184,7 +1615,11 @@ impl CascadeWriter {
         value: &str,
         geometry: Option<&crate::BrowserLayerContainers>,
     ) -> CascadeWriteResult {
-        let prop = property.to_ascii_lowercase();
+        let prop = if property.starts_with("--") {
+            property.to_owned()
+        } else {
+            property.to_ascii_lowercase()
+        };
         let clean = strip_css_important(value).trim().to_owned();
         let candidate_decl = |candidate: &str, cstate: CascadeState| {
             if let Some(geometry) = geometry {
@@ -1199,6 +1634,30 @@ impl CascadeWriter {
             }
         };
         if state == CascadeState::Default {
+            if prop == "background-image"
+                && crate::document_fills::find_inline_stack_span(css, id).is_some()
+            {
+                let mut page = crate::PageCode {
+                    html: html.to_owned(),
+                    css: css.to_owned(),
+                    js: String::new(),
+                };
+                if let Ok(true) = crate::document_fills::try_patch_inline_stack_background_image(
+                    &mut page,
+                    None,
+                    id,
+                    viewport_width_px,
+                    &clean,
+                    geometry,
+                ) {
+                    return CascadeWriteResult {
+                        css: page.css,
+                        selector: id.to_string(),
+                        applied_value: Some(clean),
+                        verified: true,
+                    };
+                }
+            }
             let mut cleaned_css = css.to_owned();
             remove_inspector_css_property(&mut cleaned_css, id, &prop);
             let pre_lens = CascadeLens::new(html, &cleaned_css, viewport_width_px);
@@ -1227,31 +1686,173 @@ impl CascadeWriter {
             let base_selector = format!("{prefix}{id}");
             let hi_selector = format!("{prefix}{id}{HIGH_SPECIFICITY_SELECTOR_SUFFIX}");
             const STATES: [CascadeState; 6] = [CascadeState::Hover,CascadeState::Focus,CascadeState::FocusVisible,CascadeState::Active,CascadeState::Disabled,CascadeState::Checked];
-            let state_sensitive = crate::css_ast::has_state_dependent_property(&cleaned_css,&prop)
-                || crate::authored_geometry::inline_style_css(html).is_some_and(|source|crate::css_ast::has_state_dependent_property(&source,&prop));
+            let source_stripped = Self::remove_scoped_property(&cleaned_css, id, CascadeState::Default, &prop);
+            let state_sensitive = crate::css_ast::has_state_dependent_property_for_element(
+                html,
+                &source_stripped,
+                id,
+                &prop,
+                viewport_width_px,
+            );
+            let wrapped_visual = crate::page_code::is_wrapped_control_html(html, id)
+                && crate::page_code::is_wrapped_control_visual_property(&prop);
+            if !html.trim().is_empty()
+                && !force_hi_layer
+                && !wrapped_visual
+                && prop != "all"
+                && let Some((block, selector)) = crate::page_code::find_single_owner_class_block(
+                    html,
+                    &source_stripped,
+                    id,
+                    Some(&prop),
+                )
+            {
+                let before_states = state_sensitive.then(|| {
+                    STATES.map(|st| candidate_decl(&source_stripped, st))
+                });
+                let states_ok = |candidate: &str| match &before_states {
+                    None => true,
+                    Some(before) => STATES.iter().zip(before.iter()).all(|(st, old)| {
+                        match (old, candidate_decl(candidate, *st)) {
+                            (None, None) => true,
+                            (Some(old), Some(new)) => {
+                                css_values_equivalent(&prop, &old.raw_value, &new.raw_value)
+                                    && css_values_equivalent(
+                                        &prop,
+                                        &old.resolved_value,
+                                        &new.resolved_value,
+                                    )
+                            }
+                            _ => false,
+                        }
+                    }),
+                };
+                for move_to_end in [false, true] {
+                    let cand = crate::page_code::patch_block_declaration(
+                        &source_stripped,
+                        &block,
+                        &prop,
+                        Some(&clean),
+                        move_to_end,
+                    );
+                    if matches_default(&cand) && states_ok(&cand) {
+                        return CascadeWriteResult {
+                            css: cand,
+                            selector,
+                            applied_value: Some(clean),
+                            verified: true,
+                        };
+                    }
+                }
+            }
             if state_sensitive && !html.trim().is_empty() {
-                // Remove both old override forms. The original author rest
-                // declarations establish where the new default must compete.
-                let source = Self::remove_scoped_property(&cleaned_css,id,CascadeState::Default,&prop);
+                let source = source_stripped;
                 let before = STATES.map(|state|candidate_decl(&source,state));
                 let wrapped = crate::page_code::is_wrapped_control_visual_property(&prop)
                     && crate::page_code::is_wrapped_control_html(html,id);
-                let rest = crate::css_ast::write_rest_priority_override(html,&source,id,&prop,&clean,wrapped);
-                if let Some(rest) = rest {
-                    let states_preserved = STATES.iter().zip(before.iter()).all(|(state,old)| {
-                        match (old,candidate_decl(&rest,*state)) {
+                let states_match = |candidate: &str| {
+                    STATES.iter().zip(before.iter()).all(|(state,old)| {
+                        match (old,candidate_decl(candidate,*state)) {
                             (None,None)=>true,
                             (Some(old),Some(new))=>css_values_equivalent(&prop,&old.raw_value,&new.raw_value)
                                 && css_values_equivalent(&prop,&old.resolved_value,&new.resolved_value),
                             _=>false,
                         }
-                    });
-                    if matches_default(&rest) && states_preserved {
-                        return CascadeWriteResult {css:rest,selector:base_selector,applied_value:Some(clean),verified:true};
+                    })
+                };
+                let ancestor_vars = crate::css_ast::ancestor_state_var_selectors(
+                    html,
+                    &source,
+                    id,
+                    &prop,
+                    viewport_width_px,
+                );
+                if matches!(ancestor_vars, crate::css_ast::AncestorStateVars::Unsupported) {
+                    return CascadeWriteResult {
+                        css: css.to_owned(),
+                        selector: base_selector,
+                        applied_value: None,
+                        verified: false,
+                    };
+                }
+                let has_ancestor_vars = matches!(
+                    ancestor_vars,
+                    crate::css_ast::AncestorStateVars::Selectors(_)
+                );
+                if !has_ancestor_vars {
+                    let rest = crate::css_ast::write_rest_priority_override(
+                        html, &source, id, &prop, &clean, wrapped,
+                    );
+                    if let Some(rest) = rest
+                        && matches_default(&rest)
+                        && states_match(&rest)
+                    {
+                        return CascadeWriteResult {
+                            css: rest,
+                            selector: base_selector,
+                            applied_value: Some(clean),
+                            verified: true,
+                        };
                     }
                 }
-                // Don't report a successful default write which silently
-                // changed the user's independently authored interactions.
+                let base_before = candidate_decl(&source, CascadeState::Default);
+                let mut negations = String::new();
+                for (st, old) in STATES.iter().zip(before.iter()) {
+                    let differs_from_rest = match (&base_before, old) {
+                        (Some(r), Some(s)) => {
+                            !css_values_equivalent(&prop, &r.resolved_value, &s.resolved_value)
+                        }
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if differs_from_rest
+                        && let Some(interaction) = st.to_interaction()
+                        && crate::css_ast::target_has_own_state_var_or_decl(
+                            html,
+                            &source,
+                            id,
+                            interaction,
+                            &prop,
+                            viewport_width_px,
+                        )
+                        && let Some(suf) = st.state_suffix()
+                    {
+                        negations.push_str(&format!(":not({suf})"));
+                    }
+                }
+                if let crate::css_ast::AncestorStateVars::Selectors(anc_sels) = ancestor_vars {
+                    for clause in anc_sels {
+                        negations.push_str(&format!(":not({clause})"));
+                    }
+                }
+                if !negations.is_empty() {
+                    let child = if wrapped {
+                        crate::page_code::WRAPPED_CONTROL_CHILD_SUFFIX
+                    } else {
+                        ""
+                    };
+                    let neg_sel = format!("{prefix}{id}{child}{negations}");
+                    let neg_hi = format!("{prefix}{id}{child}{negations}{HIGH_SPECIFICITY_SELECTOR_SUFFIX}");
+                    let plain_patch = BTreeMap::from([(prop.clone(), Some(clean.clone()))]);
+                    let imp_val = format!("{clean}!important");
+                    let imp_patch = BTreeMap::from([(prop.clone(), Some(imp_val.clone()))]);
+                    for (sel, patch_map, applied) in [
+                        (&neg_sel, &plain_patch, &clean),
+                        (&neg_hi, &plain_patch, &clean),
+                        (&neg_sel, &imp_patch, &imp_val),
+                        (&neg_hi, &imp_patch, &imp_val),
+                    ] {
+                        let cand = patch_managed_css(&source, sel, None, patch_map);
+                        if matches_default(&cand) && states_match(&cand) {
+                            return CascadeWriteResult {
+                                css: cand,
+                                selector: sel.clone(),
+                                applied_value: Some(applied.clone()),
+                                verified: true,
+                            };
+                        }
+                    }
+                }
                 return CascadeWriteResult {css:css.to_owned(),selector:base_selector,applied_value:None,verified:false};
             }
             if force_hi_layer {
@@ -1360,9 +1961,6 @@ impl CascadeWriter {
                         || css_values_equivalent(&prop, &decl.resolved_value, &clean)
                 })
         };
-        // A dormant conditional rule may become active after resizing. Scope
-        // the edit at sufficient priority even when the current width does not
-        // match that conditional rule. The measured Lens validates the winner.
         let conditional_risk = css_has_conditional_override_risk(css, &prop);
         if html.is_empty() || (!conditional_risk && matches(&plain_css)) {
             return CascadeWriteResult {
@@ -1389,8 +1987,6 @@ impl CascadeWriter {
         }
     }
 
-    /// The managed selectors and properties owned by this layer/state, including
-    /// elevated rules and wrapped native-control visual rules.
     pub fn scoped_state_properties(css: &str, id: Uuid, state: CascadeState) -> BTreeSet<String> {
         let mut props = BTreeSet::new();
         for prefix in ["", "desegnos:"] {
@@ -1406,14 +2002,17 @@ impl CascadeWriter {
         props
     }
 
-    /// Removes a scoped override for `(id, state, property)` without mutating shared rules.
     pub fn remove_scoped_property(
         css: &str,
         id: Uuid,
         state: CascadeState,
         property: &str,
     ) -> String {
-        let prop = property.to_ascii_lowercase();
+        let prop = if property.starts_with("--") {
+            property.to_owned()
+        } else {
+            property.to_ascii_lowercase()
+        };
         let mut patch = BTreeMap::new();
         patch.insert(prop.clone(), None);
         let mut next = css.to_owned();
@@ -1432,14 +2031,43 @@ impl CascadeWriter {
         }
         if state == CascadeState::Default {
             remove_inspector_css_property(&mut next, id, &prop);
+            let id_str = id.to_string();
+            let negated_keys: Vec<String> = crate::page_code::scan_blocks(&next)
+                .into_iter()
+                .filter_map(|block| {
+                    let sel = next[block.header_start..block.header_end].trim();
+                    if sel.contains(&id_str) && sel.contains(":not(") {
+                        sel.split(',').find_map(|arm| {
+                            let trimmed = arm.trim();
+                            if !trimmed.contains(&id_str) || !trimmed.contains(":not(") {
+                                return None;
+                            }
+                            if let Some(rest) = trimmed.strip_prefix("[data-d=\"") {
+                                rest.strip_prefix(&id_str)
+                                    .and_then(|s| s.strip_prefix("\"]"))
+                                    .map(|suffix| format!("{id_str}{suffix}"))
+                            } else if let Some(rest) = trimmed.strip_prefix("[data-desegnos-id=\"") {
+                                rest.strip_prefix(&id_str)
+                                    .and_then(|s| s.strip_prefix("\"]"))
+                                    .map(|suffix| format!("data-desegnos-id:{id_str}{suffix}"))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for key_sel in negated_keys {
+                let mut rm = BTreeMap::new();
+                rm.insert(prop.clone(), None);
+                next = patch_managed_css(&next, &key_sel, None, &rm);
+            }
         }
         next
     }
 
-    /// Deletes any owned scoped override for `(id, state, property)`. If an underlying
-    /// authored/shared rule still supplies a non-neutral value after deletion, writes a
-    /// verified local suppression (`neutral_value`) instead of leaving the shared rule active
-    /// or writing permanent neutral overrides when no shared rule exists.
     pub fn remove_or_suppress_property(
         html: &str,
         css: &str,
@@ -1454,16 +2082,15 @@ impl CascadeWriter {
         )
     }
 
-    /// Remove an owned state edit, or opt the selected layer out of authored
-    /// state declarations while retaining the original responsive cascade for
-    /// all other layers. The opt-out travels in HTML rather than an ID-specific
-    /// negative selector, so copying an element cannot create two exclusions
-    /// that accidentally re-enable each other.
     pub fn remove_document_state_property(
         code: &mut crate::PageCode, id: Uuid, viewport_width_px: f64,
         state: CascadeState, property: &str, geometry: Option<&crate::BrowserLayerContainers>,
     ) -> crate::Result<()> {
-        let prop = property.to_ascii_lowercase();
+        let prop = if property.starts_with("--") {
+            property.to_owned()
+        } else {
+            property.to_ascii_lowercase()
+        };
         let Some(interaction) = state.to_interaction() else {
             return Err(crate::Error("The selected modifier has no interaction state.".into()));
         };
@@ -1484,17 +2111,91 @@ impl CascadeWriter {
             .map_err(crate::Error)? { candidate.css = css; }
         let marker_value = markers.into_iter().collect::<Vec<_>>().join(" ");
         candidate.html = crate::code_index::patch_layer_attributes(&code.html, id, &[("data-desegnos-state-off", Some(&marker_value))])?;
-        let old = SharedPageCode::new(code.clone());
+        let old_raw = SharedPageCode::new(code.clone());
+        let old = crate::document_box_stroke_base(&old_raw, id).unwrap_or(old_raw);
         let old_lens = CascadeLens::from_shared(&old, viewport_width_px);
         let old_lens = if let Some(geometry) = geometry { old_lens.with_container_geometry(geometry) } else { old_lens };
-        let new = SharedPageCode::new(candidate.clone());
+        let new_raw = SharedPageCode::new(candidate.clone());
+        let new = crate::document_box_stroke_base(&new_raw, id).unwrap_or(new_raw);
         let lens = CascadeLens::from_shared(&new, viewport_width_px);
         let lens = if let Some(geometry) = geometry { lens.with_container_geometry(geometry) } else { lens };
-        // The source edit must really remove the state declaration. Do not
-        // store a meaningless marker for unsupported CSS (e.g. embedded HTML
-        // styles or a state-dependent custom property without a direct rule).
         if lens.get(id, state, &prop).is_some() {
-            return Err(crate::Error(format!("Could not isolate {prop} in this authored state. Edit its CSS instead.")));
+            let mut isolated_var = false;
+            if let Some(rest_decl) = old_lens.get(id, CascadeState::Default, &prop)
+                && crate::authored_geometry::has_css_var_function(&rest_decl.raw_value)
+            {
+                let mut ref_vars = Vec::new();
+                let mut search_from = 0usize;
+                let raw_lower = rest_decl.raw_value.to_ascii_lowercase();
+                while let Some(rel) = raw_lower[search_from..].find("var(") {
+                    let start = search_from + rel + 4;
+                    let slice = &rest_decl.raw_value[start..];
+                    let trimmed = slice.trim_start();
+                    let var_len = trimmed
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                        .count();
+                    if var_len > 2 && trimmed.starts_with("--") {
+                        let name = trimmed[..var_len].to_owned();
+                        if !ref_vars.contains(&name) {
+                            ref_vars.push(name);
+                        }
+                    }
+                    search_from = start;
+                }
+                let all_rest = old_lens.declarations(id, CascadeState::Default);
+                let mut var_candidate = candidate.clone();
+                let mut touched_any = false;
+                for var_name in &ref_vars {
+                    let used_by_other_prop = all_rest.iter().any(|(other_p, other_d)| {
+                        !crate::css_ast::declaration_covers_property(other_p, &prop)
+                            && !crate::css_ast::declaration_covers_property(&prop, other_p)
+                            && other_d.raw_value.contains(var_name.as_str())
+                    });
+                    if used_by_other_prop {
+                        continue;
+                    }
+                    if let Ok(Some(next_css)) = crate::css_ast::exclude_authored_state_property(
+                        &var_candidate.html,
+                        &var_candidate.css,
+                        id,
+                        interaction,
+                        var_name,
+                        &marker,
+                    ) {
+                        var_candidate.css = next_css;
+                        touched_any = true;
+                    }
+                }
+                if touched_any {
+                    let check_raw = SharedPageCode::new(var_candidate.clone());
+                    let check = crate::document_box_stroke_base(&check_raw, id).unwrap_or(check_raw);
+                    let check_lens = CascadeLens::from_shared(&check, viewport_width_px);
+                    let check_lens = if let Some(geometry) = geometry {
+                        check_lens.with_container_geometry(geometry)
+                    } else {
+                        check_lens
+                    };
+                    let after_state = check_lens.get(id, state, &prop);
+                    let after_rest = check_lens.get(id, CascadeState::Default, &prop);
+                    let cleared = match (after_state, after_rest) {
+                        (None, _) => true,
+                        (Some(s), Some(r)) => {
+                            css_values_equivalent(&prop, &s.resolved_value, &r.resolved_value)
+                        }
+                        _ => false,
+                    };
+                    if cleared {
+                        candidate = var_candidate;
+                        isolated_var = true;
+                    }
+                }
+            }
+            if !isolated_var {
+                return Err(crate::Error(format!(
+                    "Could not isolate {prop} in this authored state. Edit its CSS instead."
+                )));
+            }
         } else if old_lens.get(id, state, &prop).is_none() && candidate.css == code.css {
             return Ok(());
         }
@@ -1502,9 +2203,6 @@ impl CascadeWriter {
         Ok(())
     }
 
-    /// A responsive author rule can change its state or resting value after
-    /// reflow. Refuse a constant local suppression when the rule could apply to
-    /// this target/property: it would manufacture an effect at another width.
     pub fn state_suppression_requires_code(
         html: &str, css: &str, id: Uuid, state: CascadeState, prop: &str,
     ) -> bool {
@@ -1541,15 +2239,16 @@ impl CascadeWriter {
         })
     }
 
-    /// Removing an explicitly owned modifier reveals the authored rule. A
-    /// still-authored state can only be suppressed when its local resting value
-    /// is safe to restore without changing responsive behavior.
     pub fn remove_or_suppress_property_with_geometry(
         html: &str, css: &str, id: Uuid, viewport_width_px: f64, state: CascadeState,
         property: &str, neutral_value: &str, geometry: Option<&crate::BrowserLayerContainers>,
         reveal_owned: bool,
     ) -> CascadeWriteResult {
-        let prop = property.to_ascii_lowercase();
+        let prop = if property.starts_with("--") {
+            property.to_owned()
+        } else {
+            property.to_ascii_lowercase()
+        };
         let after_delete = Self::remove_scoped_property(css, id, state, &prop);
         let reveal = reveal_owned && Self::scoped_state_properties(css, id, state).contains(&prop);
         if html.trim().is_empty() || reveal {
@@ -1586,6 +2285,63 @@ impl CascadeWriter {
                 verified: true,
             };
         }
+        if state == CascadeState::Default
+            && !reveal_owned
+            && !(crate::page_code::is_wrapped_control_html(html, id)
+                && crate::page_code::is_wrapped_control_visual_property(&prop))
+            && let Some((block, selector)) = crate::page_code::find_single_owner_class_block(
+                html,
+                &after_delete,
+                id,
+                Some(&prop),
+            )
+            && crate::page_code::block_has_declaration(&after_delete, &block, &prop)
+        {
+            let cand = crate::page_code::patch_block_declaration(
+                &after_delete,
+                &block,
+                &prop,
+                None,
+                false,
+            );
+            let cand_shared = SharedPageCode::new(crate::PageCode {
+                html: html.to_owned(),
+                css: cand.clone(),
+                js: String::new(),
+            });
+            let cand_lens = CascadeLens::from_shared(&cand_shared, viewport_width_px);
+            let cand_lens = if let Some(geometry) = geometry {
+                cand_lens.with_container_geometry(geometry)
+            } else {
+                cand_lens
+            };
+            let after_underlying = cand_lens.get(id, state, &prop);
+            let now_clear = match after_underlying {
+                None => true,
+                Some(decl) => {
+                    css_values_equivalent(&prop, &decl.raw_value, &neutral_value)
+                        || css_values_equivalent(&prop, &decl.resolved_value, &neutral_value)
+                        || (neutral_value == "none"
+                            && matches!(
+                                prop.as_str(),
+                                "border"
+                                    | "border-top"
+                                    | "border-right"
+                                    | "border-bottom"
+                                    | "border-left"
+                            )
+                            && border_has_no_width(&decl.resolved_value))
+                }
+            };
+            if now_clear {
+                return CascadeWriteResult {
+                    css: cand,
+                    selector,
+                    applied_value: None,
+                    verified: true,
+                };
+            }
+        }
         if Self::state_suppression_requires_code(html, &after_delete, id, state, &prop) {
             return CascadeWriteResult {
                 css: css.to_owned(), selector: format!("{id}{}", state.state_suffix().unwrap_or_default()),
@@ -1599,9 +2355,6 @@ impl CascadeWriter {
         result
     }
 
-    /// Applies a map of inspector CSS property changes to `code` for `id` at `viewport_width_px`
-    /// through verified per-element scoped overrides, refusing atomically if a stronger rule
-    /// (such as inline `!important`) prevents an override from winning.
     pub fn apply_inspector_declarations(
         code: &mut crate::PageCode,
         id: Uuid,
@@ -1617,14 +2370,25 @@ impl CascadeWriter {
         geometry: Option<&crate::BrowserLayerContainers>,
     ) -> crate::Result<()> {
         if crate::has_text_clip(code,id) {
-            // Edit actual underlying paint independently of the glyph clip.
-            // Suspend only this layer marker for the atomic draft write,
-            // without touching the shared or formatted clipping stylesheet.
             let mut next=code.clone();
             next.html=crate::document_mask::unclip_text_html(&next.html,id,false)?;
             Self::apply_inspector_declarations_with_geometry(&mut next,id,viewport_width_px,changes,geometry)?;
             next.html=crate::document_mask::unclip_text_html(&next.html,id,true)?;
             *code=next;
+            return Ok(());
+        }
+        if changes.len() == 1
+            && let Some(Some(bg_img)) = changes.get("background-image")
+            && crate::document_fills::find_inline_stack_span(&code.css, id).is_some()
+            && crate::document_fills::try_patch_inline_stack_background_image(
+                code,
+                None,
+                id,
+                viewport_width_px,
+                bg_img,
+                geometry,
+            )?
+        {
             return Ok(());
         }
         let mut changes = changes;
@@ -1639,7 +2403,9 @@ impl CascadeWriter {
             return Ok(());
         }
         let wrapped = crate::page_code::is_wrapped_control_html(&code.html, id);
+        let picture_wrapped = crate::page_code::is_picture_wrapper_html(&code.html, id);
         let mut wrapped_visual = BTreeMap::new();
+        let mut picture_visual = BTreeMap::new();
         let mut next_css = code.css.clone();
         let has_explicit_bg_image = changes.keys().any(|k| {
             k.eq_ignore_ascii_case("background") || k.eq_ignore_ascii_case("background-image")
@@ -1647,6 +2413,10 @@ impl CascadeWriter {
 
         for (raw_prop, value) in changes {
             let prop = raw_prop.to_ascii_lowercase();
+            if picture_wrapped && matches!(prop.as_str(), "object-fit" | "object-position" | "clip-path") {
+                picture_visual.insert(prop, value);
+                continue;
+            }
             if wrapped && (crate::page_code::is_wrapped_control_visual_property(&prop) || prop == "opacity") {
                 if wrapped_child_has_inline_important(&code.html, id, &prop) {
                     return Err(crate::Error(format!(
@@ -1720,8 +2490,13 @@ impl CascadeWriter {
                 (Some(val), None) => {
                     let had_gradient = prop == "background-color"
                         && !has_explicit_bg_image
-                        && read(&code.html, &next_css, "background-image")
-                            .is_some_and(|d| !d.resolved_value.eq_ignore_ascii_case("none"));
+                        && read(&code.html, &next_css, "background-image").is_some_and(|d| {
+                            let v = d.resolved_value.trim();
+                            !v.eq_ignore_ascii_case("none")
+                                && !crate::elements::is_css_dot_pattern(v)
+                                && crate::css_ast::split_top_level_commas(v).len() == 1
+                                && crate::elements::CssGradient::parse(v).is_some()
+                        });
                     let res = Self::write_scoped_property_with_geometry(
                         &code.html,
                         &next_css,
@@ -1755,16 +2530,7 @@ impl CascadeWriter {
                     }
                 }
                 (None, None) => {
-                    let fallback_neutral = match prop.as_str() {
-                        "background-color" => Some("transparent"),
-                        "background" | "background-image" | "box-shadow" | "filter"
-                        | "backdrop-filter" | "-webkit-backdrop-filter" | "max-width"
-                        | "max-height" | "border" | "border-top" | "border-right"
-                        | "border-bottom" | "border-left" | "text-decoration" => Some("none"),
-                        "min-width" | "min-height" => Some("0px"),
-                        _ => None,
-                    };
-                    if let Some(neutral) = fallback_neutral {
+                    if let Some(neutral) = css_initial_neutral_value(&prop) {
                         let res = Self::remove_or_suppress_property_with_geometry(
                             &code.html,
                             &next_css,
@@ -1847,14 +2613,9 @@ impl CascadeWriter {
                             CascadeState::Default,
                             &prop,
                         );
-                        let neutral = neutral_reset.as_deref().or(match prop.as_str() {
-                            "background-color" => Some("transparent"),
-                            "background" | "background-image" | "box-shadow" | "filter"
-                            | "backdrop-filter" | "-webkit-backdrop-filter" | "border"
-                            | "border-top" | "border-right" | "border-bottom" | "border-left"
-                            | "text-decoration" => Some("none"),
-                            _ => None,
-                        });
+                        let neutral = neutral_reset
+                            .as_deref()
+                            .or_else(|| css_initial_neutral_value(&prop));
                         let Some(neutral) = neutral else {
                             continue;
                         };
@@ -1873,9 +2634,13 @@ impl CascadeWriter {
                     }
                     (Some(val), None) => strip_css_important(val).trim().to_owned(),
                 };
-                if crate::css_ast::has_state_dependent_property(&work.css,&prop)
-                    || crate::authored_geometry::inline_style_css(&work.html).is_some_and(|source|crate::css_ast::has_state_dependent_property(&source,&prop))
-                {
+                if crate::css_ast::has_state_dependent_property_for_element(
+                    &work.html,
+                    &work.css,
+                    id,
+                    &prop,
+                    viewport_width_px,
+                ) {
                     let res = Self::write_scoped_property_with_geometry(&work.html,&work.css,id,viewport_width_px,CascadeState::Default,&prop,&desired,geometry);
                     if !res.verified {
                         return Err(crate::Error(format!("Could not edit {prop} without changing an authored interaction. Edit its CSS directly.")));
@@ -1883,7 +2648,6 @@ impl CascadeWriter {
                     work.css=res.css;
                     continue;
                 }
-                // Clear any previous managed override for this wrapped visual property before re-applying.
                 let mut clear_patch = BTreeMap::new();
                 clear_patch.insert(prop.clone(), None);
                 work.css = patch_managed_css(&work.css, &wrapped_hi_selector, None, &clear_patch);
@@ -1904,7 +2668,6 @@ impl CascadeWriter {
                     work = candidate;
                     continue;
                 }
-                // Escalate to `@layer desegnos-override` on the inner wrapped control.
                 remove_inspector_css_property(&mut work.css, id, &prop);
                 let mut hi_patch = BTreeMap::new();
                 hi_patch.insert(prop.clone(), Some(format!("{desired}!important")));
@@ -1918,13 +2681,154 @@ impl CascadeWriter {
                 )));
             }
         }
+        if !picture_visual.is_empty() {
+            let prefix = managed_selector_prefix(&work.html, id);
+            let pic_sel = format!("{prefix}{id} > img");
+            let pic_hi = format!("{prefix}{id} > img{HIGH_SPECIFICITY_SELECTOR_SUFFIX}");
+            for (prop, value) in picture_visual {
+                work.css = Self::remove_scoped_property(&work.css, id, CascadeState::Default, &prop);
+                let desired = match value {
+                    None => {
+                        let mut rm = BTreeMap::new();
+                        rm.insert(prop.clone(), None);
+                        work.css = patch_managed_css(&work.css, &pic_sel, None, &rm);
+                        work.css = patch_managed_css(&work.css, &pic_hi, None, &rm);
+                        let Some(neutral) = css_initial_neutral_value(&prop) else {
+                            continue;
+                        };
+                        let underlying = read(&work.html, &work.css, &prop);
+                        let is_clear = match underlying {
+                            None => true,
+                            Some(decl) => {
+                                css_values_equivalent(&prop, &decl.raw_value, neutral)
+                                    || css_values_equivalent(&prop, &decl.resolved_value, neutral)
+                            }
+                        };
+                        if is_clear {
+                            continue;
+                        }
+                        neutral.to_owned()
+                    }
+                    Some(val) => strip_css_important(&val).trim().to_owned(),
+                };
+                let mut plain = BTreeMap::new();
+                plain.insert(prop.clone(), Some(desired.clone()));
+                let cand = patch_managed_css(&work.css, &pic_sel, None, &plain);
+                let matches_pic = |css_str: &str| {
+                    read(&work.html, css_str, &prop).is_some_and(|decl| {
+                        css_values_equivalent(&prop, &decl.raw_value, &desired)
+                            || css_values_equivalent(&prop, &decl.resolved_value, &desired)
+                    })
+                };
+                if matches_pic(&cand) {
+                    work.css = cand;
+                    continue;
+                }
+                let mut imp = BTreeMap::new();
+                imp.insert(prop.clone(), Some(format!("{desired}!important")));
+                let hi_css = patch_managed_css(&work.css, &pic_hi, None, &imp);
+                if matches_pic(&hi_css) {
+                    work.css = hi_css;
+                    continue;
+                }
+                return Err(crate::Error(format!(
+                    "Could not override {prop}: a stronger rule on the inner image wins."
+                )));
+            }
+        }
         *code = work;
         Ok(())
     }
 }
 
-/// Declarative typed binding connecting a Properties control to [`CascadeLens`] reads
-/// and [`CascadeWriter`] per-element scoped writes.
+pub(crate) fn css_initial_neutral_value(property: &str) -> Option<&'static str> {
+    match property {
+        "background-color" | "border-color" => Some("transparent"),
+        "background"
+        | "background-image"
+        | "box-shadow"
+        | "filter"
+        | "backdrop-filter"
+        | "-webkit-backdrop-filter"
+        | "max-width"
+        | "max-height"
+        | "border"
+        | "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "border-style"
+        | "outline"
+        | "text-decoration"
+        | "text-transform"
+        | "text-shadow"
+        | "list-style"
+        | "list-style-type"
+        | "clip-path"
+        | "mask"
+        | "mask-image"
+        | "-webkit-mask-image"
+        | "transform"
+        | "rotate"
+        | "scale"
+        | "translate"
+        | "transition"
+        | "animation" => Some("none"),
+        "list-style-position" => Some("outside"),
+        "position" => Some("static"),
+        "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset"
+        | "z-index"
+        | "aspect-ratio"
+        | "background-size"
+        | "isolation"
+        | "cursor"
+        | "pointer-events" => Some("auto"),
+        "min-width"
+        | "min-height"
+        | "border-radius"
+        | "border-width"
+        | "padding"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "margin"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "gap"
+        | "row-gap"
+        | "column-gap" => Some("0px"),
+        "opacity" => Some("1"),
+        "mix-blend-mode"
+        | "background-blend-mode"
+        | "font-style"
+        | "letter-spacing"
+        | "line-height"
+        | "white-space"
+        | "word-spacing"
+        | "align-items"
+        | "justify-content" => Some("normal"),
+        "font-weight" => Some("400"),
+        "text-align" => Some("start"),
+        "overflow" | "overflow-x" | "overflow-y" => Some("visible"),
+        "background-position" => Some("0% 0%"),
+        "background-repeat" => Some("repeat"),
+        "background-clip" => Some("border-box"),
+        "background-origin" => Some("padding-box"),
+        "transform-origin" | "object-position" => Some("50% 50%"),
+        "object-fit" => Some("fill"),
+        "order" => Some("0"),
+        "flex-wrap" => Some("nowrap"),
+        _ => None,
+    }
+}
+
 pub struct StyleBinding<'p, T> {
     pub css_property: &'p str,
     pub state: CascadeState,
@@ -1975,9 +2879,6 @@ impl<'p, T> StyleBinding<'p, T> {
 }
 
 impl<'p> StyleBinding<'p, String> {
-    /// Binding for CSS-valued controls (e.g. colour tokens, state modifiers,
-    /// radius and shadows). Preserve the winning token expression on read
-    /// and use the same measured geometry for verified writes.
     pub const fn raw(property: &'p str, state: CascadeState) -> Self {
         Self::new(
             property, state,
@@ -1986,8 +2887,6 @@ impl<'p> StyleBinding<'p, String> {
         )
     }
 
-    /// Numeric CSS controls need the resolved authored value and unit: a
-    /// variable resolving to 40% must not be parsed as a pixel measurement.
     pub const fn resolved(property: &'p str, state: CascadeState) -> Self {
         Self::new(property, state, |decl| Some(decl.resolved_value.clone()), |value| value.clone())
     }
@@ -2183,7 +3082,6 @@ mod tests {
         assert!(written.verified);
         let after = CascadeLens::new(&html, &written.css, 1440.0);
         assert_eq!(opacity_binding.read(&after, btn), Some(0.5));
-        // Default edits must never erase independently authored Hover.
         assert_eq!(after.get(btn, CascadeState::Hover, "opacity").map(|d|d.resolved_value), Some("1".into()));
         assert_eq!(
             after
@@ -2203,17 +3101,13 @@ mod tests {
             .cta { opacity: 0.9 !important; }
         "#;
         let lens = CascadeLens::new(&html, css, 1440.0);
-        // 1. Hover var(--token) resolves while keeping raw token
         let hover_color = lens.get(id, CascadeState::Hover, "color").expect("hover color");
         assert_eq!(hover_color.raw_value, "var(--hover)");
         assert_eq!(hover_color.resolved_value, "#0000ff");
-        // 2. Inline !important origin on borrowed lens
         let base_op = lens.get(id, CascadeState::Default, "opacity").expect("base opacity");
         assert_eq!(base_op.origin, RuleOrigin::InlineStyle { important: true });
-        // 3. Base !important beats non-important hover
         assert_eq!(lens.get(id, CascadeState::Hover, "opacity"), None);
 
-        // 4. High-specificity pseudo-state selector keeps suffix OUTSIDE [data-d="..."]
         let hover_css = r#"
             .cta:hover { color: #ff0000 !important; }
         "#;
@@ -2233,7 +3127,6 @@ mod tests {
         );
         assert!(hover_res.verified, "hover override must verify: {}", hover_res.css);
 
-        // 5. Layered !important beats unlayered !important unless placed in earlier @layer desegnos-override
         let layer_html = format!(r#"<main><div id="logo" data-d="{id}"></div></main>"#);
         let layer_css = r#"@layer components { main > #logo { opacity: 1 !important; } }"#;
         let layer_res = CascadeWriter::write_scoped_property(
@@ -2268,19 +3161,16 @@ mod tests {
             .cta:focus { --ring: #00ff00; outline-color: var(--ring); }
         "#;
         let lens = CascadeLens::new(&html, css, 1440.0);
-        // 1. State-overridden custom property resolves to blue while preserving var(--brand)
         let hover_color = lens.get(id, CascadeState::Hover, "color").expect("hover color");
         assert_eq!(hover_color.raw_value, "var(--brand)");
         assert_eq!(hover_color.resolved_value, "blue");
 
-        // 2. Focus-only custom property resolves even with no default declaration
         let focus_outline = lens
             .get(id, CascadeState::Focus, "outline-color")
             .expect("focus outline-color");
         assert_eq!(focus_outline.raw_value, "var(--ring)");
         assert_eq!(focus_outline.resolved_value, "#00ff00");
 
-        // 3. Shorthand -> longhand resolution (background -> background-color, text-decoration -> text-decoration-line)
         let bg = lens
             .get(id, CascadeState::Default, "background-color")
             .expect("background-color from background shorthand");
@@ -2290,7 +3180,6 @@ mod tests {
             .expect("text-decoration-line from hover text-decoration");
         assert_eq!(td.resolved_value, "underline");
 
-        // 4. Semantic numeric equivalence (.25 == 0.25) verifies cleanly
         let op = CascadeWriter::write_scoped_property(
             &html,
             css,
@@ -2302,7 +3191,6 @@ mod tests {
         );
         assert!(op.verified, ".25 must verify as semantically equivalent to 0.25");
 
-        // 5. Inline !important refuses cleanly without mutating CSS
         let inline_html = format!(r#"<div data-d="{id}" style="opacity: 1 !important"></div>"#);
         let blocked = CascadeWriter::write_scoped_property(
             &inline_html,
@@ -2316,7 +3204,6 @@ mod tests {
         assert!(!blocked.verified, "inline !important must refuse override");
         assert_eq!(blocked.css, css, "refused write must leave CSS unchanged");
 
-        // 6. remove_or_suppress_property deletes newly added modifier without writing none!important
         let added = CascadeWriter::write_scoped_property(
             &html,
             css,
@@ -2509,7 +3396,6 @@ mod tests {
         assert!(!outer.contains_key("background")&&!outer.contains_key("transform"));
         assert_eq!(inner.get("transform").map(String::as_str),Some("scale(1.1)"));
         assert!(inner.contains_key("background"));
-        // Edit a wrapped authored transform at the same physical subject.
         let change=CascadeWriter::write_scoped_property(&code.html,&code.css,id,1440.,state,"transform","scale(1.2)");
         assert!(change.verified);
         assert!(change.selector.contains(crate::page_code::WRAPPED_CONTROL_CHILD_SUFFIX));
@@ -2626,8 +3512,6 @@ mod tests {
         let read = |css: &str, id, state, prop| CascadeLens::new(&html, css,1440.).get(id,state,prop).map(|d| d.resolved_value);
         assert_eq!(read(css,a,CascadeState::Default,"opacity").as_deref(),Some("0.25"));
         assert_eq!(read(css,d,CascadeState::Default,"opacity").as_deref(),Some("0.6"));
-        // Outer nested root can restore eligibility within a disconnected outer
-        // limit, but inner relative limit still excludes its descendants.
         let scoped = ".probe{opacity:.6} @scope (.outer) to (.stop) { @scope (:scope > .inner) to (:scope > .cut) { @scope (.deep) { .probe{opacity:.25}.probe:hover{opacity:.3} } :scope{color:red} :scope:hover{opacity:.4} } .probe{opacity:.8} } .probe{opacity:.9}";
         assert_eq!(read(scoped,a,CascadeState::Default,"opacity").as_deref(),Some("0.25"));
         assert_eq!(read(scoped,a,CascadeState::Hover,"opacity").as_deref(),Some("0.3"));
@@ -2636,14 +3520,11 @@ mod tests {
         assert_eq!(read(scoped,d,CascadeState::Default,"opacity").as_deref(),Some("0.9"));
         assert_eq!(read(scoped,root,CascadeState::Hover,"opacity").as_deref(),Some("0.4"));
         assert!(read(scoped,root,CascadeState::Default,"color").is_some());
-        // Scope roots are strictly nested, not equal, and scope proximity cannot
-        // trump layer importance or selector specificity.
         let same=".probe{opacity:.6}@scope(#flex){@scope(#flex){.probe{opacity:.25}}}";
         assert_eq!(read(same,a,CascadeState::Default,"opacity").as_deref(),Some("0.6"));
         let layered="@layer first, second;@layer first{@scope(#flex){@scope(.wide){.probe{opacity:.25!important}}}}@layer second{.probe{opacity:.8!important}}";
         assert_eq!(read(layered,a,CascadeState::Default,"opacity").as_deref(),Some("0.25"));
         assert_eq!(read(layered,d,CascadeState::Default,"opacity").as_deref(),Some("0.8"));
-        // A new scope inside a nested style resets & to the new scope root.
         let nested_style=".probe{opacity:.6} .outer{ @media(min-width:800px){ @scope(& > .inner){ .probe{opacity:.25} :scope{color:red} } } }";
         assert_eq!(read(nested_style,a,CascadeState::Default,"opacity").as_deref(),Some("0.25"));
         assert_eq!(read(nested_style,d,CascadeState::Default,"opacity").as_deref(),Some("0.6"));
@@ -2719,7 +3600,6 @@ mod tests {
         let once = code.clone();
         CascadeWriter::remove_document_state_property(&mut code,id,1440.,CascadeState::Hover,"opacity",None).unwrap();
         assert_eq!(code,once);
-        // Browser probe consumes the actual source emitted by the core writer.
         println!("ROUND4_NEGATED {}", serde_json::to_string(&code).unwrap());
     }
 
@@ -2779,10 +3659,10 @@ mod tests {
         CascadeWriter::remove_document_state_property(&mut aria,id,1440.,CascadeState::Checked,"opacity",None).unwrap();
         assert_eq!(get(&aria,id,CascadeState::Checked,"opacity"),None);
         assert_eq!(get(&aria,sibling,CascadeState::Checked,"opacity").as_deref(),Some("0.5"));
-        let mut ambiguous = crate::PageCode { html:format!(r#"<div data-d="{id}" class="a"></div>"#), css:".a:is(:hover,:focus) { opacity:.5; }".into(), js:String::new() };
-        let before=ambiguous.clone();
-        assert!(CascadeWriter::remove_document_state_property(&mut ambiguous,id,1440.,CascadeState::Hover,"opacity",None).is_err());
-        assert_eq!(ambiguous,before);
+        let mut combined = crate::PageCode { html:format!(r#"<div data-d="{id}" class="a"></div>"#), css:".a:is(:hover,:focus) { opacity:.5; }".into(), js:String::new() };
+        CascadeWriter::remove_document_state_property(&mut combined,id,1440.,CascadeState::Hover,"opacity",None).unwrap();
+        assert_eq!(get(&combined,id,CascadeState::Hover,"opacity"),None);
+        assert_eq!(get(&combined,id,CascadeState::Focus,"opacity").as_deref(),Some("0.5"));
     }
 
     #[test]
@@ -2848,7 +3728,6 @@ mod tests {
 
     #[test]
     fn round3_aria_states_wrapped_controls_conditional_css_and_font_shorthand() {
-        // 1. ARIA switch uses [aria-checked="true"] and removes cleanly
         let sw = Uuid::new_v4();
         let sw_html = format!(r#"<div role="switch" aria-checked="false" data-d="{sw}">Toggle</div>"#);
         let sw_res = CascadeWriter::write_scoped_property(
@@ -2877,7 +3756,6 @@ mod tests {
             "ARIA checked remove must clean rule, got:\n{sw_removed}"
         );
 
-        // 2. Wrapped control beats @layer components !important and refuses inline font shorthand !important
         let btn = Uuid::new_v4();
         let wrapped_html = format!(
             r#"<header><div id="logo" data-d="{btn}"><button>Click</button></div></header>"#
@@ -2923,7 +3801,6 @@ mod tests {
             "inline font shorthand !important on inner wrapped button must refuse font-size edit"
         );
 
-        // 3. @container, @scope, all: unset !important, and revert-layer read accurately
         let c_id = Uuid::new_v4();
         let s_id = Uuid::new_v4();
         let a_id = Uuid::new_v4();
@@ -2967,7 +3844,6 @@ mod tests {
             "revert-layer in @layer theme must preserve @layer base opacity 0.65"
         );
 
-        // 4. Inherited font shorthand with spaced `/` and var(--colour-<UUID>)
         let parent_id = Uuid::new_v4();
         let child_id = Uuid::new_v4();
         let brand_id = Uuid::new_v4();

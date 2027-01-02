@@ -336,7 +336,6 @@ fn a_background_edit_repairs_the_generated_rule_in_code_canvas_and_export() {
     let code = project.pages[0].sizes[0].code_mut().unwrap();
     code.css.push_str("\n/* custom art */\n.card{background:#162534;}\n@media print{.desegnos-page{background:#eee;}}\n");
     let before = code.clone();
-    // Older editors could save new page metadata while the CSS stayed stale.
     project.pages[0].background = "#356489".into();
     let mut compiler = desegnos_core::EditorCanvasCompiler::default();
     assert!(compiler.compile_layout(project.clone(), page, layout).unwrap().css.contains("background:#162534;"));
@@ -551,9 +550,6 @@ fn newly_assigned_shared_color_has_a_css_default_for_both_inspector_and_model_sl
         assert!(output.css.contains(&custom_css));
         assert_eq!(output.css.matches(&format!("--colour-{custom_id}:")).count(), 2);
         assert!(output.css.contains(&format!("--colour-{custom_id}:#135792;")));
-        // The editing canvas has the project palette available before the
-        // next inline-format selection is written. Website output emits
-        // only used colour defaults; neither writes them into PageCode.
         assert!(output.css.contains(&format!("--colour-{unused_id}:#2468ac;")));
         let saved = edited.pages[0].base_size().code().unwrap();
         assert!(!saved.css.contains(&format!("--colour-{new_id}:")));
@@ -591,18 +587,14 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     };
     let (id_a, id_b) = (swatch_a.id, swatch_b.id);
 
-    // 1. Authored element (materialized into code) linked to swatch_a for fill, stroke,
-    //    font colour, tint, and shadow.
     let mut authored_el = element(Uuid::new_v4(), ElementKind::Text, rect(10., 10., 220., 80.));
     authored_el.text = "Linked authored".into();
     let authored_id = authored_el.id;
 
-    // 2. Native element linked to swatch_a for fill, stroke, text colour, tint, shadow.
     let mut native_el = element(Uuid::new_v4(), ElementKind::Text, rect(10., 110., 220., 80.));
     native_el.text = "Linked native".into();
     let native_id = native_el.id;
 
-    // 3. Independent literal element with the same original hex (#2266cc) — must NOT change.
     let mut literal_el = element(Uuid::new_v4(), ElementKind::Text, rect(10., 210., 220., 80.));
     literal_el.text = "Literal hex".into();
     literal_el.style.fill = Some("#2266cc".into());
@@ -613,7 +605,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     });
     let literal_id = literal_el.id;
 
-    // 4. Element linked to swatch_b (different pinned swatch with the same original hex) — must NOT change.
     let mut other_swatch_el = element(Uuid::new_v4(), ElementKind::Text, rect(10., 310., 220., 80.));
     other_swatch_el.text = "Other swatch".into();
     let other_id = other_swatch_el.id;
@@ -622,7 +613,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     legacy_layout::seed_hybrid_sources(&mut project).unwrap();
 
     let mut session = Session::new(project).unwrap();
-    // Add the remaining elements as native model layers via the real command entry point.
     let rev = session.project().revision;
     session
         .execute(
@@ -646,8 +636,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
         .execute(rev, Command::AddColourStyle { style: swatch_b.clone() })
         .unwrap();
 
-    // Link authored_el and native_el to swatch_a; link other_swatch_el to swatch_b;
-    // link page background to swatch_a.
     let link_all = |mut style: desegnos_core::ElementStyle, style_id: Uuid, hex: &str| {
         style.fill = Some(hex.into());
         style.references.fill = Some(style_id);
@@ -700,7 +688,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
         )
         .unwrap();
 
-    // Save/reopen round-trip: links must survive JSON serialization and validation.
     let saved = serde_json::to_string(session.project()).unwrap();
     let reopened: desegnos_core::Project = serde_json::from_str(&saved).unwrap();
     reopened.validate().unwrap();
@@ -708,7 +695,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     assert_eq!(reopened.element(authored_id).unwrap().1.style.shadow.color_style, Some(id_a));
     assert_eq!(reopened.styles.page_backgrounds.get(&page), Some(&id_a));
 
-    // Edit swatch_a to #ee5511.
     let mut updated_a = swatch_a.clone();
     updated_a.value = "#ee5511".into();
     let rev = session.project().revision;
@@ -734,7 +720,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
         assert_eq!(el.style.shadow.color.as_deref(), Some("#ee5511"));
     }
 
-    // Independent literal hex and other equal-hex pinned swatch must NOT change.
     let literal_after = find_resolved(literal_id);
     assert_eq!(literal_after.style.fill.as_deref(), Some("#2266cc"));
     assert_eq!(literal_after.style.text_style.color, "#2266cc");
@@ -751,7 +736,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     );
     assert_eq!(other_after.style.shadow.color.as_deref(), Some("#2266cc"));
 
-    // Canvas and Export both reflect the updated swatch (including SVG tint defs and --colour-A).
     let canvas_doc = CanvasDocument::for_editor_layout(after, page, size).unwrap();
     assert!(canvas_doc.css.contains(&format!("--colour-{id_a}:#ee5511;")));
     assert!(canvas_doc.css.contains(&format!("--colour-{id_b}:#2266cc;")));
@@ -763,7 +747,6 @@ fn pinned_colour_swatch_links_native_and_authored_properties_including_font_tint
     assert!(export_css.contains(&format!("--colour-{id_a}:#ee5511;")));
     assert!(export_html.contains("desegnos-tint-ee5511ff-"));
 
-    // One Undo of the swatch edit restores ALL linked uses (native, authored, tint, background).
     session.undo().unwrap();
     let undone = session.project();
     assert_eq!(undone.pages[0].background, "#2266cc");
@@ -2034,7 +2017,13 @@ fn behaviour_is_requested_once_and_wrapped_in_export_javascript() {
             js.matches(&format!("/* desegnos-pointer:{id} */")).count(),
             1
         );
-        assert!(js.contains("if (!document.querySelector('[data-desegnos-id="));
+        if boundary {
+            assert!(js.contains(&format!(
+                "if (!document.querySelector('body[data-desegnos-page=\"{page}\"], main[data-desegnos-id=\"{page}\"]')) return;"
+            )));
+        } else {
+            assert!(js.contains("if (!document.querySelector('[data-desegnos-id="));
+        }
         assert!(js.contains("console.log('ready')"));
         project.last_export = Some(ExportRecord {
             id: Uuid::new_v4(),
@@ -2195,7 +2184,6 @@ fn multi_format_project_exports_web_slide_and_social_with_tokens_and_master_chro
         .into(),
     ));
 
-    // Add a Master Slide and adapt Home into a Slide and a 1080x1080 Social Image.
     let master_id = Uuid::new_v4();
     let master_size_id = Uuid::new_v4();
     let mut footer = element(
@@ -2293,7 +2281,6 @@ fn multi_format_project_exports_web_slide_and_social_with_tokens_and_master_chro
         },
     );
 
-    // Live CEF CanvasDocuments for all three formats receive live :root tokens + dark overrides.
     for id in [home_id, slide_id, social_id] {
         let doc = desegnos_core::CanvasDocument::for_page(&project, id).unwrap();
         assert!(doc.css.contains("--token-brand-primary:#2563eb;"), "missing colour token for {id}");
@@ -2305,7 +2292,6 @@ fn multi_format_project_exports_web_slide_and_social_with_tokens_and_master_chro
         );
     }
 
-    // Export bundle produces website + slides.pdf + 1080x1080 social PNG.
     let bundle = direct_export_bundle(&project, &[]).unwrap();
     let css = std::str::from_utf8(bundle.files.get("index.css").expect("web css")).unwrap();
     assert!(css.contains("--token-brand-primary:#2563eb;"));
@@ -2326,7 +2312,6 @@ fn multi_format_project_exports_web_slide_and_social_with_tokens_and_master_chro
     let height = u32::from_be_bytes(social_png[20..24].try_into().unwrap());
     assert_eq!((width, height), (1080, 1080));
 
-    // Mixed export accepts a browser-rendered companion Social SVG alongside the PNG.
     let plan = plan_export(&project, &[home_id, master_id, slide_id, social_id], Uuid::new_v4())
         .unwrap();
     let social_plan = plan
@@ -2427,7 +2412,6 @@ fn selected_layer_cross_output_adaptation_copies_only_selected_subtree() {
         !slide_html.contains("Unrelated custom HTML footer"),
         "unhooked custom HTML footer leaked into adapted slide:\n{slide_html}"
     );
-    // Source remains untouched.
     assert_eq!(adapted.pages[0].sizes[0].elements().len(), 2);
     assert!(
         adapted.pages[0].sizes[0]
@@ -2471,7 +2455,6 @@ fn code_backed_linked_card_slot_override_updates_live_canvas_document() {
     let instance_id = instance.id;
     project.pages[0].sizes[0].replace_legacy_elements(vec![instance].into());
 
-    // Set initial slot override, then materialize layout code (same path as Code -> Format).
     let mut initial = desegnos_core::ComponentOverrides::default();
     initial.children.insert(
         slot_id,
@@ -2503,7 +2486,6 @@ fn code_backed_linked_card_slot_override_updates_live_canvas_document() {
     let before = desegnos_core::CanvasDocument::for_page(&project, page_id).unwrap();
     assert!(before.html.contains("Instance override"));
 
-    // Update the slot override after materialization; live CanvasDocument must reflect new text.
     let mut updated = desegnos_core::ComponentOverrides::default();
     updated.children.insert(
         slot_id,
@@ -2531,7 +2513,6 @@ fn code_backed_linked_card_slot_override_updates_live_canvas_document() {
     );
     assert!(!after.html.contains("Instance override"));
 
-    // Mutate master fill and add a new child after Code -> Format; both must appear live.
     let master = &mut project.linked.get_mut(&def_id).unwrap().master;
     master.style.fill = Some("#123456".into());
     let mut badge = element(Uuid::new_v4(), ElementKind::Text, rect(16.0, 64.0, 200.0, 28.0));
@@ -2550,7 +2531,6 @@ fn code_backed_linked_card_slot_override_updates_live_canvas_document() {
         after_master.css
     );
 
-    // Adding a URL to an unlinked button on a materialized page must emit an <a href="..."> link.
     let mut unlinked_btn = element(
         Uuid::new_v4(),
         ElementKind::Button,
@@ -2598,7 +2578,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     let page_id = project.pages[0].id;
     let size_id = project.pages[0].base_size_id();
 
-    // 1. Transparent stop gradient must emit valid stop-opacity="0" and transparent bottom PNG pixels.
     let mut fade = element(
         Uuid::new_v4(),
         ElementKind::Box,
@@ -2607,7 +2586,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     fade.style.fill = Some("linear-gradient(180deg, #0d99ff 0%, transparent 100%)".into());
     let fade_id = fade.id;
 
-    // 2. Non-square 400x100 gradient at 135deg must use userSpaceOnUse CSS gradient-line geometry.
     let mut wide = element(
         Uuid::new_v4(),
         ElementKind::Box,
@@ -2616,7 +2594,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     wide.style.fill = Some("linear-gradient(135deg, #ff0000 0%, #0000ff 100%)".into());
     let wide_id = wide.id;
 
-    // 3. Tall 100x400 gradient at 135deg.
     let mut tall = element(
         Uuid::new_v4(),
         ElementKind::Box,
@@ -2625,7 +2602,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     tall.style.fill = Some("linear-gradient(135deg, #ff0000 0%, #0000ff 100%)".into());
     let tall_id = tall.id;
 
-    // 4. Rotated 15deg button with offset drop shadow and blur exported at 1x and 2x without clipping.
     let mut rotated = element(
         Uuid::new_v4(),
         ElementKind::Box,
@@ -2660,7 +2636,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     let mid_px = fade_img.get_pixel(60, 50).0;
     let bot_px = fade_img.get_pixel(60, 99).0;
     assert!(top_px[2] > 240 && top_px[3] > 240, "expected solid blue at top: {top_px:?}");
-    // Premultiplied fade to transparent keeps straight #0d99ff hue at ~50% alpha (no dark gray shift).
     assert!(
         mid_px[2] > 240 && (i16::from(mid_px[1]) - 153).abs() <= 4 && (i16::from(mid_px[3]) - 127).abs() <= 6,
         "expected un-darkened #0d99ff at ~50% alpha in midpoint, got {mid_px:?}"
@@ -2677,7 +2652,6 @@ fn vector_gradient_alpha_stops_non_square_angles_and_unclipped_rotated_exports()
     let wide_img = image::load_from_memory(&wide_png).unwrap().to_rgba8();
     let tl = wide_img.get_pixel(0, 0).0;
     let br = wide_img.get_pixel(399, 99).0;
-    // Along true 135deg gradient, pixels along x + y = 100 share the same projection ratio (100/500 = 20% blue).
     let diag_a = wide_img.get_pixel(100, 0).0;
     let diag_b = wide_img.get_pixel(0, 99).0;
     assert!(tl[0] > 245 && tl[2] < 10, "wide top-left should be red: {tl:?}");
@@ -2744,8 +2718,6 @@ fn unsupported_conic_and_layered_gradients_do_not_clobber_fill_and_survive_unrel
     );
     assert_eq!(synced_conic.fill, None, "conic-gradient must not clobber style.fill with #ff0000");
 
-    // Re-applying source must preserve the inspector's unsupported fill state
-    // without writing a second ElementStyle model after document conversion.
     let reloaded_code = (**code).clone();
     session
         .execute(
@@ -2820,7 +2792,6 @@ fn corner_keyword_gradients_match_chromium_on_wide_tall_and_square_boxes() {
     let (wide_id, tall_id, sq_id) = (wide.id, tall.id, square.id);
     project.pages[0].sizes[0].replace_legacy_elements(vec![wide, tall, square].into());
 
-    // Wide 400x100 `to bottom right` must match Chromium: (90,40) ~ RGB(174,0,80), (310,60) ~ RGB(79,0,176).
     let wide_png = desegnos_core::element_png(&project, page_id, size_id, wide_id, 1).unwrap();
     let wide_img = image::load_from_memory(&wide_png).unwrap().to_rgba8();
     let p_left = wide_img.get_pixel(90, 40).0;
@@ -2834,7 +2805,6 @@ fn corner_keyword_gradients_match_chromium_on_wide_tall_and_square_boxes() {
         "wide corner gradient at (310,60) expected ~RGB(79,0,176), got {p_right:?}"
     );
 
-    // Tall 100x400 with partial-alpha end stop: SVG must emit stop-opacity and (40, 90) reflects transposed aspect ratio.
     let tall_svg = desegnos_core::element_svg(&project, page_id, size_id, tall_id).unwrap();
     assert!(!tall_svg.contains("rgba("), "{tall_svg}");
     assert!(tall_svg.contains("stop-opacity=\"0.502\""), "{tall_svg}");
@@ -2842,7 +2812,6 @@ fn corner_keyword_gradients_match_chromium_on_wide_tall_and_square_boxes() {
     let tall_img = image::load_from_memory(&tall_png).unwrap().to_rgba8();
     assert!(tall_img.get_pixel(99, 399).0[3] < 140, "expected partial alpha at bottom-right");
 
-    // Square 200x200 `to bottom right` coincides with 135deg diagonal.
     let sq_png = desegnos_core::element_png(&project, page_id, size_id, sq_id, 1).unwrap();
     let sq_img = image::load_from_memory(&sq_png).unwrap().to_rgba8();
     let mid = sq_img.get_pixel(100, 100).0;
@@ -2879,8 +2848,6 @@ fn unequal_alpha_gradient_stops_match_css_premultiplied_interpolation() {
         ]
     };
 
-    // Unequal alpha: 400x100 `to bottom right, red, rgba(0,0,255,.5)` over #224466 at (199,49)
-    // must match Chromium CSS RGB (137, 17, 89), not unpremultiplied (105, 17, 121).
     let unequal_svg = desegnos_core::element_svg(&project, page_id, size_id, unequal_id).unwrap();
     assert!(!unequal_svg.contains("rgba("), "{unequal_svg}");
     assert!(
@@ -2898,7 +2865,6 @@ fn unequal_alpha_gradient_stops_match_css_premultiplied_interpolation() {
         "unequal-alpha midpoint over #224466 expected ~RGB(137,17,89), got {comp:?}"
     );
 
-    // Equal partial alpha control: no subdivision needed (exact with 2 stops).
     let equal_svg = desegnos_core::element_svg(&project, page_id, size_id, equal_id).unwrap();
     assert_eq!(
         equal_svg.matches("<stop ").count(),
@@ -2906,7 +2872,6 @@ fn unequal_alpha_gradient_stops_match_css_premultiplied_interpolation() {
         "equal-alpha gradient should not emit extra stops: {equal_svg}"
     );
 
-    // Transparent midpoint between two colors: both halves stay pure hue (no black darkening).
     let via_png = desegnos_core::element_png(&project, page_id, size_id, via_id, 1).unwrap();
     let via_img = image::load_from_memory(&via_png).unwrap().to_rgba8();
     let q1 = via_img.get_pixel(50, 20).0;
@@ -3070,7 +3035,6 @@ fn viewport_entrances_compile_only_interactive_owning_layouts_and_restore_source
     session.undo().unwrap();
     assert_eq!(session.project().pages[0].size(size).unwrap().code().unwrap(),&desktop_source);
     assert_eq!(session.project().pages[0].size(phone_id).unwrap().code().unwrap(),&unchanged_phone);
-    // Optional private browser fixture, not an output from ordinary tests.
     if let Some(folder)=std::env::var_os("DES292_EXPORT_DIR"){
         let folder=std::path::PathBuf::from(folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -3115,8 +3079,6 @@ fn scroll_entrance_lock_preflight_is_atomic_for_root_physical_and_logical_ancest
         js:"window.untouched=true;".into(),
     }).with_logical_groups(BTreeMap::from([(group,vec![member,plain])])).unwrap();
     project.pages[0].sizes[0].replace_file_code(Some(source.clone()));
-    // Duplicate physical IDs on a different independent artboard must never
-    // inherit locks or source updates from this selection.
     let mut other=project.pages[0].sizes[0].clone();
     other.id=Uuid::from_u128(29238);other.width=390;other.label="Phone".into();other.x=1300.;
     let other_id=other.id;
@@ -3129,8 +3091,6 @@ fn scroll_entrance_lock_preflight_is_atomic_for_root_physical_and_logical_ancest
         ElementPatch{id,size_id:Some(size),locked:Some(locked),..Default::default()}).collect()};
     let document=|s:&Session,layout|s.project().pages[0].size(layout).unwrap().code().unwrap().clone();
     session.execute(session.project().revision,change(size,vec![root,child,member],Some(settings))).unwrap();
-    // These operations can be captured by an open field/remove callback
-    // before the user subsequently locks the target.
     let stale=change(size,vec![root,child,member],Some(changed));
     session.execute(session.project().revision,lock(vec![root,parent,group],true)).unwrap();
     let locked=document(&session,size);
@@ -3139,8 +3099,6 @@ fn scroll_entrance_lock_preflight_is_atomic_for_root_physical_and_logical_ancest
     assert!(!index.locked_by_ancestry(peer));
     let mut attempts=vec![stale,change(size,vec![plain],Some(settings))];
     for id in [root,child,member,plain] {
-        // Update and remove even existing metadata; a mixed selection with
-        // an unlocked first target must not partially change that peer.
         attempts.push(change(size,vec![id],Some(changed)));
         attempts.push(change(size,vec![id],None));
         attempts.push(change(size,vec![peer,id],Some(settings)));
@@ -3155,8 +3113,6 @@ fn scroll_entrance_lock_preflight_is_atomic_for_root_physical_and_logical_ancest
         assert_eq!(session.history().position,pos,"refusal creates no Undo step");
         assert_eq!(document(&session,other_id),source,"other layout remains untouched");
     }
-    // A same-ID layer in another layout is still editable, as is a distinct
-    // unlocked peer in this artboard.
     session.execute(session.project().revision,change(other_id,vec![root],Some(changed))).unwrap();
     assert_eq!(document(&session,size),locked);
     session.undo().unwrap();
@@ -3165,8 +3121,6 @@ fn scroll_entrance_lock_preflight_is_atomic_for_root_physical_and_logical_ancest
     assert_eq!(desegnos_core::read_appear_on_scroll(&document(&session,size),peer).unwrap(),Some(settings));
     session.undo().unwrap();
     assert_eq!(document(&session,size),locked);
-    // Unlock recovers the actual (not a newly created) values; one mixed
-    // removal and one Undo/Redo preserve both logical ancestry and source.
     session.execute(session.project().revision,lock(vec![root,parent,group],false)).unwrap();
     let before_remove=document(&session,size);
     session.execute(session.project().revision,change(size,vec![root,child,member],None)).unwrap();
@@ -3665,7 +3619,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
 
     let mut session = Session::new(deck).unwrap();
 
-    // Invalid durations & non-Slide page targets must fail atomically with 0 mutation/history.
     for bad_cmd in [
         Command::SetSlideTransitions {
             page_ids: vec![],
@@ -3731,7 +3684,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
         )
         .unwrap();
 
-    // Multi-slide batch apply + single-step Undo restoring distinct prior transitions.
     let batch = SlideTransition {
         kind: SlideTransitionKind::PushVertical,
         duration: 0.65,
@@ -3754,7 +3706,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     assert_eq!(session.project().styles.slide_deck.transitions.get(&s2), Some(&t2));
     assert_eq!(session.project().styles.slide_deck.transitions.get(&s3), None);
 
-    // DuplicateSlide copies transition onto new slide; Undo removes both slide and transition.
     let s2_size = session.project().page(s2).unwrap().base_size_id();
     let mut dup_size = session.project().page(s2).unwrap().base_size().clone();
     dup_size.id = Uuid::from_u128(29471);
@@ -3786,7 +3737,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     session.undo().unwrap();
     assert!(!session.project().styles.slide_deck.transitions.contains_key(&dup_id));
 
-    // DeletePage prunes orphaned transition key; Undo restores slide and transition.
     session
         .execute(
             session.project().revision,
@@ -3797,7 +3747,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     session.undo().unwrap();
     assert_eq!(session.project().styles.slide_deck.transitions.get(&s2), Some(&t2));
 
-    // DeleteItems(page_ids) also prunes orphaned transition key; Undo restores it.
     session
         .execute(
             session.project().revision,
@@ -3816,7 +3765,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     session.undo().unwrap();
     assert_eq!(session.project().styles.slide_deck.transitions.get(&s2), Some(&t2));
 
-    // SetPageOutput away from Slide prunes transition key; Undo restores it.
     session
         .execute(
             session.project().revision,
@@ -3830,7 +3778,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     session.undo().unwrap();
     assert_eq!(session.project().styles.slide_deck.transitions.get(&s1), Some(&t1));
 
-    // RequestLayerLock refuses SetSlideTransitions atomically.
     let s1_size = session.project().page(s1).unwrap().base_size_id();
     let lock = Arc::new(RequestLayerLock::new(s1, s1_size));
     lock.lock_page(s1);
@@ -3851,7 +3798,6 @@ fn slide_transitions_persist_multi_edit_prune_lock_and_keep_non_slide_projects_c
     assert_eq!(session.history().position, locked_pos);
     session.clear_request_layer_protection();
 
-    // Slide ordering and boundary SVG/PNG exports remain unaffected.
     assert_eq!(
         desegnos_core::slide_order(session.project())
             .into_iter()
@@ -3949,8 +3895,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
 
     let mut session = Session::new(project).unwrap();
 
-    // 1. Behaviour-owned ScrollToSection (`owned: true`): creating & removing deletes the pointer cleanly,
-    //    leaves raw PageCode byte-identical, and scopes strictly to Desktop `(page, desktop)`.
     let owned_ptr_id = Uuid::from_u128(29950);
     session
         .execute(
@@ -3988,7 +3932,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
         "ScrollToSection must never inject attributes or scripts into authored PageCode"
     );
 
-    // Canvas Edit document must NOT load scroll runtime; Site/Preview/Play bundle MUST load it only on Desktop.
     let edit_doc = CanvasDocument::for_editor_layout(session.project(), page, desktop).unwrap();
     assert!(!edit_doc.html.contains("desegnos-scroll.js"));
     let plan = plan_export(session.project(), &[page], Uuid::new_v4()).unwrap();
@@ -4003,7 +3946,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     assert!(scroll_files[0].contains(&desktop.simple().to_string()));
     assert!(!scroll_files[0].contains(&phone.simple().to_string()));
 
-    // Composes with AppearOnScroll on both trigger and target.
     session
         .execute(
             session.project().revision,
@@ -4020,7 +3962,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
         .unwrap();
     session.undo().unwrap();
 
-    // Conflicting click action on the same trigger is refused atomically with 0 mutation.
     let before_conflict = session.project().clone();
     let pos_conflict = session.history().position;
     let conflict_err = session
@@ -4052,7 +3993,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     assert_eq!(session.project(), &before_conflict);
     assert_eq!(session.history().position, pos_conflict);
 
-    // Removing Behaviour-owned ScrollToSection deletes the pointer; 1 Undo/Redo restores/removes it.
     session
         .execute(
             session.project().revision,
@@ -4067,7 +4007,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     session.undo().unwrap();
     assert_eq!(session.project().pointers.len(), 1);
 
-    // 2. Canvas-drawn Pointer upgraded to ScrollToSection (`owned: false`): removing restores `previous_kind`.
     let wire_id = Uuid::from_u128(29951);
     session
         .execute(
@@ -4124,10 +4063,8 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     let restored_wire = session.project().pointers.iter().find(|p| p.id == wire_id).unwrap();
     assert_eq!(restored_wire.play, None);
     assert_eq!(restored_wire.kind, PointerKind::Reference);
-    // Re-enable on `link_trigger` for subsequent lock & delete tests.
     session.undo().unwrap();
 
-    // 3. Lock preflight (`locked_by_ancestry`: direct root, physical parent, logical group) and RequestLayerLock:
     session
         .execute(
             session.project().revision,
@@ -4146,7 +4083,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
         )
         .unwrap();
     for locked_attempt in [
-        // Retarget existing locked trigger
         Command::SetPointerScrollToSection {
             pointer_id: owned_ptr_id,
             to: Some(PointerTarget::Element {
@@ -4159,13 +4095,11 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
                 previous_kind: PointerKind::Change,
             }),
         },
-        // Remove existing locked trigger
         Command::SetPointerScrollToSection {
             pointer_id: owned_ptr_id,
             to: None,
             settings: None,
         },
-        // Add on physical child of locked parent
         Command::AddPointer {
             pointer: Pointer {
                 id: Uuid::new_v4(),
@@ -4191,7 +4125,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
                 play_comment: String::new(),
             },
         },
-        // Add on logical group member of locked group
         Command::AddPointer {
             pointer: Pointer {
                 id: Uuid::new_v4(),
@@ -4226,7 +4159,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
         assert_eq!(session.history().position, pos);
     }
 
-    // Same-ID unlocked Phone layout remains independently editable while Desktop is locked!
     let phone_ptr_id = Uuid::from_u128(29952);
     session
         .execute(
@@ -4260,7 +4192,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
         .unwrap();
     session.undo().unwrap();
 
-    // Unlock Desktop layers and verify RequestLayerLock refusal.
     session
         .execute(
             session.project().revision,
@@ -4299,8 +4230,6 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     assert_eq!(session.history().position, pos_req);
     session.clear_request_layer_protection();
 
-    // 4. Deleting target section (`sec_faq`) marks `wire_id` broken on Desktop while still emitting
-    //    `link_trigger` in `desegnos-scroll.js` so `<a href>` prevents broken navigation as a safe no-op.
     session
         .execute(
             session.project().revision,
@@ -4323,5 +4252,396 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     assert!(
         scroll_js.contains(&link_trigger.to_string()),
         "deleted-target <a href> trigger must remain guarded by preventDefault in runtime: {scroll_js}"
+    );
+}
+
+#[test]
+fn des335_authored_page_background_materializes_without_overriding_author_html_or_body_or_transparency() {
+    use desegnos_core::{Appearance, CanvasDocument, ColourStyle, Command, PageCode, Session};
+
+    let mut site = project();
+    let page = site.home_page_id;
+    let desktop = site.pages[0].base_size_id();
+    let mut phone = site.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    phone.x = 1600.0;
+    let phone_id = phone.id;
+    site.pages[0].sizes.push(phone);
+
+    let card_id = Uuid::new_v4();
+    let authored = PageCode {
+        html: format!(
+            "<!doctype html><html><head><title>Preview Parity</title></head><body><main><div data-d=\"{card_id}\" class=\"card\">Card</div></main></body></html>"
+        ),
+        css: "body { margin: 0; }\n.card { width: 240px; height: 140px; background: #f2e9cf; opacity: 0.54; }\n".into(),
+        js: String::new(),
+    };
+    site.pages[0].sizes[0].replace_file_code(Some(authored.clone().into()));
+    site.pages[0].sizes[1].replace_file_code(Some(authored.clone().into()));
+
+    let mut session = Session::new(site).unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "#000000".into(),
+                style_id: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, authored.css);
+    let canvas_doc = CanvasDocument::for_editor_layout(session.project(), page, desktop).unwrap();
+    assert!(canvas_doc.css.starts_with(&authored.css));
+    assert!(
+        canvas_doc
+            .css
+            .contains("@layer desegnos-page-background{:where(:root){color-scheme:dark;}:where(body){background-color:#000000;}}"),
+        "CanvasDocument must materialize black page background: {}",
+        canvas_doc.css
+    );
+
+    let bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let shell_html = String::from_utf8_lossy(&bundle.files["index.html"]);
+    assert!(shell_html.contains("<meta name=\"color-scheme\" content=\"dark\">"));
+    for layout_id in [desktop, phone_id] {
+        let css_name = format!("index.desegnos-layout-{:032x}.css", layout_id.as_u128());
+        let layout_css = String::from_utf8_lossy(&bundle.files[&css_name]);
+        assert!(
+            layout_css.contains(
+                "@layer desegnos-page-background{:where(:root){color-scheme:dark;}:where(body){background-color:#000000;}}"
+            ),
+            "Responsive exported layout {css_name} must materialize black page background: {layout_css}"
+        );
+    }
+
+    let pin = Uuid::new_v4();
+    session
+        .execute(
+            session.project().revision,
+            Command::AddColourStyle {
+                style: ColourStyle {
+                    id: pin,
+                    name: "Surface".into(),
+                    value: "#eef2ff".into(),
+                },
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetColourStyleDark {
+                id: pin,
+                value: Some("#0f172a".into()),
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "#eef2ff".into(),
+                style_id: Some(pin),
+            },
+        )
+        .unwrap();
+    let pinned_bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let pinned_css = String::from_utf8_lossy(
+        &pinned_bundle.files[&format!("index.desegnos-layout-{:032x}.css", desktop.as_u128())],
+    );
+    assert!(pinned_css.contains(&format!("background-color:var(--colour-{pin}, #eef2ff);")));
+    assert!(pinned_css.contains(&format!("--colour-{pin}:#eef2ff;")));
+    assert!(pinned_css.contains(&format!("--colour-{pin}:#0f172a;")));
+
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageAppearance {
+                page_id: page,
+                appearance: Some(Appearance::Dark),
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "transparent".into(),
+                style_id: None,
+            },
+        )
+        .unwrap();
+    let trans_bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let trans_css = String::from_utf8_lossy(
+        &trans_bundle.files[&format!("index.desegnos-layout-{:032x}.css", desktop.as_u128())],
+    );
+    assert!(trans_css.contains(":where(:root){color-scheme:dark;}"));
+    assert!(
+        !trans_css.contains("background-color:"),
+        "transparent page must not inject any background-color: {trans_css}"
+    );
+
+    let mut single = project();
+    let sp = single.home_page_id;
+    single.pages[0].background = "#000000".into();
+    single.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: format!(
+                "<!doctype html><html><head><style>@layer theme; @layer theme {{ html {{ background: #1e3a8a; }} }}</style></head><body><div data-d=\"{card_id}\">Hi</div></body></html>"
+            ),
+            css: "[data-d] { color: #ffffff; }".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let single_bundle = direct_export_bundle(&single, &[sp]).unwrap();
+    let single_css = String::from_utf8_lossy(&single_bundle.files["index.css"]);
+    let single_html = String::from_utf8_lossy(&single_bundle.files["index.html"]);
+    assert!(
+        single_css.contains(":where(:root){background-color:#000000;}"),
+        "root-styled page must bind fallback to :where(:root) so body stays transparent: {single_css}"
+    );
+    assert!(
+        single_bundle.files.contains_key("desegnos-page-background.css"),
+        "inline <head><style> must get preceding CSP-safe layer registration link"
+    );
+    let link_pos = single_html.find("href=\"desegnos-page-background.css\"").unwrap();
+    let style_pos = single_html.find("<style>").unwrap();
+    assert!(link_pos < style_pos, "layer registration must precede inline <style>: {single_html}");
+}
+
+#[test]
+fn des335_v3_shift_left_default_white_responsive_root_body_and_framed_color_scheme() {
+    use desegnos_core::{Appearance, CanvasDocument, OutputType, PageCode};
+
+    let mut social = project();
+    let sp = social.home_page_id;
+    social.pages[0].output = OutputType::Image;
+    social.pages[0].background = "#ffffff".into();
+    social.pages[0].appearance = Some(Appearance::Light);
+    social.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<main><div style=\"width:120px;height:100px;background:#f2e9cf;opacity:.54\"></div></main>".into(),
+            css: "main{position:relative;width:100%;height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let social_doc = CanvasDocument::for_page(&social, sp).unwrap();
+    assert!(
+        social_doc.css.contains(
+            "@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}"
+        ),
+        "default white Social document must materialize #ffffff background: {}",
+        social_doc.css
+    );
+
+    let mut responsive_root = project();
+    let rp = responsive_root.home_page_id;
+    responsive_root.pages[0].background = "#000000".into();
+    responsive_root.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main><div>Box</div></main></body></html>".into(),
+            css: "main{position:relative;width:100%;height:360px}html{background:#203050}@media(max-width:600px){body{background:#225533}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let root_bundle = direct_export_bundle(&responsive_root, &[rp]).unwrap();
+    let root_css = String::from_utf8_lossy(&root_bundle.files["index.css"]);
+    assert!(
+        root_css.contains(":where(:root){background-color:#000000;}"),
+        "conditional body rule must not pull fallback onto body when html has unconditional bg: {root_css}"
+    );
+    assert!(
+        !root_css.contains(":where(body){background-color:#000000;}"),
+        "must not emit :where(body) fallback that masks active html bg: {root_css}"
+    );
+
+    let mut hybrid = project();
+    let hp = hybrid.home_page_id;
+    hybrid.pages[0].background = "#000000".into();
+    hybrid.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main><div>Box</div></main></body></html>".into(),
+            css: "@media(min-width:800px){html{background:#203050}}@media(max-width:600px){body{margin:24px;background:#225533}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let hybrid_bundle = direct_export_bundle(&hybrid, &[hp]).unwrap();
+    let hybrid_css = String::from_utf8_lossy(&hybrid_bundle.files["index.css"]);
+    assert!(
+        hybrid_css.contains(":where(:root){background-color:#000000;}")
+            && hybrid_css.contains(":where(:root){background-color:transparent;}:where(body){background-color:#000000;}"),
+        "hybrid conditional html+body must yield media-scoped propagation handoff: {hybrid_css}"
+    );
+
+    let mut framed = project();
+    let fp = framed.home_page_id;
+    let mut phone = framed.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    phone.x = 1600.0;
+    framed.pages[0].sizes.push(phone);
+
+    framed.pages[0].appearance = Some(Appearance::Dark);
+    framed.pages[0].background = "transparent".into();
+    framed.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+            css: "html{color-scheme:light}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    framed.pages[0].sizes[1].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head><meta name=\"color-scheme\" content=\"light\"></head><body><main></main></body></html>".into(),
+            css: "main{height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let dark_shell = direct_export_bundle(&framed, &[fp]).unwrap();
+    let dark_shell_css = String::from_utf8_lossy(&dark_shell.files["index.css"]);
+    assert!(
+        dark_shell_css.contains("#desegnos-layout-0{color-scheme:light}"),
+        "dark shell must match desktop child light CSS scheme: {dark_shell_css}"
+    );
+    assert!(
+        dark_shell_css.contains("#desegnos-layout-1{color-scheme:light}"),
+        "dark shell must match phone child light meta scheme: {dark_shell_css}"
+    );
+
+    framed.pages[0].appearance = Some(Appearance::Light);
+    framed.pages[0].background = "#ffffff".into();
+    framed.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head><style>@layer theme{html{color-scheme:dark}}</style></head><body><main></main></body></html>".into(),
+            css: "main{height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    framed.pages[0].sizes[1].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+            css: "@media (max-width: 500px){html{color-scheme:dark}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let light_shell = direct_export_bundle(&framed, &[fp]).unwrap();
+    let light_shell_css = String::from_utf8_lossy(&light_shell.files["index.css"]);
+    assert!(
+        light_shell_css.contains("#desegnos-layout-0{color-scheme:dark}"),
+        "light shell must match desktop child layered dark scheme: {light_shell_css}"
+    );
+    assert!(
+        light_shell_css.contains("#desegnos-layout-1{color-scheme:dark}")
+            && light_shell_css.contains("@media"),
+        "light shell must mirror phone conditional dark scheme: {light_shell_css}"
+    );
+    let desktop_css_name = format!(
+        "index.desegnos-layout-{:032x}.css",
+        framed.pages[0].sizes[0].id.as_u128()
+    );
+    let desktop_css = String::from_utf8_lossy(&light_shell.files[&desktop_css_name]);
+    assert!(
+        desktop_css.contains(":where(body){background-color:#ffffff;}"),
+        "light white page with explicit dark scheme must still materialize #ffffff background: {desktop_css}"
+    );
+}
+
+#[test]
+fn des335_v4_dark_transparent_where_root_and_overlapping_media_cascade_priority() {
+    use desegnos_core::{Appearance, PageCode};
+
+    let make_site = |appearance: Appearance, css: &str| {
+        let mut site = project();
+        let fp = site.home_page_id;
+        let mut phone = site.pages[0].sizes[0].clone();
+        phone.id = Uuid::new_v4();
+        phone.label = "Phone".into();
+        phone.width = 390;
+        phone.x = 1600.0;
+        site.pages[0].sizes.push(phone);
+        site.pages[0].appearance = Some(appearance);
+        site.pages[0].background = "transparent".into();
+        for sz in &mut site.pages[0].sizes {
+            sz.replace_file_code(Some(
+                PageCode {
+                    html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+                    css: css.into(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+        }
+        let bundle = direct_export_bundle(&site, &[fp]).unwrap();
+        String::from_utf8_lossy(&bundle.files["index.css"]).into_owned()
+    };
+
+    let dark_default_shell = make_site(Appearance::Dark, "main{position:relative;width:100%;height:360px}");
+    assert!(
+        !dark_default_shell.contains("#desegnos-layout-0{color-scheme:light}"),
+        "dark transparent shell must recognize :where(:root) dark fallback and not emit light: {dark_default_shell}"
+    );
+
+    let imp_shell = make_site(
+        Appearance::Light,
+        "main{height:360px}@media(min-width:600px){html{color-scheme:light!important}}@media(min-width:900px){html{color-scheme:dark}}",
+    );
+    let pos_dark = imp_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("900px dark rule missing: {imp_shell}"));
+    let pos_light = imp_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("600px light rule missing: {imp_shell}"));
+    assert!(pos_dark < pos_light, "!important light rule must be emitted after normal dark rule: {imp_shell}");
+
+    let spec_shell = make_site(
+        Appearance::Light,
+        "main{height:360px}@media(min-width:600px){:root{color-scheme:light}}@media(min-width:900px){html{color-scheme:dark}}",
+    );
+    let pos_dark = spec_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {spec_shell}"));
+    let pos_light = spec_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {spec_shell}"));
+    assert!(pos_dark < pos_light, ":root higher specificity must emit after html: {spec_shell}");
+
+    let layer_shell = make_site(
+        Appearance::Light,
+        "@layer a,b;main{height:360px}@media(min-width:600px){@layer b{html{color-scheme:light}}}@media(min-width:900px){@layer a{html{color-scheme:dark}}}",
+    );
+    let pos_dark = layer_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {layer_shell}"));
+    let pos_light = layer_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {layer_shell}"));
+    assert!(pos_dark < pos_light, "@layer b must emit after @layer a: {layer_shell}");
+
+    let layer_imp_shell = make_site(
+        Appearance::Light,
+        "@layer a,b;main{height:360px}@media(min-width:600px){@layer a{html{color-scheme:light!important}}}@media(min-width:900px){@layer b{html{color-scheme:dark!important}}}",
+    );
+    let pos_dark = layer_imp_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {layer_imp_shell}"));
+    let pos_light = layer_imp_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {layer_imp_shell}"));
+    assert!(pos_dark < pos_light, "@layer a !important must emit after @layer b !important: {layer_imp_shell}");
+
+    let var_shell = make_site(
+        Appearance::Light,
+        ":root{--scheme:dark;color-scheme:var(--scheme)}main{height:360px}",
+    );
+    assert!(
+        var_shell.contains("#desegnos-layout-0{color-scheme:dark}"),
+        ":root var(--scheme) must resolve to dark in shell.css: {var_shell}"
     );
 }

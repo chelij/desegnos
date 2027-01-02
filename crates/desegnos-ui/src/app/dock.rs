@@ -132,8 +132,8 @@ impl AppView {
         true
     }
     pub(super) fn finish_dock_resize(&mut self, cx: &mut Context<Self>) {
-        self.cache.remove("layer-drop");
         if self.input_router.dock_resize_drag().is_some() {
+            self.cache.remove("layer-drop");
             self.input_router.take_gesture();
             self.dock_layout.split.take();
             self.save_dock(cx);
@@ -178,6 +178,9 @@ impl AppView {
             .border_color(t.border)
             .bg(t.surface_raised)
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .text_color(t.muted)
             .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
             .active(move |d| d.bg(t.surface_sunken))
@@ -186,12 +189,20 @@ impl AppView {
                 "{} {name}",
                 if open { "Collapse" } else { "Expand" }
             )))
-            .on_click(cx.listener(move |s, _, _, cx| {
+            .on_click(cx.listener(move |s, _, window, cx| {
+                let win_w = f64::from(window.viewport_size().width);
                 let open = s.dock_layout.open(key);
                 if open && key == "properties" {
                     s.flush_properties(cx);
                 }
                 s.dock_layout.set_open(key, !open);
+                if s.dock_auto_collapsed(win_w) && s.narrow_dock_expanded {
+                    if !s.dock_layout.open("properties") && !s.dock_layout.open("layers") {
+                        s.narrow_dock_expanded = false;
+                    }
+                    cx.notify();
+                    return;
+                }
                 s.save_dock(cx);
             }));
         header.child(collapse)
@@ -202,26 +213,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let available = (f64::from(window.viewport_size().height) - TOP - 24.).max(160.) as f32;
-        let selection = format!(
-            "{:?}|{:?}|{:?}|{:?}|{}",
-            self.selected,
-            self.boundary,
-            self.reference,
-            self.pointer,
-            self.selected_items.len()
-        );
-        let changed = self.cache.get("dock-selection").map(Value::as_str) != Some(Some(&selection));
-        if changed {
-            self.cache.insert("dock-selection".into(), json!(selection));
-            let picked = self.selected.is_some()
-                || self.boundary.is_some()
-                || self.reference.is_some()
-                || self.pointer.is_some()
-                || !self.selected_items.is_empty();
-            if picked {
-                self.dock_layout.properties_collapsed = false;
-            }
-        }
         let panels = [("properties", "Properties"), ("layers", "Layers")];
         let open = panels.iter().filter_map(|&(key, _)| self.dock_layout.open(key).then_some(key)).collect::<Vec<_>>();
         let total = open.iter().map(|key| self.dock_layout.weight(key)).sum::<f32>().max(0.1);
@@ -235,7 +226,12 @@ impl AppView {
             self.dock_layout.properties_height =
                 (f64::from(*height) - f64::from(crate::theme::CONTROL_LG)).clamp(100., 800.);
         }
-        let narrow = open.is_empty();
+        let window_width = f64::from(window.viewport_size().width);
+        let auto_narrow = self.dock_auto_collapsed(window_width);
+        if !auto_narrow && self.narrow_dock_expanded {
+            self.narrow_dock_expanded = false;
+        }
+        let narrow = self.dock_effectively_collapsed(window_width);
         let t = crate::theme::tokens(cx);
         let mut dock = div()
             .id("editor-dock")
@@ -246,7 +242,7 @@ impl AppView {
             .w(px(if narrow {
                 COLLAPSED_DOCK_WIDTH as f32
             } else {
-                self.dock_width(f64::from(window.viewport_size().width)) as f32
+                self.dock_width(window_width) as f32
             }))
             .overflow_hidden()
             .when(narrow, |d| {
@@ -257,6 +253,8 @@ impl AppView {
             .bg(t.surface)
             .border_l_1()
             .border_color(t.border_soft)
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col();
         if narrow {
@@ -275,15 +273,27 @@ impl AppView {
                         .items_center()
                         .justify_center()
                         .rounded(px(crate::theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
                         .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |s| s.border_color(t.accent))
                         .text_color(t.text)
                         .hover(move |d| d.bg(t.surface_muted))
                         .child(icon(icon_name, crate::theme::ICON_MD, t.text))
                         .tooltip(crate::ui::tip(name))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.dock_layout.set_open(key, true);
-                            s.dock_layout.dock_width = s.dock_layout.dock_width.max(RIGHT);
-                            s.save_dock(cx);
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            if s.dock_auto_collapsed(f64::from(window.viewport_size().width)) {
+                                s.narrow_dock_expanded = true;
+                            }
+                            if !s.dock_layout.open(key) {
+                                s.dock_layout.set_open(key, true);
+                                s.dock_layout.dock_width = s.dock_layout.dock_width.max(RIGHT);
+                                s.save_dock(cx);
+                            } else {
+                                cx.notify();
+                            }
                         })),
                 );
             }
@@ -329,6 +339,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(self.dock_header(key, name, cx));
             if key != "layers" {
                 section = section.border_b_1().border_color(t.border_soft);

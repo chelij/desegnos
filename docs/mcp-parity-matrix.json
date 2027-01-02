@@ -1,0 +1,3271 @@
+{
+  "schemaVersion": 1,
+  "epic": "DES-372",
+  "existingMcpTools": [
+    "get_project_overview",
+    "get_styles_and_tokens",
+    "list_assets",
+    "capture_screenshot",
+    "create_page",
+    "duplicate_page",
+    "update_page",
+    "delete_page",
+    "add_layout",
+    "update_layout",
+    "delete_layout",
+    "reorder_layers",
+    "upsert_colour_style",
+    "remove_colour_style",
+    "upsert_text_style",
+    "remove_text_style",
+    "update_design_tokens",
+    "import_asset",
+    "get_canvas",
+    "read_code",
+    "patch_code",
+    "patch_html",
+    "patch_css",
+    "patch_js",
+    "add_layer",
+    "update_layer",
+    "remove_layer",
+    "undo",
+    "redo",
+    "prepare_preview",
+    "export_project",
+    "observe_editor",
+    "navigate_and_select",
+    "manage_structure",
+    "clipboard_action",
+    "create_and_transform",
+    "inspect_and_edit_properties",
+    "manage_requests_and_search",
+    "manage_project_lifecycle"
+  ],
+  "plannedGroupedTools": [
+    {
+      "tool": "observe_editor",
+      "childTicket": "DES-373",
+      "family": "observe_workspace"
+    },
+    {
+      "tool": "navigate_and_select",
+      "childTicket": "DES-373",
+      "family": "navigate_select"
+    },
+    {
+      "tool": "manage_structure",
+      "childTicket": "DES-374",
+      "family": "layers_structure"
+    },
+    {
+      "tool": "clipboard_action",
+      "childTicket": "DES-375",
+      "family": "clipboard"
+    },
+    {
+      "tool": "create_and_transform",
+      "childTicket": "DES-376",
+      "family": "create_manipulate"
+    },
+    {
+      "tool": "inspect_and_edit_properties",
+      "childTicket": "DES-377",
+      "family": "properties"
+    },
+    {
+      "tool": "manage_requests_and_search",
+      "childTicket": "DES-378",
+      "family": "requests_history"
+    },
+    {
+      "tool": "manage_project_lifecycle",
+      "childTicket": "DES-379",
+      "family": "project_lifecycle"
+    }
+  ],
+  "summary": {
+    "keymapActions": {
+      "covered": 115,
+      "planned": 0,
+      "owner_only": 9,
+      "total": 124
+    },
+    "nativeRpcs": {
+      "covered": 64,
+      "planned": 0,
+      "owner_only": 51,
+      "total": 115
+    },
+    "coreCommands": {
+      "covered": 107,
+      "planned": 0,
+      "owner_only": 0,
+      "total": 107
+    }
+  },
+  "keymapActions": {
+    "new": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "new_project",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "open": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "open_project",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "save": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "save",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "saveAs": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "save_as",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "closeProject": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "close_project",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "undo": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "undo",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "project revision + workspace canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "redo": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "redo",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "project revision + workspace canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "cut": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "cut",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "copy": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "copy",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "paste": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "pasteChoice": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste_choice",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "duplicate": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "duplicate",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "copyStyle": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "copy_style",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "pasteStyle": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste_style",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "paintFormat": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste_style",
+      "handler": "crates/desegnos-ui/src/app/clipboard.rs & paste.rs",
+      "readback": "created/updated element IDs + preserved asset IDs + selection",
+      "verification": "DES-375 clipboard same/cross-layout/cross-project suite"
+    },
+    "link": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "link_layers",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "unlink": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "unlink_layers",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "delete": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "delete",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "renameLayer": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "rename",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "projectFindReplace": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "project_find_replace",
+      "handler": "crates/desegnos-ui/src/app/requests.rs & code_drawer.rs",
+      "readback": "request thread/status/conflicts or code buffer diff",
+      "verification": "DES-378 spatial request & find/replace suite"
+    },
+    "bold": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "italic": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "fontSizeUp": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "fontSizeDown": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity100": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity10": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity20": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity30": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity40": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity50": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity60": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity70": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity80": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "opacity90": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "flipHorizontal": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "flip",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "flipVertical": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "flip",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "adaptLayout": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_layout",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "adaptToSlide": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_boundary_output",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "adaptToSocial": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_boundary_output",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "adaptToStory": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_boundary_output",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignLeft": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignCentre": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignRight": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignTop": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignMiddle": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "alignBottom": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "align",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "distributeHorizontal": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "distribute",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "distributeVertical": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "distribute",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "toggleHidden": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "set_visible",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "toggleLocked": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "set_locked",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "forward": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "z_order",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "backward": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "z_order",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "front": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "z_order",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "back": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "z_order",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "group": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "group_logical",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "ungroup": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "ungroup_logical",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "wrapInStack": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "wrap_in_stack",
+      "handler": "crates/desegnos-ui/src/app/layers.rs & selection_edit.rs",
+      "readback": "layer hierarchy + DOM/CSS zero-diff check for logical group + revision",
+      "verification": "DES-374 logical group/stack/linked/lock suite"
+    },
+    "selectAll": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "select_all",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "selectChild": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "select_child",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "selectParent": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "select_parent",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "nudge": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "nudge",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "nudgeFar": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "nudge",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "transformTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "selectTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "boundaryTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "requestTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "requestFromShape": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "textTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "rectTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "ellipseTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "lineTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "penTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "pointEditorTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "imageTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "insert": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "pointerTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "noteTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "panTool": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "zoomIn": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "zoom_in",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "zoomOut": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "zoom_out",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "zoomReset": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "zoom_reset",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "fitAll": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "fit_all",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "fitSelection": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "fit_selection",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "minimap": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_minimap",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "saveView": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "save_view",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "goToView": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "go_to_view",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "hidePanels": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "hide_panels",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "toggleRulers": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_rulers",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "toggleGuides": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_guides",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "toggleLockGuides": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_lock_guides",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "play": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "play",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "preview": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "preview",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "askAI": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "submit_request",
+      "handler": "crates/desegnos-ui/src/app/requests.rs & code_drawer.rs",
+      "readback": "request thread/status/conflicts or code buffer diff",
+      "verification": "DES-378 spatial request & find/replace suite"
+    },
+    "export": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "export_project",
+      "handler": "crates/desegnos-ui/src/app/project_panels.rs::export_panel",
+      "readback": "exported files + warnings + job state",
+      "verification": "mcp_tools::tests & DES-379 export suite"
+    },
+    "commandPalette": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "help": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "holdPan": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "holdZoom": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "nextSlide": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "next_slide",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "previousSlide": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "previous_slide",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "togglePresenterNotes": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_presenter_notes",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "exitPresentation": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "exit_presentation",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "booleanUnion": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "vector_boolean",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "booleanSubtract": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "vector_boolean",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "booleanIntersect": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "vector_boolean",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "booleanExclude": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "vector_boolean",
+      "handler": "crates/desegnos-ui/src/app/transform.rs & vector_boolean.rs",
+      "readback": "CEF post-fonts.ready bounding boxes + authored geometry",
+      "verification": "DES-376 transform/align/boolean/crop CEF parity suite"
+    },
+    "eyedropper": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_tool",
+      "handler": "crates/desegnos-ui/src/app/gestures.rs::set_tool",
+      "readback": "observe_editor active tool + cursor/overlay state",
+      "verification": "DES-373 live UI bridge tool selection suite"
+    },
+    "nextProject": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "switch_project",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "previousProject": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "switch_project",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "preferences": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "get_preferences",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::run_action",
+      "readback": "workspace openProjects + active project + settings",
+      "verification": "DES-379 project lifecycle integration suite"
+    },
+    "underline": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "toggleGrid": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_grid",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "toggleSnap": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_snap",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "toggleCode": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "toggle_code",
+      "handler": "crates/desegnos-ui/src/app/actions.rs & view.rs",
+      "readback": "observe_editor live selection/camera/panels/play/preview state",
+      "verification": "DES-373 live UI bridge navigation & selection suite"
+    },
+    "findCode": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "code_find",
+      "handler": "crates/desegnos-ui/src/app/requests.rs & code_drawer.rs",
+      "readback": "request thread/status/conflicts or code buffer diff",
+      "verification": "DES-378 spatial request & find/replace suite"
+    },
+    "applyCode": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "code_apply_drafts",
+      "handler": "crates/desegnos-ui/src/app/requests.rs & code_drawer.rs",
+      "readback": "request thread/status/conflicts or code buffer diff",
+      "verification": "DES-378 spatial request & find/replace suite"
+    },
+    "codeStart": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "codeEnd": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "inlineApply": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "patch_typography",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "inlineLink": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_semantics",
+      "handler": "crates/desegnos-ui/src/app/properties.rs & inline_text.rs",
+      "readback": "CEF computed style + CascadeLens provenance",
+      "verification": "DES-377 properties roundtrip + CEF readback suite"
+    },
+    "paletteFirst": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "paletteLast": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    },
+    "sendRequest": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "submit_request",
+      "handler": "crates/desegnos-ui/src/app/requests.rs & code_drawer.rs",
+      "readback": "request thread/status/conflicts or code buffer diff",
+      "verification": "DES-378 spatial request & find/replace suite"
+    },
+    "cancel": {
+      "family": "navigate_select",
+      "status": "owner_only",
+      "handler": "crates/desegnos-ui/src/app/actions.rs::key",
+      "ownerOnlyReason": "Transient local keyboard/pointer chord or modal focus navigation; MCP uses explicit typed pan/zoom/action/code tools directly."
+    }
+  },
+  "nativeRpcs": {
+    "ai_settings::get_ai_settings": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::get_ai_settings",
+      "ownerOnlyReason": "Provider and credential settings belong to the desktop owner; non-secret status is returned by observe_editor."
+    },
+    "ai_settings::save_ai_settings": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::save_ai_settings",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "ai_settings::set_ai_provider": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::set_ai_provider",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "ai_settings::set_ai_key": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::set_ai_key",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "ai_settings::remove_ai_key": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::remove_ai_key",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "ai_settings::test_ai_access": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/ai_settings.rs::test_ai_access",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "chatgpt::set_ai_authentication": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::set_ai_authentication",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::begin_chatgpt_sign_in": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::begin_chatgpt_sign_in",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::cancel_chatgpt_sign_in": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::cancel_chatgpt_sign_in",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::select_chatgpt_account": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::select_chatgpt_account",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::retry_chatgpt_secure_storage": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::retry_chatgpt_secure_storage",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::sign_out_chatgpt": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::sign_out_chatgpt",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "chatgpt::open_chatgpt_usage": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/chatgpt.rs::open_chatgpt_usage",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "clipboard::copy_text": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "copy_as_css",
+      "handler": "crates/desegnos-desktop/src/clipboard.rs::copy_text",
+      "readback": "copied text returned to caller",
+      "verification": "DES-375 clipboard suite"
+    },
+    "crash_report::pending_crash_report": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/crash_report.rs::pending_crash_report",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "crash_report::open_crash_report": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/crash_report.rs::open_crash_report",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "crash_report::dismiss_crash_report": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/crash_report.rs::dismiss_crash_report",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "crash_report::record_frontend_crash": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/crash_report.rs::record_frontend_crash",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "export::prepare_export": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "prepare_preview",
+      "handler": "crates/desegnos-desktop/src/export.rs::prepare_export",
+      "readback": "preview URL + warnings",
+      "verification": "mcp_tools::tests & DES-379"
+    },
+    "export::start_export": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "export_project",
+      "handler": "crates/desegnos-desktop/src/export.rs::start_export",
+      "readback": "exported files + job status",
+      "verification": "mcp_tools::tests & DES-379"
+    },
+    "export::cancel_export": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "cancel_export",
+      "handler": "crates/desegnos-desktop/src/export.rs::cancel_export",
+      "readback": "export job status / preview state",
+      "verification": "DES-379 export job lifecycle suite"
+    },
+    "export::get_export_job": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "get_export_job",
+      "handler": "crates/desegnos-desktop/src/export.rs::get_export_job",
+      "readback": "export job status / preview state",
+      "verification": "DES-379 export job lifecycle suite"
+    },
+    "export::recheck_export": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "recheck_export",
+      "handler": "crates/desegnos-desktop/src/export.rs::recheck_export",
+      "readback": "export job status / preview state",
+      "verification": "DES-379 export job lifecycle suite"
+    },
+    "export::keep_pointer_code": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "keep_pointer_code",
+      "handler": "crates/desegnos-desktop/src/export.rs::keep_pointer_code",
+      "readback": "pointer clash resolved + revision",
+      "verification": "DES-377 pointer clash resolution suite"
+    },
+    "export::open_in_browser": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/export.rs::open_in_browser",
+      "ownerOnlyReason": "Launching the host OS default web browser window is an owner-initiated desktop action."
+    },
+    "export::pick_export_destination": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/export.rs::pick_export_destination",
+      "ownerOnlyReason": "Blocks on native OS modal file-picker dialog; MCP accepts explicit scoped paths directly."
+    },
+    "export::open_export_folder": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/export.rs::open_export_folder",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "export::close_preview": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "close_preview",
+      "handler": "crates/desegnos-desktop/src/export.rs::close_preview",
+      "readback": "export job status / preview state",
+      "verification": "DES-379 export job lifecycle suite"
+    },
+    "fonts::resolve_canvas_font": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "resolve_font",
+      "handler": "crates/desegnos-desktop/src/fonts.rs::resolve_canvas_font",
+      "readback": "available/resolved canvas fonts",
+      "verification": "DES-377 typography & font parity suite"
+    },
+    "fonts::list_canvas_fonts": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "list_fonts",
+      "handler": "crates/desegnos-desktop/src/fonts.rs::list_canvas_fonts",
+      "readback": "available/resolved canvas fonts",
+      "verification": "DES-377 typography & font parity suite"
+    },
+    "fonts::load_canvas_font": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "resolve_font",
+      "handler": "crates/desegnos-desktop/src/fonts.rs::load_canvas_font",
+      "readback": "available/resolved canvas fonts",
+      "verification": "DES-377 typography & font parity suite"
+    },
+    "generation::list_generations": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "list_request_history",
+      "handler": "crates/desegnos-desktop/src/generation.rs::list_generations",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "generation::get_request_history_entry": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "get_request_history_entry",
+      "handler": "crates/desegnos-desktop/src/generation.rs::get_request_history_entry",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "generation::reply_to_request_history_entry": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "reply_request",
+      "handler": "crates/desegnos-desktop/src/generation.rs::reply_to_request_history_entry",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::start_inline_edit": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "submit_request",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::start_inline_edit",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::get_inline_edit": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "get_request_status",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::get_inline_edit",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::cancel_inline_edit": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "cancel_request",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::cancel_inline_edit",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::apply_inline_variation": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "apply_variation",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::apply_inline_variation",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::apply_inline_proposed_code": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "apply_proposed_code",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::apply_inline_proposed_code",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::discard_inline_variations": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "discard_variations",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::discard_inline_variations",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "inline_edit::pin_inline_variation": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "pin_variation",
+      "handler": "crates/desegnos-desktop/src/inline_edit.rs::pin_inline_variation",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "mcp_server::get_mcp_settings": {
+      "family": "observe_workspace",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "observe_editor",
+      "handler": "crates/desegnos-desktop/src/mcp_server.rs::get_mcp_settings",
+      "readback": "non-secret running status + tool count (token never echoed)",
+      "verification": "DES-373 observe_editor suite"
+    },
+    "mcp_server::set_mcp_enabled": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/mcp_server.rs::set_mcp_enabled",
+      "ownerOnlyReason": "DES-365/DES-371 security invariant: MCP server lifecycle and bearer token rotation are owner-controlled; MCP cannot re-enable itself or rotate credentials."
+    },
+    "mcp_server::rotate_mcp_token": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/mcp_server.rs::rotate_mcp_token",
+      "ownerOnlyReason": "DES-365/DES-371 security invariant: MCP server lifecycle and bearer token rotation are owner-controlled; MCP cannot re-enable itself or rotate credentials."
+    },
+    "identity::prepare_identity_selection": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/identity.rs::prepare_identity_selection",
+      "ownerOnlyReason": "Interactive file/folder selection for brand identity analysis is owned by the desktop file picker."
+    },
+    "identity::analyze_identity": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "analyze_identity",
+      "handler": "crates/desegnos-desktop/src/identity.rs::analyze_identity",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "identity::get_identity_analysis": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/identity.rs::get_identity_analysis",
+      "ownerOnlyReason": "Streams interactive brand identity analysis status owned by the desktop import dialog."
+    },
+    "identity::cancel_identity_analysis": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/identity.rs::cancel_identity_analysis",
+      "ownerOnlyReason": "Cancels an interactive brand identity analysis task owned by the desktop import dialog."
+    },
+    "project_location::get_project_location": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::get_project_location",
+      "ownerOnlyReason": "Host filesystem root workspace directory path is owned by the desktop user."
+    },
+    "project_location::get_app_settings": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "get_preferences",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::get_app_settings",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_show_start_page": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "set_preferences",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_show_start_page",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_diagnostics_opt_in": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_diagnostics_opt_in",
+      "ownerOnlyReason": "Telemetry and diagnostics opt-in is an owner-only privacy preference."
+    },
+    "project_location::set_request_enter_sends": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "set_preferences",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_request_enter_sends",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_editor_theme": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "set_preferences",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_editor_theme",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_editor_ui_scale": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "set_preferences",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_editor_ui_scale",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_editor_layout": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_editor_layout",
+      "ownerOnlyReason": "Internal GPUI dock split pixel geometry is persisted automatically by the desktop window shell."
+    },
+    "project_location::get_element_request_drafts": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::get_element_request_drafts",
+      "ownerOnlyReason": "Unsent in-progress textbox drafts in the desktop UI belong to the interactive typing session."
+    },
+    "project_location::set_element_request_draft": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_element_request_draft",
+      "ownerOnlyReason": "Unsent in-progress textbox drafts in the desktop UI belong to the interactive typing session."
+    },
+    "project_location::set_recent_commands": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_recent_commands",
+      "ownerOnlyReason": "Command-palette recents cache is internal desktop UI chrome state."
+    },
+    "project_location::set_paste_mode": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "set_paste_default",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_paste_mode",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "project_location::set_export_folders": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_export_folders",
+      "ownerOnlyReason": "Remembered host OS export folder paths are managed by the desktop owner."
+    },
+    "project_location::pick_project_location": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::pick_project_location",
+      "ownerOnlyReason": "Blocks on native OS modal file-picker dialog; MCP accepts explicit scoped paths directly."
+    },
+    "project_location::set_project_location": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/project_location.rs::set_project_location",
+      "ownerOnlyReason": "Relocating the host filesystem workspace root directory is an owner-only system action."
+    },
+    "recent::forget_recent_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "forget_recent",
+      "handler": "crates/desegnos-desktop/src/recent.rs::forget_recent_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "recent::set_recent_project_pin": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "pin_recent",
+      "handler": "crates/desegnos-desktop/src/recent.rs::set_recent_project_pin",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "updates::check_for_updates": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/updates.rs::check_for_updates",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "updates::install_update": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/updates.rs::install_update",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "usage::record_usage": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/usage.rs::record_usage",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "web_reference::get_web_search_settings": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::get_web_search_settings",
+      "ownerOnlyReason": "External web-search provider configuration and API key status belong to the desktop owner."
+    },
+    "web_reference::set_web_search_settings": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::set_web_search_settings",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "web_reference::remove_web_search_key": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::remove_web_search_key",
+      "ownerOnlyReason": "Interactive OAuth sign-in, secure-storage credential management, or raw API-key secret mutation requires direct owner handoff."
+    },
+    "web_reference::check_temporary_web_search": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::check_temporary_web_search",
+      "ownerOnlyReason": "Validating candidate external web-search credentials belongs to the desktop owner."
+    },
+    "web_reference::pull_temporary_web_search_image": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::pull_temporary_web_search_image",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "web_reference::run_temporary_web_search_setup": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::run_temporary_web_search_setup",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "web_reference::cancel_temporary_web_search_setup": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::cancel_temporary_web_search_setup",
+      "ownerOnlyReason": "Changing external paid AI/search provider endpoints, installing containers, or running live credential probes requires owner approval."
+    },
+    "web_reference::search_web_reference": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "search_web_reference",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::search_web_reference",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "web_reference::cancel_web_reference_search": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::cancel_web_reference_search",
+      "ownerOnlyReason": "Cancels an interactive desktop web-search task owned by the live search dialog session."
+    },
+    "web_reference::inspect_website_reference": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "inspect_website_reference",
+      "handler": "crates/desegnos-desktop/src/web_reference.rs::inspect_website_reference",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "website_import::prepare_website_import_url": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "import_website",
+      "handler": "crates/desegnos-desktop/src/website_import.rs::prepare_website_import_url",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "website_import::pick_website_import_source": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/website_import.rs::pick_website_import_source",
+      "ownerOnlyReason": "Blocks on native OS modal file-picker dialog; MCP accepts explicit scoped paths directly."
+    },
+    "website_import::cancel_website_import": {
+      "family": "requests_history",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/website_import.rs::cancel_website_import",
+      "ownerOnlyReason": "Cancels an interactive website import dialog session in the desktop shell."
+    },
+    "website_import::import_website_pages": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "import_website",
+      "handler": "crates/desegnos-desktop/src/website_import.rs::import_website_pages",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "system_open::open_preview_link": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/system_open.rs::open_preview_link",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "system_open::open_feedback": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/system_open.rs::open_feedback",
+      "ownerOnlyReason": "Host OS browser/folder/updater/telemetry handoff outside scoped document design editing."
+    },
+    "workspace::close_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "close_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::close_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::switch_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "switch_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::switch_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::import_context": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "import_context",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::import_context",
+      "readback": "request/import/analysis state + conflicts + revision",
+      "verification": "DES-378 requests/import suite"
+    },
+    "workspace::get_workspace": {
+      "family": "observe_workspace",
+      "status": "covered",
+      "mcpTool": "get_project_overview",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::get_workspace",
+      "readback": "workspace + project overview metadata",
+      "verification": "mcp_tools::tests & DES-373 observe_editor"
+    },
+    "workspace::get_recent_projects": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "list_recent",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::get_recent_projects",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::open_recent_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "open_recent",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::open_recent_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::new_untitled_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "new_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::new_untitled_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::save_untitled_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "save",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::save_untitled_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::pick_project_save_path": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::pick_project_save_path",
+      "ownerOnlyReason": "Blocks on native OS modal file-picker dialog; MCP accepts explicit scoped paths directly."
+    },
+    "workspace::rename_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "rename_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::rename_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::edit_project": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "rename",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::edit_project",
+      "readback": "authoritative project revision + delta",
+      "verification": "DES-374..DES-379 typed domain tools"
+    },
+    "workspace::edit_project_delta": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::edit_project_delta",
+      "readback": "authoritative project revision + delta",
+      "verification": "DES-374..DES-379 typed domain tools"
+    },
+    "workspace::undo_project": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "undo",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::undo_project",
+      "readback": "project revision + canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "workspace::redo_project": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "redo",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::redo_project",
+      "readback": "project revision + canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "workspace::undo_project_delta": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "undo",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::undo_project",
+      "readback": "project revision + canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "workspace::redo_project_delta": {
+      "family": "requests_history",
+      "status": "covered",
+      "mcpTool": "redo",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::redo_project",
+      "readback": "project revision + canUndo/canRedo",
+      "verification": "mcp_server::tests::des365_*"
+    },
+    "workspace::end_history_step": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::end_history_step",
+      "readback": "authoritative project revision + delta",
+      "verification": "DES-374..DES-379 typed domain tools"
+    },
+    "workspace::open_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "open_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::open_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::save_project_checked": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "save",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::save_project_checked",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::resolve_save_conflict": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "resolve_save_conflict",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::resolve_save_conflict",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::save_project_copy": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "save_copy",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::save_project_copy",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::compact_history": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "compact_history",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::compact_history",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::autosave_project": {
+      "family": "project_lifecycle",
+      "status": "owner_only",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::autosave_project",
+      "ownerOnlyReason": "Internal periodic editor autosave timer; MCP uses explicit save/save_as/save_copy."
+    },
+    "workspace::get_project_history": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "list_versions",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::get_project_history",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::restore_version": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "restore_version",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::restore_version",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::switch_alternative": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "switch_alternative",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::switch_alternative",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::create_alternative": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "create_alternative",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::create_alternative",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::rename_alternative": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "rename_alternative",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::rename_alternative",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::delete_alternative": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "delete_alternative",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::delete_alternative",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::recover_project": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "recover_project",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::recover_project",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "workspace::dismiss_recovery": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "dismiss_recovery",
+      "handler": "crates/desegnos-desktop/src/workspace.rs::dismiss_recovery",
+      "readback": "workspace/project/history/alternative/settings state",
+      "verification": "DES-379 project lifecycle suite"
+    }
+  },
+  "coreCommands": {
+    "EditBatch": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "edit",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "AddColourStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "upsert_colour_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.colours",
+      "verification": "mcp_tools::tests"
+    },
+    "UpdateColourStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "upsert_colour_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.colours",
+      "verification": "mcp_tools::tests"
+    },
+    "RemoveColourStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "remove_colour_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.colours",
+      "verification": "mcp_tools::tests"
+    },
+    "SetColourStyleDark": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "upsert_colour_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.colours",
+      "verification": "mcp_tools::tests"
+    },
+    "AddTextStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "upsert_text_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.text",
+      "verification": "mcp_tools::tests"
+    },
+    "UpdateTextStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "upsert_text_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.text",
+      "verification": "mcp_tools::tests"
+    },
+    "RemoveTextStyle": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "remove_text_style",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.text",
+      "verification": "mcp_tools::tests"
+    },
+    "UpdateSlideDeck": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_slide_deck",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetSlideTransitions": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_slide_transitions",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "DuplicateSlide": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "duplicate_slide",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "SetComponentOverrides": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "set_component_overrides",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "ResetComponentOverrides": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "reset_component_overrides",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "UpdateDesignTokens": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "update_design_tokens",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project styles.tokens",
+      "verification": "mcp_tools::tests"
+    },
+    "ApplyExtractedStyles": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "extract_styles",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "UpdateSiteSeo": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_site_seo",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "UpdatePageSeo": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_page_seo",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "UpdateElementSemantics": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_semantics",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "ProjectFindReplace": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "project_find_replace",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "RenameProject": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "rename_project",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project metadata + export manifest",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "SetGrid": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_grid",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "SetGridSettings": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_grid_settings",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "SetRulerGuides": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "set_ruler_guides",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "SetGenerationMode": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "set_generation_mode",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "UpdatePage": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "update_page",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "page metadata",
+      "verification": "mcp_tools::tests"
+    },
+    "SetPageBackground": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_page_background",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPageOutput": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_page_output",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPageAppearance": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_page_appearance",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "ConvertLayoutLayer": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "insert_element",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "ReplaceLayoutArtwork": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "insert_element",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "SetLayoutCode": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "patch_code",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layout html/css/js + revision",
+      "verification": "mcp_tools::tests"
+    },
+    "ApplyCodeDrafts": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "code_apply_drafts",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "PublishCodeDrafts": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "code_apply_drafts",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "PatchLayoutCss": {
+      "family": "properties",
+      "status": "covered",
+      "mcpTool": "patch_css",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layout css + revision",
+      "verification": "mcp_tools::tests"
+    },
+    "PlaceDocumentLayers": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "move",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "InsertLayoutCodeElement": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "mcpTool": "add_layer",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "new elementId + canvas tree",
+      "verification": "mcp_tools::tests"
+    },
+    "SetLayoutCodeMode": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_layout_mode",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "AdaptLayout": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "AdaptBoundaryToOutput": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "adapt_boundary_output",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "UpdatePageSize": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "update_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layout metadata",
+      "verification": "mcp_tools::tests"
+    },
+    "CreateBoundary": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "create_boundary",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "AddCanvasPage": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "create_page",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "new page + size IDs",
+      "verification": "mcp_tools::tests"
+    },
+    "AddPageSize": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "add_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "new layout size ID",
+      "verification": "mcp_tools::tests"
+    },
+    "DuplicatePageSize": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "add_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "new layout size ID",
+      "verification": "mcp_tools::tests"
+    },
+    "RemovePageSize": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "delete_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "page sizes list",
+      "verification": "mcp_tools::tests"
+    },
+    "SetCanvasLayout": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "set_canvas_layout",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "AddNamedView": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "save_view",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "UpdateNamedView": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "update_view",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "RemoveNamedView": {
+      "family": "navigate_select",
+      "status": "covered",
+      "childTicket": "DES-373",
+      "mcpTool": "navigate_and_select",
+      "mcpAction": "remove_view",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "observe_editor views/grid/guides",
+      "verification": "DES-373 view & grid suite"
+    },
+    "AddReferenceItem": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "insert_reference",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "UpdateReferenceItem": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "update_reference",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "RemoveReferenceItems": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "remove_reference",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "AddPointer": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "add_pointer",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "UpdatePointer": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "update_pointer",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetAppearOnScroll": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_appear_on_scroll",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPointerOverlay": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_pointer_overlay",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPointerScrollToSection": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_pointer_scroll_to_section",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPointerGoToPage": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_pointer_go_to_page",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "RemovePointers": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "remove_pointers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "SetPointerWiring": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "set_pointer_wiring",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "ResolvePointerClash": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "inspect_and_edit_properties",
+      "mcpAction": "resolve_pointer_clash",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "RecordExport": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "childTicket": "DES-379",
+      "mcpTool": "export_project",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project metadata + export manifest",
+      "verification": "DES-379 project lifecycle suite"
+    },
+    "ForgetExportPointer": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "manage_project_lifecycle",
+      "mcpAction": "recheck_export",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "ElementToReference": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "element_to_reference",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "ReferenceToElement": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "reference_to_element",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "AttachReferenceContext": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "attach_reference_context",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "DeletePage": {
+      "family": "project_lifecycle",
+      "status": "covered",
+      "mcpTool": "delete_page",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "project pages list",
+      "verification": "mcp_tools::tests"
+    },
+    "InsertElements": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "insert_element",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "PasteAuthoredButton": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "RestoreAuthoredCut": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "DuplicateDocumentLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "duplicate",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "MoveDocumentToReference": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "element_to_reference",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "MoveDocumentClipboard": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "PasteElements": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "PasteCanvas": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "TransformCanvas": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "move",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "ImportWebsite": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "import_website",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "UpdateElements": {
+      "family": "properties",
+      "status": "covered",
+      "childTicket": "DES-377",
+      "mcpTool": "manage_structure",
+      "mcpAction": "rename",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF computed styles + provenance + pointers",
+      "verification": "DES-377 properties parity suite"
+    },
+    "LinkDocumentLayer": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "link_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "LinkDocumentLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "link_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "RenameLinkedDefinition": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "rename_linked",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "PasteDocumentLinked": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste_linked",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "InsertLinkedDocumentInstance": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "insert_linked_instance",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "LinkElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "link_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "UnlinkElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "unlink_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "UnlinkLayoutLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "unlink_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "RemoveLinkedDefinition": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "remove_linked",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "PasteLayoutLinkedInstances": {
+      "family": "clipboard",
+      "status": "covered",
+      "childTicket": "DES-375",
+      "mcpTool": "clipboard_action",
+      "mcpAction": "paste_linked",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "pasted element IDs + assets + revision",
+      "verification": "DES-375 clipboard parity suite"
+    },
+    "NudgeElements": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "nudge",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "StackElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "z_order",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "MoveElements": {
+      "family": "create_manipulate",
+      "status": "covered",
+      "childTicket": "DES-376",
+      "mcpTool": "create_and_transform",
+      "mcpAction": "move",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "CEF measured geometry + authored state",
+      "verification": "DES-376 creation/transform suite"
+    },
+    "RemoveElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "delete",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "DeleteItems": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "delete",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "GroupElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "group_logical",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "RemoveDocumentLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "mcpTool": "remove_layer",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "updated canvas tree",
+      "verification": "mcp_tools::tests"
+    },
+    "StructureDocumentLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "wrap_in_stack",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "ReorderDocumentLayers": {
+      "family": "layers_structure",
+      "status": "covered",
+      "mcpTool": "reorder_layers",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "updated sibling order",
+      "verification": "mcp_tools::tests"
+    },
+    "UngroupElements": {
+      "family": "layers_structure",
+      "status": "covered",
+      "childTicket": "DES-374",
+      "mcpTool": "manage_structure",
+      "mcpAction": "ungroup_logical",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "layers tree + linked defs + revision",
+      "verification": "DES-374 structure parity suite"
+    },
+    "AddRequest": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "create_request",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "UpdateRequest": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "update_request",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "RemoveRequests": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "remove_requests",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "UpdateElementContext": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "update_element_context",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "SetBrief": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "set_brief",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "SetDecision": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "set_decision",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "RemoveDecision": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "remove_decision",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "AddException": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "add_exception",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    },
+    "RemoveException": {
+      "family": "requests_history",
+      "status": "covered",
+      "childTicket": "DES-378",
+      "mcpTool": "manage_requests_and_search",
+      "mcpAction": "remove_exception",
+      "handler": "crates/desegnos-core/src/commands.rs",
+      "readback": "requests/brief/search/import state",
+      "verification": "DES-378 requests & import suite"
+    }
+  }
+}

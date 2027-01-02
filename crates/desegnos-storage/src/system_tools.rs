@@ -1,4 +1,6 @@
-use std::{env, ffi::OsString, fs, io, path::PathBuf};
+#[cfg(unix)]
+use std::fs;
+use std::{env, ffi::OsString, io, path::PathBuf};
 
 #[derive(Clone)]
 pub struct ToolSearch {

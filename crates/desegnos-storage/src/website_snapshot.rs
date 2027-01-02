@@ -2,6 +2,7 @@ use crate::io;
 use crate::source_files::{
     SourcePurpose, excessive_expansion, excluded as source_excluded, extension, is_download,
     open_unchanged, ordinary_zip_mode, priority, read_exact_bounded, safe_archive_name,
+    safe_zip_entry_name,
 };
 use desegnos_core::{Error, Result};
 use std::{
@@ -479,6 +480,24 @@ fn select_files<T>(
     Ok((files, pages))
 }
 
+fn portable_relative_archive_name(relative: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return None;
+        };
+        let text = segment.to_str()?;
+        if text.is_empty() || text.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    safe_archive_name(&parts.join("/"))
+}
+
 fn inventory_folder(
     root: &Path,
     directory: &Path,
@@ -496,7 +515,7 @@ fn inventory_folder(
         }
         let path = child.path();
         let relative = path.strip_prefix(root).map_err(io)?;
-        let Some(name) = safe_archive_name(&relative.to_string_lossy()) else {
+        let Some(name) = portable_relative_archive_name(relative) else {
             skipped.push(format!("{}: unsafe name", relative.display()));
             continue;
         };
@@ -554,22 +573,27 @@ pub fn collect_import_snapshot(path: &Path) -> Result<WebsiteSnapshot> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
         let mut candidates = Vec::new();
-        let mut archive = ZipArchive::new(fs::File::open(path).map_err(io)?).map_err(io)?;
+        let mut archive = ZipArchive::new(fs::File::open(path).map_err(io)?)
+            .map_err(|_| Error("This ZIP archive is damaged or uses an unsupported format.".into()))?;
         if archive.len() > MAX_ENTRIES {
             return Err(Error(format!(
                 "The website ZIP has more than {MAX_ENTRIES} entries. Choose the site folder itself."
             )));
         }
+        let mut seen_paths = BTreeSet::new();
         for index in 0..archive.len() {
             let entry = archive.by_index(index).map_err(io)?;
-            if entry.is_dir() {
+            if entry.is_dir() || entry.name().ends_with(['/', '\\']) {
                 continue;
             }
-            let name = safe_archive_name(entry.name());
-            let Some(name) = name.filter(|_| entry.enclosed_name().is_some()) else {
+            let Some(name) = safe_zip_entry_name(entry.name()) else {
                 skipped.push(format!("{}: unsafe path", entry.name()));
                 continue;
             };
+            if !seen_paths.insert(name.to_ascii_lowercase()) {
+                skipped.push(format!("{name}: duplicate path"));
+                continue;
+            }
             if source_excluded(&name, SourcePurpose::Render) {
                 continue;
             }
@@ -735,7 +759,7 @@ pub fn new_import_folder() -> Result<PathBuf> {
         builder.mode(0o700);
     }
     builder.create(&folder).map_err(io)?;
-    Ok(folder)
+    Ok(folder.canonicalize().unwrap_or(folder))
 }
 
 #[cfg(test)]
@@ -1272,5 +1296,59 @@ mod tests {
         site.add("old-site/HOME.HTM", b"<title>Old site</title>");
         site.add("old-site/about.HTM", b"<p>About</p>");
         assert_eq!(site.snapshot().pages[0].file, "HOME.HTM");
+    }
+
+    #[test]
+    fn des347_website_zip_accepts_windows_backslashes_and_rejects_unsafe_paths() {
+        use std::io::Write as _;
+        let dir = Fixture::new();
+        let zip_path = dir.0.join("windows-site.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        writer.start_file("index.html", opts).unwrap();
+        writer
+            .write_all(br#"<!doctype html><title>WinSite</title><link rel="stylesheet" href="styles/site.css"><img src="images/hero caf&#xe9;.png">"#)
+            .unwrap();
+        writer.start_file("styles\\site.css", opts).unwrap();
+        writer
+            .write_all(b"body { background-image: url('../images/background.png'); }")
+            .unwrap();
+        writer.start_file("images\\hero caf\u{e9}.png", opts).unwrap();
+        writer.write_all(b"png-hero").unwrap();
+        writer.start_file("images\\background.png", opts).unwrap();
+        writer.write_all(b"png-bg").unwrap();
+
+        for (bad_name, body) in [
+            ("..\\evil.txt", b"bad" as &[u8]),
+            ("\\\\server\\share\\unc.png", b"bad"),
+            ("C:\\abs.png", b"bad"),
+            ("images\\CON.png", b"bad"),
+            ("images/hero caf\u{e9}.png", b"dup"),
+        ] {
+            writer.start_file(bad_name, opts).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let snap = collect_import_snapshot(&zip_path).expect("Windows backslash ZIP must import");
+        let names: BTreeSet<&str> = snap.files.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains("index.html"), "missing index.html: {names:?}");
+        assert!(names.contains("styles/site.css"), "missing styles/site.css: {names:?}");
+        assert!(
+            names.contains("images/hero caf\u{e9}.png"),
+            "missing Unicode backslash image: {names:?}"
+        );
+        assert!(
+            names.contains("images/background.png"),
+            "missing CSS background image: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains("evil") || n.contains("unc") || n.contains("abs") || n.contains("CON")));
+        assert!(
+            snap.skipped.len() >= 5,
+            "all unsafe and duplicate entries must be recorded as skipped: {:?}",
+            snap.skipped
+        );
     }
 }

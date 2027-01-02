@@ -104,9 +104,7 @@ impl SaveFailure {
 #[derive(Clone, Debug)]
 pub struct LoadedProject {
     pub project: Project,
-    /// The stored schema before the working project was upgraded in memory.
     pub source_schema: u32,
-    /// The v14 saved manifest fingerprint, used to bind a private recovery.
     pub source_manifest: Option<String>,
     pub branch: String,
     pub version: i64,
@@ -220,9 +218,6 @@ impl ProjectDatabase {
         Self::open_for_reading_head(path, false)
     }
 
-    /// Open and inspect a saved head without folding its pending WAL into
-    /// the original. Keep this policy until recovery/upgrade has decided
-    /// whether the file may be written.
     pub fn open_preserving_checkpoint(path: &Path) -> Result<Self> {
         Self::open_for_reading_head(path, true)
     }
@@ -255,8 +250,6 @@ impl ProjectDatabase {
         Self::create_database(path, |database| database.initialize(project, now))
     }
 
-    /// Persist a private first-save timeline at a new location. Do not copy
-    /// the private recovery branch itself or delete its source on failure.
     pub fn create_with_private_history(
         path: &Path,
         project: &Project,
@@ -284,6 +277,72 @@ impl ProjectDatabase {
             )?;
             transaction.commit().map_err(io)
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_preserving_history(
+        path: &Path,
+        source: &Self,
+        project: &Project,
+        labels: &[String],
+        label: Option<&str>,
+        now: i64,
+        private_history: Option<&Self>,
+    ) -> Result<(Self, VersionSummary)> {
+        project.validate()?;
+        let mut saved_summary: Option<VersionSummary> = None;
+        let database = Self::create_database(path, |database| {
+            database.connection.execute_batch(SCHEMA).map_err(io)?;
+            database
+                .connection
+                .execute_batch("PRAGMA foreign_keys = OFF;")
+                .map_err(io)?;
+            let copy_res = (|| -> Result<VersionSummary> {
+                let read_tx = rusqlite::Transaction::new_unchecked(
+                    &source.connection,
+                    rusqlite::TransactionBehavior::Deferred,
+                )
+                .map_err(io)?;
+                let write_tx = rusqlite::Transaction::new_unchecked(
+                    &database.connection,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .map_err(io)?;
+                copy_history_tables(&read_tx, &write_tx)?;
+                drop(read_tx);
+                let summary = save_after_history_copy(
+                    &write_tx,
+                    project,
+                    labels,
+                    label,
+                    now,
+                    private_history,
+                )?;
+                write_tx.commit().map_err(io)?;
+                Ok(summary)
+            })();
+            database
+                .connection
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .map_err(io)?;
+            let summary = copy_res?;
+            let fk_violation: Option<String> = database
+                .connection
+                .query_row("PRAGMA foreign_key_check;", [], |row| row.get(0))
+                .optional()
+                .map_err(io)?;
+            ensure(
+                fk_violation.is_none(),
+                "Copied project history failed integrity check.".to_string(),
+            )?;
+            checkpoint_wal_if_active(&database.connection)?;
+            saved_summary = Some(summary);
+            Ok(())
+        })?;
+        Ok((
+            database,
+            saved_summary.ok_or_else(|| Error("Save As did not record a version summary.".into()))?,
+        ))
     }
 
     fn create_database(
@@ -349,9 +408,6 @@ impl ProjectDatabase {
         &self.path
     }
 
-    /// Compare a canonical pathname with the open database, not its embedded
-    /// project ID. A second connection through a hardlink would use a different
-    /// SQLite journal pathname, so recognize that alias without opening it.
     pub fn matches_open_path(&self, canonical: &Path) -> Result<bool> {
         #[cfg(unix)]
         {
@@ -419,8 +475,6 @@ impl ProjectDatabase {
         }, branch))
     }
 
-    /// Bind an in-memory migration to the exact saved manifest, including
-    /// same-version amendments that do not change a file stamp.
     pub fn saved_manifest_anchor(&self, expected: &FileStamp) -> Result<String> {
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
         let (branch, version) = current_head(&transaction)?;
@@ -507,9 +561,6 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))
     }
 
-    /// Explicit Save for a layout upgrade or a checked Save As with private
-    /// checkpoints. Check the raw source anchor under the same writer lock
-    /// as promotion, and never amend away the anchored version.
     #[allow(clippy::too_many_arguments)]
     pub fn save_checked_with_private_history(
         &self,
@@ -547,8 +598,6 @@ impl ProjectDatabase {
                     actual: Some(actual),
                 }));
             }
-            // A conversion must remain reversible after ordinary historical
-            // thinning without changing the user's original version label.
             let key = format!("{MIGRATION_SOURCE_PREFIX}{}", previous.id);
             set_meta(&transaction, &key, &previous.id.to_string())
                 .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
@@ -560,8 +609,6 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
         checkpoint_wal_if_active(&self.connection)
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
-        // Once Save commits the new document, normal closing semantics resume.
-        // A connection option failure here must not misreport a durable Save.
         let _ = self.configure_close_checkpoint(true);
         Ok(result)
     }
@@ -591,41 +638,122 @@ impl ProjectDatabase {
         now: i64,
         source: Option<&Self>,
     ) -> std::result::Result<VersionSummary, Box<SaveFailure>> {
+        self.save_replacing_preserving_history(
+            project,
+            observed,
+            allow_different_project,
+            labels,
+            label,
+            now,
+            None,
+            source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_replacing_preserving_history(
+        &self,
+        project: &Project,
+        observed: &FileStamp,
+        allow_different_project: bool,
+        labels: &[String],
+        label: Option<&str>,
+        now: i64,
+        history_source: Option<&Self>,
+        private_source: Option<&Self>,
+    ) -> std::result::Result<VersionSummary, Box<SaveFailure>> {
         project.validate().map_err(|error| {
             SaveFailure::new(SaveFailureKind::InvalidProject, error.to_string())
         })?;
         let write_error = |error: Error| SaveFailure::new(SaveFailureKind::Io, error.to_string());
-        let transaction = rusqlite::Transaction::new_unchecked(
-            &self.connection,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(io).map_err(write_error)?;
-        check_stamp(self, project, Some(observed), allow_different_project)?;
         let replacing_other_project = observed.project_id != project.id;
-        if replacing_other_project {
-            transaction
-                .execute_batch(
-                    "DELETE FROM head; DELETE FROM branches; DELETE FROM versions; DELETE FROM blobs; DELETE FROM meta;",
-                )
-                .map_err(io).map_err(write_error)?;
-            let base = source
-                .map(|source| private_timeline(&source.connection))
-                .transpose()
+        if replacing_other_project && history_source.is_some() {
+            self.connection
+                .execute_batch("PRAGMA foreign_keys = OFF;")
+                .map_err(io)
                 .map_err(write_error)?;
-            if let Some((base, versions)) = base
-                && !versions.is_empty()
-            {
-                let source = source.expect("timeline requires its source");
-                let base_project = project_from_manifest(&source.connection, &base.manifest)
-                    .map_err(write_error)?;
-                initialize_tables(&transaction, &base_project, base.created_at).map_err(write_error)?;
-            } else {
-                initialize_tables(&transaction, project, now).map_err(write_error)?;
-            }
         }
-        let saved = save_with_private_in(&transaction, project, labels, label, now, true, false, source)
+        let result = (|| -> std::result::Result<VersionSummary, Box<SaveFailure>> {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &self.connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(io)
             .map_err(write_error)?;
-        transaction.commit().map_err(io).map_err(write_error)?;
+            check_stamp(self, project, Some(observed), allow_different_project)?;
+            let saved = if replacing_other_project {
+                transaction
+                    .execute_batch(
+                        "DELETE FROM head; DELETE FROM branches; DELETE FROM versions; DELETE FROM blobs; DELETE FROM meta;",
+                    )
+                    .map_err(io)
+                    .map_err(write_error)?;
+                if let Some(full_source) = history_source {
+                    let read_tx = rusqlite::Transaction::new_unchecked(
+                        &full_source.connection,
+                        rusqlite::TransactionBehavior::Deferred,
+                    )
+                    .map_err(io)
+                    .map_err(write_error)?;
+                    copy_history_tables(&read_tx, &transaction).map_err(write_error)?;
+                    drop(read_tx);
+                    save_after_history_copy(
+                        &transaction,
+                        project,
+                        labels,
+                        label,
+                        now,
+                        private_source,
+                    )
+                    .map_err(write_error)?
+                } else {
+                    let base = private_source
+                        .map(|source| private_timeline(&source.connection))
+                        .transpose()
+                        .map_err(write_error)?;
+                    if let Some((base, versions)) = base
+                        && !versions.is_empty()
+                    {
+                        let source = private_source.expect("timeline requires its source");
+                        let base_project = project_from_manifest(&source.connection, &base.manifest)
+                            .map_err(write_error)?;
+                        initialize_tables(&transaction, &base_project, base.created_at)
+                            .map_err(write_error)?;
+                    } else {
+                        initialize_tables(&transaction, project, now).map_err(write_error)?;
+                    }
+                    save_with_private_in(
+                        &transaction,
+                        project,
+                        labels,
+                        label,
+                        now,
+                        true,
+                        false,
+                        private_source,
+                    )
+                    .map_err(write_error)?
+                }
+            } else {
+                save_with_private_in(
+                    &transaction,
+                    project,
+                    labels,
+                    label,
+                    now,
+                    true,
+                    false,
+                    private_source,
+                )
+                .map_err(write_error)?
+            };
+            transaction.commit().map_err(io).map_err(write_error)?;
+            Ok(saved)
+        })();
+        if replacing_other_project && history_source.is_some() {
+            let _ = self.connection.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+        let saved = result?;
         checkpoint_wal_if_active(&self.connection).map_err(write_error)?;
         if replacing_other_project {
             self.autosave_cache.borrow_mut().clear();
@@ -826,8 +954,6 @@ impl ProjectDatabase {
         self.restore_with(version, now, Ok)
     }
 
-    /// Prepare a historical snapshot before making it the saved head. A
-    /// rejected conversion leaves both the selected head and history intact.
     pub fn restore_with(
         &self, version: i64, now: i64, prepare: impl FnOnce(Project) -> Result<Project>,
     ) -> Result<Project> {
@@ -856,17 +982,12 @@ impl ProjectDatabase {
         self.switch_branch_with(name, None, None, |loaded, _| Ok(loaded))
     }
 
-    /// Preflight before waiting on a checkpoint writer. The real switch
-    /// validates again under its writer lock.
     pub fn validate_alternative(&self, name: &str) -> Result<()> {
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
         load_alternative(&transaction, name, self.project_id()?)?;
         transaction.commit().map_err(io)
     }
 
-    /// An alternative must be loadable before publishing its head. Include any
-    /// implicit save of the old alternative in the same transaction, and let
-    /// the caller prepare the destination session before either change commits.
     pub fn switch_branch_with<T>(
         &self,
         name: &str,
@@ -879,8 +1000,6 @@ impl ProjectDatabase {
         })
     }
 
-    /// Also supply the exact destination manifest anchor, including when its
-    /// existing schema already matches but its artwork needs conversion.
     pub fn switch_branch_with_manifest<T>(
         &self,
         name: &str,
@@ -1133,7 +1252,7 @@ impl ProjectDatabase {
 }
 
 pub fn load_project(path: &Path) -> Result<Project> {
-    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
+    let connection = open_read_connection(path)?;
     let (branch, version) = current_head(&connection)?;
     let row = version_row(&connection, version)?
         .ok_or_else(|| Error("This project's current version is missing.".into()))?;
@@ -1145,7 +1264,7 @@ pub fn read_autosave(path: &Path) -> Result<Option<AutosaveProject>> {
     if !project_extension(path) {
         return Ok(None);
     }
-    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
+    let connection = open_read_connection(path)?;
     if meta(&connection, "format")?.as_deref() != Some(FORMAT) {
         return Err(Error("This file is not a Desegnos project.".into()));
     }
@@ -1156,7 +1275,7 @@ pub fn read_autosave_summary(path: &Path) -> Result<Option<AutosaveSummary>> {
     if !project_extension(path) {
         return Ok(None);
     }
-    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
+    let connection = open_read_connection(path)?;
     if meta(&connection, "format")?.as_deref() != Some(FORMAT) {
         return Err(Error("This file is not a Desegnos project.".into()));
     }
@@ -1179,7 +1298,7 @@ fn resolve_project_path(path: &Path) -> Result<PathBuf> {
         .file_name()
         .ok_or_else(|| Error("Choose a project filename.".into()))?;
     if path.exists() {
-        let resolved = path.canonicalize().map_err(io)?;
+        let resolved = crate::strip_verbatim_prefix(&path.canonicalize().map_err(io)?);
         let metadata = resolved.metadata().map_err(io)?;
         ensure(
             metadata.is_file(),
@@ -1187,7 +1306,7 @@ fn resolve_project_path(path: &Path) -> Result<PathBuf> {
         )?;
         return Ok(resolved);
     }
-    let parent = parent.canonicalize().map_err(io)?;
+    let parent = crate::strip_verbatim_prefix(&parent.canonicalize().map_err(io)?);
     Ok(parent.join(name))
 }
 
@@ -1242,21 +1361,92 @@ enum ConnectionMode {
     Checkpoint,
 }
 
+fn humanize_sqlite_error(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(err, _) => match err.code {
+            rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt => {
+                "This file is not a valid Desegnos project or is damaged.".into()
+            }
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                "This project file is busy in another process. Try again in a moment.".into()
+            }
+            rusqlite::ErrorCode::CannotOpen => {
+                "Could not open this project file. Check that it exists and you have permission to read it."
+                    .into()
+            }
+            rusqlite::ErrorCode::ReadOnly => {
+                "This project file is read-only and cannot be modified.".into()
+            }
+            rusqlite::ErrorCode::DiskFull => {
+                "There is not enough free disk space to save this project.".into()
+            }
+            _ => "This file is not a readable Desegnos project.".into(),
+        },
+        _ => "This file is not a readable Desegnos project.".into(),
+    }
+}
+
+fn has_sqlite_sidecar(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    path.with_file_name(format!("{name}-journal")).exists()
+        || path.with_file_name(format!("{name}-wal")).exists()
+}
+
+fn open_read_connection(path: &Path) -> Result<Connection> {
+    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
+    let probe = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'format'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional();
+    match probe {
+        Ok(_) => Ok(connection),
+        Err(error) => {
+            let needs_journal_recovery = matches!(
+                &error,
+                rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ReadOnly
+            ) && has_sqlite_sidecar(path);
+            if !needs_journal_recovery {
+                return Err(Error(humanize_sqlite_error(&error)));
+            }
+            drop(connection);
+            let _lock = acquire_lock(path)?;
+            let rw = open_connection(path, ConnectionMode::Durable)?;
+            let _schema: i64 = rw
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .map_err(|err| Error(humanize_sqlite_error(&err)))?;
+            let _ = checkpoint_wal_if_active(&rw);
+            drop(rw);
+            drop(_lock);
+            let reopened = open_connection(path, ConnectionMode::ReadOnly)?;
+            reopened
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'format'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|err| Error(humanize_sqlite_error(&err)))?;
+            Ok(reopened)
+        }
+    }
+}
+
 fn open_connection(path: &Path, mode: ConnectionMode) -> Result<Connection> {
     let flags = match mode {
         ConnectionMode::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
         ConnectionMode::Durable | ConnectionMode::Checkpoint => OpenFlags::SQLITE_OPEN_READ_WRITE,
     };
     let connection = Connection::open_with_flags(path, flags)
-        .map_err(|error| Error(format!("This project cannot be read: {error}")))?;
+        .map_err(|error| Error(humanize_sqlite_error(&error)))?;
     connection
         .busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(io)?;
-    let unreadable = |error: rusqlite::Error| {
-        Error(format!(
-            "This file is not a readable Desegnos project: {error}"
-        ))
-    };
+        .map_err(|error| Error(humanize_sqlite_error(&error)))?;
+    let unreadable = |error: rusqlite::Error| Error(humanize_sqlite_error(&error));
     let pragmas = match mode {
         ConnectionMode::ReadOnly => "PRAGMA foreign_keys = ON",
         ConnectionMode::Durable => {
@@ -1278,10 +1468,6 @@ fn checkpoint_wal_if_active(connection: &Connection) -> Result<()> {
         connection
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .map_err(io)?;
-        // Switch back to DELETE when no other connection holds the database so
-        // SQLite unlinks -wal and -shm immediately. If another connection is
-        // still open, SQLite keeps WAL without failing the save and the final
-        // connection drop folds it cleanly.
         let _ = connection.query_row("PRAGMA journal_mode = DELETE", [], |row| {
             row.get::<_, String>(0)
         });
@@ -1336,7 +1522,7 @@ fn meta(connection: &Connection, key: &str) -> Result<Option<String>> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(io)
+        .map_err(|error| Error(humanize_sqlite_error(&error)))
 }
 
 fn set_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
@@ -1800,8 +1986,6 @@ fn write_manifest(
                 hashes.insert(name, serde_json::Value::String(hash));
             }
             project_parts::PartData::Code(bytes) => {
-                // A valid script such as `null` or `[]` can be byte-identical
-                // to a JSON part. Their stored kinds must not collide.
                 let hash = format!("code:{}", digest(bytes));
                 connection
                     .execute(
@@ -1935,6 +2119,133 @@ fn stored_schema(connection: &Connection, manifest: &[u8]) -> Result<u32> {
     Ok(settings.schema_version)
 }
 
+fn copy_history_tables(source: &Connection, dest: &Connection) -> Result<()> {
+    {
+        let mut read = source
+            .prepare("SELECT key, value FROM meta")
+            .map_err(io)?;
+        let mut write = dest
+            .prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")
+            .map_err(io)?;
+        let mut rows = read.query([]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let key: String = row.get(0).map_err(io)?;
+            let value: String = row.get(1).map_err(io)?;
+            write.execute(params![key, value]).map_err(io)?;
+        }
+    }
+    {
+        let mut read = source
+            .prepare("SELECT hash, kind, bytes FROM blobs")
+            .map_err(io)?;
+        let mut write = dest
+            .prepare("INSERT INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)")
+            .map_err(io)?;
+        let mut rows = read.query([]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let hash: String = row.get(0).map_err(io)?;
+            let kind: String = row.get(1).map_err(io)?;
+            let bytes: Vec<u8> = row.get(2).map_err(io)?;
+            write.execute(params![hash, kind, bytes]).map_err(io)?;
+        }
+    }
+    {
+        let mut read = source
+            .prepare("SELECT id, parent, branch, created_at, label, manifest FROM versions ORDER BY id")
+            .map_err(io)?;
+        let mut write = dest
+            .prepare(
+                "INSERT INTO versions(id, parent, branch, created_at, label, manifest) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(io)?;
+        let mut rows = read.query([]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let id: i64 = row.get(0).map_err(io)?;
+            let parent: Option<i64> = row.get(1).map_err(io)?;
+            let branch: String = row.get(2).map_err(io)?;
+            let created_at: i64 = row.get(3).map_err(io)?;
+            let label: String = row.get(4).map_err(io)?;
+            let manifest: Vec<u8> = row.get(5).map_err(io)?;
+            write
+                .execute(params![id, parent, branch, created_at, label, manifest])
+                .map_err(io)?;
+        }
+    }
+    {
+        let mut read = source
+            .prepare("SELECT name, head FROM branches")
+            .map_err(io)?;
+        let mut write = dest
+            .prepare("INSERT INTO branches(name, head) VALUES (?1, ?2)")
+            .map_err(io)?;
+        let mut rows = read.query([]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let name: String = row.get(0).map_err(io)?;
+            let head: i64 = row.get(1).map_err(io)?;
+            write.execute(params![name, head]).map_err(io)?;
+        }
+    }
+    {
+        let mut read = source
+            .prepare("SELECT branch, version FROM head")
+            .map_err(io)?;
+        let mut write = dest
+            .prepare("INSERT INTO head(branch, version) VALUES (?1, ?2)")
+            .map_err(io)?;
+        let mut rows = read.query([]).map_err(io)?;
+        while let Some(row) = rows.next().map_err(io)? {
+            let branch: String = row.get(0).map_err(io)?;
+            let version: i64 = row.get(1).map_err(io)?;
+            write.execute(params![branch, version]).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
+fn save_after_history_copy(
+    connection: &Connection,
+    project: &Project,
+    labels: &[String],
+    label: Option<&str>,
+    now: i64,
+    private_history: Option<&ProjectDatabase>,
+) -> Result<VersionSummary> {
+    let explicit_label = label.map(str::trim).filter(|l| !l.is_empty());
+    let (branch, saved_head) = current_head(connection)?;
+    let pending_edit = pending_edit_head(connection, saved_head)?;
+    if explicit_label.is_none()
+        && pending_edit.is_none()
+        && private_history.is_none()
+        && let Some(saved) = version_row(connection, saved_head)?
+    {
+        let stored_pictures = stored_picture_parts(&saved.manifest);
+        let manifest = write_parts(connection, project, &stored_pictures)?;
+        if saved.manifest == manifest {
+            clear_autosave(connection)?;
+            set_meta(connection, "name", &project.name)?;
+            set_meta(connection, "updated_at", &now.to_string())?;
+            return Ok(VersionSummary {
+                id: saved.id,
+                parent: saved.parent,
+                branch,
+                created_at: saved.created_at,
+                label: saved.label,
+                head: true,
+            });
+        }
+    }
+    save_with_private_in(
+        connection,
+        project,
+        labels,
+        label,
+        now,
+        true,
+        false,
+        private_history,
+    )
+}
+
 fn save_in(
     connection: &Connection,
     project: &Project,
@@ -1972,8 +2283,6 @@ fn save_with_private_in(
         None => false,
     };
     if schema_changed {
-        // An explicit save writes the migrated working state. Old, unsaved
-        // v14 recovery entries are not promoted into the saved history.
         clear_autosave(connection)?;
     }
     let imported = match source {
@@ -2071,7 +2380,6 @@ fn save_with_private_in(
     })
 }
 
-/// The private file's root and its named versions, newest first.
 fn private_timeline(connection: &Connection) -> Result<(VersionRow, Vec<i64>)> {
     let (_, saved) = current_head(connection)?;
     let mut cursor = pending_edit_head(connection, saved)?.unwrap_or(saved);
@@ -2088,9 +2396,6 @@ fn private_timeline(connection: &Connection) -> Result<(VersionRow, Vec<i64>)> {
     }
 }
 
-/// Replay only the named checkpoints after semantically validating each
-/// snapshot, then copy their raw content-addressed blobs by hash. The caller
-/// holds the destination save transaction and has flushed the source queue.
 fn promote_private_checkpoints(
     destination: &Connection,
     source: &ProjectDatabase,
@@ -2915,7 +3220,6 @@ mod tests {
         assert_eq!(version_row(&reopened.connection, pending).unwrap().unwrap().manifest, incomplete);
         drop(reopened);
         assert_eq!(std::fs::read(&path).unwrap(), checked_before);
-        // The load never consumed the pending work or its valid source bytes.
         let reopened = ProjectDatabase::open_preserving_checkpoint(&path).unwrap();
         reopened.connection.execute(
             "UPDATE versions SET manifest = ?1 WHERE id = ?2", params![valid, pending],
@@ -2938,8 +3242,6 @@ mod tests {
             js: String::new(),
         }.into()));
         recovery.revision += 1;
-        // Warm the same boundary cache with the native layout before creating
-        // its document; both autosaves use the exact same boundary geometry.
         saved.revision += 1;
         database.autosave(&saved, 150).unwrap();
         recovery.revision += 1;
@@ -3310,8 +3612,6 @@ mod tests {
         assert_eq!(recovered.project, converted);
         let private_before = fs::read(&private_path).unwrap();
 
-        // Fail the version insert after the save has staged the converted
-        // project parts. None of those writes may escape the transaction.
         origin.connection.execute_batch(
             "CREATE TEMP TRIGGER interrupt_first_save BEFORE INSERT ON versions
              BEGIN SELECT RAISE(ABORT, 'synthetic interrupted first save'); END;",
@@ -3383,7 +3683,6 @@ mod tests {
         let bytes = include_bytes!("../../../tests/fixtures/layout-v14-migration.sqlite");
         fs::write(&path, bytes).unwrap();
         let origin = ProjectDatabase::open(&path).unwrap();
-        // Save on an alternative, preserving an untouched v14 Main branch too.
         origin.create_branch("Alternative").unwrap();
         let original = origin.switch_branch("Alternative").unwrap();
         let before = fs::read(&path).unwrap();
@@ -3533,7 +3832,6 @@ mod tests {
             desegnos_core::PictureData::from_data_uri("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap(),
         );
         db.autosave(&edited, 42).unwrap();
-        // Delete the picture blob so full manifest hydration must fail.
         db.connection
             .execute("DELETE FROM blobs WHERE kind = 'image/png'", [])
             .unwrap();
@@ -3588,7 +3886,6 @@ mod tests {
         assert_eq!(saved.label, "Add photo");
         assert_eq!(origin.load().unwrap().project, with_photo);
 
-        // Missing blob in private DB must fail promotion and roll back destination.
         let origin2_path = origin_path.with_file_name("origin2.desegnos");
         let origin2 = ProjectDatabase::create(&origin2_path, &base, 1).unwrap();
         let stamp2 = origin2.stamp().unwrap();
@@ -3645,7 +3942,6 @@ mod tests {
             .checkpoint(&second, &private_stamp, "Valid newer head", 3)
             .unwrap();
 
-        // Corrupt the first historical checkpoint's boundary blob to malformed JSON `{`.
         let first_manifest: Vec<u8> = private
             .connection
             .query_row(
@@ -3683,7 +3979,6 @@ mod tests {
         assert_eq!(fs::read(&origin_path).unwrap(), origin_before);
         assert_eq!(origin.history().unwrap().versions.len(), 1);
 
-        // If a blob is also missing in that checkpoint, missing-blob error still takes precedence.
         private
             .connection
             .execute("DELETE FROM blobs WHERE kind = 'image/png'", [])
@@ -3721,9 +4016,6 @@ mod tests {
         let db = ProjectDatabase::create(&path, &project, 1).unwrap();
         let stamp = db.stamp().unwrap();
 
-        // 1. WAL autosaves via checkpoint_writer create sidecars while active,
-        //    and explicit Save after closing the writer folds WAL -> DELETE
-        //    and removes -wal / -shm immediately.
         let writer = db.checkpoint_writer().unwrap();
         project.name = "Edited".into();
         project.revision += 1;
@@ -3736,8 +4028,6 @@ mod tests {
         assert!(!wal.exists(), "-wal must be removed after explicit Save");
         assert!(!shm.exists(), "-shm must be removed after explicit Save");
 
-        // 2. Subsequent WAL autosaves without an explicit Save still fold and
-        //    remove -wal / -shm when the last ProjectDatabase handle drops.
         let writer = db.checkpoint_writer().unwrap();
         project.name = "Unsaved edit".into();
         project.revision += 1;
@@ -3750,10 +4040,93 @@ mod tests {
         assert!(!shm.exists(), "-shm must be removed after closing the project");
         assert!(path.exists(), "the single .desegnos file must remain");
 
-        // Reopening preserves the autosaved recovery record.
         let reopened = ProjectDatabase::open(&path).unwrap();
         let recovered = reopened.autosave_work().unwrap().expect("recovery present");
         assert_eq!(recovered.project.name, "Unsaved edit");
+    }
+
+    #[test]
+    fn des366_hot_rollback_journal_recovers_cleanly_on_read_and_preserves_readonly() {
+        let dir = TempDir::new("des366-hot-journal");
+        let source = dir.project_path();
+        let crashed = dir.0.join("crashed.desegnos");
+        let crashed_journal = dir.0.join("crashed.desegnos-journal");
+        let readonly_clean = dir.0.join("readonly-clean.desegnos");
+        let readonly_crashed = dir.0.join("readonly-crashed.desegnos");
+        let readonly_crashed_journal = dir.0.join("readonly-crashed.desegnos-journal");
+
+        let mut proj = project();
+        let db = ProjectDatabase::create(&source, &proj, 1).unwrap();
+        proj.name = "Committed Autosave".into();
+        proj.revision += 1;
+        db.autosave(&proj, 2).unwrap();
+        drop(db);
+
+        fs::copy(&source, &readonly_clean).unwrap();
+        let mut ro_clean_perms = fs::metadata(&readonly_clean).unwrap().permissions();
+        ro_clean_perms.set_readonly(true);
+        fs::set_permissions(&readonly_clean, ro_clean_perms).unwrap();
+        let ro_summary = read_autosave_summary(&readonly_clean).unwrap().expect("summary");
+        assert_eq!(ro_summary.name, "Committed Autosave");
+        assert!(
+            !lock_path(&readonly_clean).unwrap().exists(),
+            "reading a clean read-only database must not create a lock file"
+        );
+        let mut rw_clean_perms = fs::metadata(&readonly_clean).unwrap().permissions();
+        rw_clean_perms.set_readonly(false);
+        fs::set_permissions(&readonly_clean, rw_clean_perms).unwrap();
+
+        let source_journal = PathBuf::from(format!("{}-journal", source.display()));
+        {
+            let mut raw = Connection::open(&source).unwrap();
+            raw.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA locking_mode = NORMAL; PRAGMA cache_size = 1;")
+                .unwrap();
+            let tx = raw
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            for i in 0..32 {
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![format!("uncommitted_{i}"), "x".repeat(512)],
+                )
+                .unwrap();
+            }
+            assert!(
+                fs::metadata(&source_journal).map(|m| m.len()).unwrap_or(0) >= 4616,
+                "spilled write transaction must flush a hot rollback journal"
+            );
+            fs::copy(&source, &crashed).unwrap();
+            fs::copy(&source_journal, &crashed_journal).unwrap();
+            fs::copy(&source, &readonly_crashed).unwrap();
+            fs::copy(&source_journal, &readonly_crashed_journal).unwrap();
+            drop(tx);
+        }
+
+        let summary = read_autosave_summary(&crashed)
+            .expect("hot rollback journal must recover during read_autosave_summary")
+            .expect("autosave summary must be readable");
+        assert_eq!(summary.name, "Committed Autosave");
+        assert!(
+            !crashed_journal.exists(),
+            "hot rollback journal must be rolled back and removed after recovery"
+        );
+        let recovered = read_autosave(&crashed).unwrap().expect("autosave work");
+        assert_eq!(recovered.project.name, "Committed Autosave");
+        let loaded = load_project(&crashed).unwrap();
+        assert_eq!(loaded.id, proj.id);
+
+        let mut ro_crashed_perms = fs::metadata(&readonly_crashed).unwrap().permissions();
+        ro_crashed_perms.set_readonly(true);
+        fs::set_permissions(&readonly_crashed, ro_crashed_perms).unwrap();
+        let ro_err = read_autosave_summary(&readonly_crashed).unwrap_err();
+        assert!(
+            !ro_err.0.contains("attempt to write a readonly database"),
+            "raw SQLite error must not leak: {}",
+            ro_err.0
+        );
+        let mut rw_crashed_perms = fs::metadata(&readonly_crashed).unwrap().permissions();
+        rw_crashed_perms.set_readonly(false);
+        fs::set_permissions(&readonly_crashed, rw_crashed_perms).unwrap();
     }
 
 }

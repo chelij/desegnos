@@ -81,27 +81,21 @@ Create a personal API key for your Go workspace in the [OpenCode Console](https:
 In Desegnos, open **Settings → AI**, choose **OpenCode Go**, connect the key, and choose a model.
 Enter the model's input and output price ceilings and save. You can use zero for both if your subscription covers the requests and Extra Usage is off.
 
-## Website design references
+## Web search and public website references
 
-Select a canvas request and choose **Edit request & references**. Under **Website design
-reference**, paste a public HTTPS URL and choose **Use URL**, or search for a site and choose
-**Use as design reference** on the matching result. Save the request before generating.
-The attachment records the source and a short sample of static layout and styles. It does
-not run page scripts, copy assets, or reproduce the rendered site. For a site that needs
-JavaScript to render, an attached screenshot makes a better visual reference.
+Inline AI requests (`F` / `Ctrl+K`) and Request History **Reply** can inspect public HTTPS URLs you mention in a request statically (sampling page structure and stylesheets without running page scripts or downloading assets; for JS-rendered layouts, attach a screenshot instead). Public URL inspection requires no search provider or container engine.
 
-Choose **Menu → Settings → Web Search** and save a Firecrawl API key (kept in your system credential vault), your own SearXNG URL, or temporary SearXNG. **Automatic** uses these launch environment variables in order:
+To let the AI model run web searches (`search_web`) during Requests, open **Menu → Settings → Web Search** and choose one of:
 
-1. `DESEGNOS_SEARXNG_URL`: an existing SearXNG instance with JSON results enabled.
-2. `FIRECRAWL_API_KEY`: [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search), without scraping.
-3. If both are unset, Desegnos uses rootless Podman on Linux to start a temporary SearXNG
-   instance for the search. The first download asks for approval; the image stays cached,
-   but the container is removed after the search. It is bound to loopback and has a hard
-   runtime limit even if the app exits unexpectedly.
+- **Automatic:** checks launch environment variables in order:
+  1. `DESEGNOS_SEARXNG_URL`: an existing SearXNG instance with JSON results enabled.
+  2. `FIRECRAWL_API_KEY`: [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search), without scraping.
+  If neither is set, web search stays off until you choose and save a provider in Settings.
+- **My SearXNG:** uses your saved HTTPS or loopback HTTP SearXNG base URL with JSON results enabled.
+- **Firecrawl:** stores your Firecrawl API key in your system credential vault (never in project files).
+- **Temporary SearXNG (optional):** runs the official `docker.io/searxng/searxng:latest` container bound to loopback on a random port with JSON enabled and a bounded lifetime that cleans up even if Desegnos exits abruptly. Supported on Linux (rootless Podman or local Docker) and on Windows and macOS (local Docker Desktop or Podman machine running Linux containers). Docker and Podman are never bundled or required; choosing **Temporary SearXNG** in Settings checks local engine readiness and offers an explicit opt-in image download if the image is not cached yet.
 
-Search sends only the phrase you enter, not your request or project. A configured backend
-that returns no results or an error does not trigger a fallback. **Use URL** bypasses search
-and needs no API key or Podman. The AI provider stays the same.
+Desegnos never downloads container images automatically, never changes your Docker/Podman context, and never falls back silently to another search provider on error. Only the model's search query is sent to the configured provider, and `search_web` is exposed only when the selected provider is ready.
 
 ## Project layout
 

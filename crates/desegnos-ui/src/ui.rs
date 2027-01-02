@@ -188,18 +188,24 @@ pub fn icon_action(
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
+    let id = id.into();
+    let group = SharedString::from(format!("icon-action-{id}"));
     square_action_frame(id, 28.)
+        .group(group.clone())
         .min_w(px(28.))
         .border_color(rgba(0x00000000))
         .bg(rgba(0x00000000))
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |s| s.border_color(t.accent))
         .hover(move |d| {
             d.bg(t.surface_raised)
                 .border_color(t.surface_raised)
                 .text_color(t.text)
         })
         .active(move |d| d.bg(t.surface_sunken))
-        .child(icon(name, size, color))
+        .child(icon(name, size, color).group_hover(group, move |d| d.text_color(t.text)))
 }
 
 pub fn active(control: Stateful<Div>, cx: &App) -> Stateful<Div> {
@@ -241,8 +247,6 @@ const PROPERTY_LABEL_WIDTH: f32 = 68.;
 pub const PROPERTY_NUMBER_MIN_WIDTH: f32 = 60.;
 pub const PROPERTY_NUMBER_ROW_MIN_WIDTH: f32 = PROPERTY_LABEL_WIDTH + SPACE_4 + PROPERTY_NUMBER_MIN_WIDTH;
 
-/// A single label column for Properties controls. Larger control groups can
-/// wrap under their label on a narrow dock rather than clipping their values.
 pub fn property_row(
     label: &str,
     scrub: Option<ScrubStart>,
@@ -393,8 +397,11 @@ pub fn section_add_button(
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
+    let id = id.into();
+    let group = SharedString::from(format!("section-add-{id}"));
     div()
-        .id(id.into())
+        .id(id)
+        .group(group.clone())
         .w(px(18.))
         .h(px(18.))
         .flex_none()
@@ -402,10 +409,18 @@ pub fn section_add_button(
         .items_center()
         .justify_center()
         .rounded(px(2.))
+        .border_1()
+        .border_color(rgba(0x00000000))
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |s| s.border_color(t.accent))
         .hover(move |d| d.bg(t.surface_muted))
         .tooltip(tip(label))
-        .child(icon("plus", 12., if expanded { t.text } else { t.muted }))
+        .child(
+            icon("plus", 12., if expanded { t.text } else { t.muted })
+                .group_hover(group, move |d| d.text_color(t.text)),
+        )
 }
 
 pub fn dock_action(
@@ -440,12 +455,18 @@ pub fn dock_link_action(
         .flex()
         .items_center()
         .justify_start()
-        .px(px(0.))
+        .px(px(SPACE_1))
         .py(px(SPACE_1))
+        .rounded(px(RADIUS_XS))
+        .border_1()
+        .border_color(rgba(0x00000000))
         .text_size(px(TEXT_XS))
         .font_weight(WEIGHT_MEDIUM)
         .text_color(t.accent_ink)
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |s| s.border_color(t.accent))
         .hover(move |d| d.text_color(t.accent_strong_hover))
         .child(label.into())
 }
@@ -466,13 +487,17 @@ pub fn field_input(
 
 pub const COMPACT_SELECT_MENU_WIDTH: Pixels = px(176.);
 
-/// All editor selects use the same trigger/popup sizing. Full-width fields can
-/// follow their row; a fixed trigger is not a constraint on the popup contents.
 pub fn select(
     state: &Entity<ChoiceState>,
     trigger_width: Option<Pixels>,
 ) -> Select<SearchableVec<ChoiceOption>> {
-    let select = Select::new(state);
+    let select = Select::new(state).empty(
+        div()
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .text_size(px(TEXT_XS))
+            .child("No options"),
+    );
     match trigger_width {
         Some(width) => select.w(width).menu_width(width.max(COMPACT_SELECT_MENU_WIDTH)),
         None => select,
@@ -486,6 +511,14 @@ pub fn props_select(
 ) -> Select<SearchableVec<ChoiceOption>> {
     let t = tokens(cx);
     select(state, width)
+        .empty(
+            div()
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .text_size(px(TEXT_XS))
+                .text_color(t.muted)
+                .child("No options"),
+        )
         .small()
         .h(px(CONTROL_MD))
         .px(px(SPACE_4))
@@ -509,7 +542,7 @@ pub fn segmented_track(cx: &App) -> Div {
         .bg(t.control_track)
 }
 
-pub fn segmented_button(
+pub fn segmented_button_roving(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     selected: bool,
@@ -554,6 +587,16 @@ pub fn segmented_button(
         button = button.hover(move |d| d.bg(alpha(t.surface_raised, 0.6)).text_color(t.text));
     }
     button.child(label.into())
+}
+
+pub fn segmented_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    height: f32,
+    cx: &App,
+) -> Stateful<Div> {
+    segmented_button_roving(id, label, selected, height, cx)
 }
 
 pub fn primary_small(
@@ -626,14 +669,29 @@ pub fn chip(
 
 
 pub fn close_button(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    close_button_with_tip(id, "Close", cx)
+}
+
+pub fn close_button_with_tip(
+    id: impl Into<SharedString>,
+    tooltip_text: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let t = tokens(cx);
+    let id = id.into();
+    let group = SharedString::from(format!("close-btn-{id}"));
     square_action_frame(id, CONTROL_SM)
+        .group(group.clone())
         .border_color(rgba(0x00000000))
         .bg(rgba(0x00000000))
         .text_color(t.muted)
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |s| s.border_color(t.accent))
         .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
-        .child(icon("close", ICON_MD, t.muted))
+        .tooltip(tip(tooltip_text))
+        .child(icon("close", ICON_MD, t.muted).group_hover(group, move |d| d.text_color(t.text)))
 }
 
 pub fn switch(id: impl Into<SharedString>, on: bool, disabled: bool, cx: &App) -> Stateful<Div> {
@@ -729,8 +787,10 @@ pub fn check_row(
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
+    let label = label.into();
     div()
         .id(id.into())
+        .min_w(px(0.))
         .flex()
         .items_center()
         .gap(px(SPACE_4))
@@ -743,8 +803,9 @@ pub fn check_row(
         .focusable()
         .tab_stop(true)
         .focus(move |s| s.border_color(t.accent))
+        .tooltip(tip(label.clone()))
         .child(checkbox(checked, cx))
-        .child(label.into())
+        .child(div().min_w(px(0.)).truncate().child(label))
 }
 
 pub fn h3(label: impl Into<SharedString>, cx: &App) -> Div {
@@ -847,4 +908,24 @@ pub fn context_menu_row(
             .text_color(t.muted)
             .child(shortcut.into()),
     )
+}
+
+pub fn isolate_floating_div(el: Div) -> Div {
+    el.occlude()
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+}
+
+pub fn isolate_floating(el: Stateful<Div>) -> Stateful<Div> {
+    el.occlude()
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
 }

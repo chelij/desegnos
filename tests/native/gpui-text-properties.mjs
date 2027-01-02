@@ -39,12 +39,9 @@ if (!process.argv.includes('--isolated')) {
   assert.match(process.env.DISPLAY,/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
   assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
   const evidence = process.env.DESEGNOS_TEXT_TEST_EVIDENCE;
-  // The fixture uses no system file dialogs or stored credentials.
   process.env.DBUS_SESSION_BUS_ADDRESS='unix:path='+join(evidence,'unused-session-bus');
   const editor = spawn(process.env.GPUI_EDITOR_BINARY ?? join(root,anchorProbe?'target/debug/desegnos':'target/debug/desegnos-gpui'),[],
     {cwd:root,env:process.env,stdio:['ignore','inherit','inherit']});
-  // The Linux launcher now supervises its GPUI child instead of exec'ing
-  // it. Only send input to a window owned by this isolated editor process.
   let inputPid = editor.pid;
   async function resolveEditorWindowPid() {
     const queue = [editor.pid];
@@ -143,7 +140,7 @@ points=[(x,y) for y in range(t,b) for x in range(l,r) if im.getpixel((x,y))==(13
 print(json.dumps([int(sum(x for x,y in points)/len(points)),int(sum(y for x,y in points)/len(points))] if points else []))
 `,join(evidence,'anchor-default.png'),String(x+width-68),String(heightText.top+16),String(x+width-12),String(heightText.top+77)])).stdout);
       assert.ok(Number.isFinite(ax)&&Number.isFinite(ay),'Top-left anchor is selected initially');
-      await click(ax+16-x,ay+16-y); // center, from the top-left point
+      await click(ax+16-x,ay+16-y);
       await delay(200);
       assert.deepEqual(await readRect(),before,'Selecting a point does not move the layer');
       await field(widthText,before.width+30);
@@ -153,16 +150,13 @@ print(json.dumps([int(sum(x for x,y in points)/len(points)),int(sum(y for x,y in
 
       await field(xText,before.x+before.width/2+25);
       const translated=await save();
-      // Blink reports live CSS geometry in 1/64px steps. Numeric fields
-      // commit that measured anchor, so the intended position is equal
-      // within one layout-pixel quantum while dimensions stay exact.
       assert.deepEqual({y:translated.y,width:translated.width,height:translated.height},
         {y:centered.y,width:centered.width,height:centered.height});
       assert.ok(Math.abs(translated.x-(centered.x+25))<=1/64,
         'X edits address the chosen point and translate without resizing');
       await click(ax+16-x,ay+16-y);
-      await key('Right');await key('Down'); // move the anchor to bottom right
-      await click(ax+16-x,(widthText.top+heightText.top)/2+heightText.height/2-y); // aspect lock above the anchor rail
+      await key('Right');await key('Down');
+      await click(ax+16-x,(widthText.top+heightText.top)/2+heightText.height/2-y);
       const widthAfter=translated.width*2;
       await field(widthText,widthAfter);
       const locked=await save();
@@ -172,7 +166,7 @@ print(json.dumps([int(sum(x for x,y in points)/len(points)),int(sum(y for x,y in
         'A locked resize preserves both coordinates of the keyboard-selected bottom-right point');
       assert.deepEqual((await readLayoutState())[1],otherLayouts,'Other layouts must be unchanged');
 
-      await click(width-96,widthText.top-22-y); // leave the number input before Undo
+      await click(width-96,widthText.top-22-y);
       await key('Z',['Control']);await delay(450);
       assert.deepEqual(await save(),translated,'One Undo restores the complete anchored resize');
       await shot('anchor-resize');
@@ -307,7 +301,7 @@ print((rows[-1]-rows[0]+1) if rows else 0)`,
     assert.equal(narrow.style.sizing.fixedTextWidth,true);
     assert.equal(narrow.style.sizing.fixedTextHeight,undefined,'Width must not fix the other axis');
 
-    await click(204,484);await delay(450); // Reselect inside the narrowed 60px box.
+    await click(204,484);await delay(450);
     await editDimension(heightLabel,150);
     const fixed = await readTextLayer();
     assert.deepEqual([fixed.rect.width,fixed.rect.height],[60,150]);

@@ -1,4 +1,3 @@
-// Run on the guarded backend: node tests/native/gpui-services.mjs --independent-layouts
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
@@ -138,7 +137,6 @@ export async function verifyIndependentLayouts({call,folder,root}) {
     assert.ok(copy.code[field].includes(`data-d="${copyLayer.id}"`),`Duplicated layout must remap its ${field}`);
     assert.ok(!copy.code[field].includes(desktopLayer.id),`Duplicated layout ${field} retains a source element ID`);
   }
-  // Keep both layouts editable, but never silently write an export missing one.
   await assert.rejects(call('prepare_export',{projectId:project.id,revision:project.revision,
     destination,pageIds:[],preview:false,buildBehaviours:false}),
     {message:/Adaptive page.*Desktop.*Desktop copy.*1440 px.*Properties/});
@@ -166,8 +164,6 @@ export async function verifyIndependentLayouts({call,folder,root}) {
     'Saving persisted the exact Desktop stylesheet');
   assert.deepEqual(await readFile(imported),originalFile,'Switching away from a migrated project must not autosave the migration');
 
-  // The browser part uses a full-viewport coloured headline. Full source
-  // replacement intentionally removes the move/resize from the previous test.
   const responsiveSource = authored(desktopLayer.id,'New desktop',editedPaint);
   await edit({type:'set_layout_code',page_id:pageId,size_id:desktop.id,code:responsiveSource});
   assert.equal(getLayout(desktop.id).code.css,responsiveSource.css,

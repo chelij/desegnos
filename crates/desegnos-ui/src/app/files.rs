@@ -4,6 +4,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) fn display_user_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
 pub(super) fn read_picture(path: &Path) -> anyhow::Result<(String, u32, u32)> {
     let bytes = read_file(path)?;
     let mime = if path
@@ -49,7 +60,51 @@ enum Dropped {
     Text(String),
 }
 
+fn is_replaceable_image_slot_in_project(project: &Project, hit: &Hit) -> bool {
+    if matches!(hit.element.kind, ElementKind::Image) {
+        return true;
+    }
+    if !matches!(hit.element.kind, ElementKind::Box) {
+        return false;
+    }
+    if !hit.element.children.is_empty() || !hit.element.text.trim().is_empty() {
+        return false;
+    }
+    if hit.element.image.is_some() {
+        return true;
+    }
+    let Some(layout) = project.page(hit.page).ok().and_then(|p| p.size(hit.size)) else {
+        return false;
+    };
+    let Some(code) = layout.document_source() else {
+        return true;
+    };
+    let Ok(index) = code.layer_index() else {
+        return false;
+    };
+    let Some(entry) = index.get(hit.element.id) else {
+        return false;
+    };
+    if !matches!(entry.tag.as_str(), "div" | "figure")
+        || !entry.children.is_empty()
+        || !entry.text.trim().is_empty()
+    {
+        return false;
+    }
+    if !matches!(
+        desegnos_core::authored_editable_text(&code.html, hit.element.id, true),
+        desegnos_core::AuthoredTextStatus::Editable(ref text) if text.trim().is_empty()
+    ) {
+        return false;
+    }
+    let lens = desegnos_core::CascadeLens::for_project(project, code, f64::from(layout.width));
+    lens.get(hit.element.id, desegnos_core::CascadeState::Default, "background-image")
+        .or_else(|| lens.get(hit.element.id, desegnos_core::CascadeState::Default, "background"))
+        .is_some_and(|decl| decl.resolved_value.to_ascii_lowercase().contains("url("))
+}
+
 pub(super) fn image_drop_target_in(
+    project: &Project,
     hits: &[Hit],
     world: (f64, f64),
     is_locked: impl Fn(&Hit) -> bool,
@@ -60,7 +115,7 @@ pub(super) fn image_drop_target_in(
             h.editable
                 && h.painted
                 && !is_locked(h)
-                && matches!(h.element.kind, ElementKind::Image | ElementKind::Box)
+                && is_replaceable_image_slot_in_project(project, h)
                 && h.contains_world(world)
         })
         .map(|h| (h.page, h.element.id, h.size))
@@ -85,7 +140,12 @@ fn replace_picture_command(
 
 impl AppView {
     pub(super) fn image_drop_target_at(&self, world: (f64, f64)) -> Option<(Uuid, Uuid, Uuid)> {
-        image_drop_target_in(&self.hits, world, |h| self.request_locks_layer(h.page, h.size, h.element.id))
+        image_drop_target_in(
+            self.session.project(),
+            &self.hits,
+            world,
+            |h| self.request_locks_layer(h.page, h.size, h.element.id),
+        )
     }
 
     pub(super) fn drop_files(
@@ -100,22 +160,33 @@ impl AppView {
         if self.modal.is_some() || self.preview_cef.is_some() {
             return;
         }
+        if let Some(composer_key) = self.request_composer_at_point(point) {
+            self.drop_files_on_request_composer(composer_key, paths, cx);
+            return;
+        }
         let project = self.session.project().id;
+        let session_id = self.workspace["history"]["sessionId"].clone();
         let location = transform::camera_world(self.camera, point);
         cx.spawn(async move|app,cx|{
             let result=cx.background_executor().spawn(async move{
                 let mut files=vec![];
                 for path in paths.into_iter().take(32){
-                    let bytes=read_file(&path)?;
+                    let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let bytes=read_file(&path).map_err(|_| anyhow::anyhow!("Could not read {file_name}."))?;
                     if image::guess_format(&bytes).is_ok()||path.extension().is_some_and(|s|s.eq_ignore_ascii_case("svg")){
                         let(uri,w,h)=read_picture(&path)?;
-                        let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let full_path = path.to_string_lossy().into_owned();
+                        let full_path = display_user_path(&path);
                         files.push(Dropped::Picture(uri,w,h,file_name,full_path));
-                    }else{let text=String::from_utf8(bytes)?;anyhow::ensure!(text.chars().count()<=desegnos_core::limits::MAX_PROMPT_CHARS,"That text is too long for a canvas note. Attach it as request context.");files.push(Dropped::Text(text));}
+                    }else{
+                        let text=String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(
+                            "{file_name} is not a supported image or plain text file."
+                        ))?;
+                        anyhow::ensure!(text.chars().count()<=desegnos_core::limits::MAX_PROMPT_CHARS,"That text is too long for a canvas note. Attach it as request context.");
+                        files.push(Dropped::Text(text));
+                    }
                 }Ok::<_,anyhow::Error>(files)
             }).await;
-            let _=app.update(cx,|s,cx|{if s.session.project().id!=project{return;}match result{Ok(files)=>{for(index,file)in files.into_iter().enumerate(){let offset_location=(location.0+index as f64*24.,location.1+index as f64*24.);match file{Dropped::Picture(uri,w,h,name,source_path)=>{if index==0&&let Some(target)=s.image_drop_target_at(location){s.replace_picture_on(target,uri,Some(source_path),cx);}else{s.place_picture_at(uri,w,h,&name,Some(source_path),offset_location,cx);}},Dropped::Text(text)=>{let id=Uuid::new_v4();s.execute(Command::AddReferenceItem{item:desegnos_core::ReferenceItem{id,rect:Rect{x:offset_location.0,y:offset_location.1,width:260.,height:160.},kind:desegnos_core::ReferenceKind::Note{text}},picture_data_uri:None},cx);}}}},Err(e)=>{s.error=Some(format!("Couldn't import those files: {e}"));cx.notify();}}});
+            let _=app.update(cx,|s,cx|{if s.session.project().id!=project || s.workspace["history"]["sessionId"]!=session_id{return;}match result{Ok(files)=>{let single_drop=files.len()==1;for(index,file)in files.into_iter().enumerate(){let offset_location=(location.0+index as f64*24.,location.1+index as f64*24.);match file{Dropped::Picture(uri,w,h,name,source_path)=>{if single_drop&&index==0&&let Some(target)=s.image_drop_target_at(location){s.replace_picture_on(target,uri,Some(source_path),cx);}else{s.place_external_picture_spatial(uri,w,h,&name,Some(source_path),Some(offset_location),None,cx);}},Dropped::Text(text)=>{s.place_external_text_or_url_spatial(text,Some(offset_location),None,cx);}}}},Err(e)=>{s.error=Some(format!("Couldn't import those files: {e}"));cx.notify();}}});
         }).detach();
     }
 
@@ -129,66 +200,6 @@ impl AppView {
         self.execute(replace_picture_command(target, uri, source_path), cx);
         self.set_selected_element(target);
         self.boundary = Some((target.0, target.2));
-    }
-    fn place_picture_at(
-        &mut self,
-        uri: String,
-        width: u32,
-        height: u32,
-        name: &str,
-        source_path: Option<String>,
-        location: (f64, f64),
-        cx: &mut Context<Self>,
-    ) {
-        let scale = (480. / width.max(1) as f64).min(1.);
-        let mut rect = Rect {
-            x: location.0,
-            y: location.1,
-            width: width.max(1) as f64 * scale,
-            height: height.max(1) as f64 * scale,
-        };
-        if let Some((page, size)) = self.boundary_at(location.0, location.1) {
-            rect.x -= size.x;
-            rect.y -= size.y;
-            let mut element = empty_element(ElementKind::Image, rect);
-            element.name = Some(name.chars().take(120).collect());
-            element.meta.image_source = source_path;
-            let element = Self::for_background(element, self.session.project().page(page).ok());
-            let element = self.with_picked_colours(element, None);
-            let id = element.id;
-            let index = self.insertion_index(page, size.id);
-            self.execute(
-                desegnos_core::Command::InsertElements {
-                    page_id: page,
-                    parent_id: None,
-                    index,
-                    elements: vec![element],
-                    picture_data_uri: Some(uri),
-                    size_id: Some(size.id),
-                },
-                cx,
-            );
-            self.set_selected_element((page, id, size.id));
-        } else {
-            let id = Uuid::new_v4();
-            self.execute(
-                Command::AddReferenceItem {
-                    item: desegnos_core::ReferenceItem {
-                        id,
-                        rect,
-                        kind: desegnos_core::ReferenceKind::Image {
-                            artwork:None,
-                            picture: Uuid::nil(),
-                            name: source_path.unwrap_or_else(|| name.to_owned()),
-                        },
-                    },
-                    picture_data_uri: Some(uri),
-                },
-                cx,
-            );
-            self.reference = Some(id);
-            self.clear_elements();
-        }
     }
 
     pub(super) fn export_selection_file(
@@ -257,7 +268,7 @@ impl AppView {
     }
 
     pub(super) fn export_selection_section(
-        &self,
+        &mut self,
         el: &Element,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -306,37 +317,68 @@ impl AppView {
         let raster_svg=self.hit().is_some_and(|hit| self.session.project().page(hit.page)
             .ok().and_then(|page| page.size(hit.size))
             .is_some_and(|layout| layout.document_source().is_some()));
+        let fmt_choices = [("png", "PNG"), ("svg", "SVG")];
+        let active_fmt = fmt_choices.iter().position(|(k, _)| format == *k).unwrap_or(0);
+        let (fmt_handles, fmt_disabled) = self.roving_handles(
+            "export-selection-fmt",
+            &["png", "svg"],
+            active_fmt,
+            &[false, false],
+            cx,
+        );
         let mut format_track = crate::ui::segmented_track(cx);
-        for (key, label) in [("png", "PNG"), ("svg", "SVG")] {
+        for (idx, (key, label)) in fmt_choices.into_iter().enumerate() {
             let selected = format == key;
-            format_track = format_track.child(
-                crate::ui::segmented_button(
-                    format!("export-selection-fmt-{key}"),
-                    label,
-                    selected,
-                    crate::theme::CONTROL_SM - 2.,
-                    cx,
-                )
-                .min_w(px(34.))
-                .px(px(crate::theme::SPACE_2))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache
-                        .insert("export-selection-format".into(), json!(key));
+            let btn = crate::ui::segmented_button(
+                format!("export-selection-fmt-{key}"),
+                label,
+                selected,
+                crate::theme::CONTROL_SM - 2.,
+                cx,
+            )
+            .min_w(px(34.))
+            .px(px(crate::theme::SPACE_2))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache
+                    .insert("export-selection-format".into(), json!(key));
+                cx.notify();
+            }));
+            format_track = format_track.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                fmt_handles.clone(),
+                fmt_disabled.clone(),
+                move |s, target, _, cx| {
+                    s.cache.insert(
+                        "export-selection-format".into(),
+                        json!(fmt_choices[target].0),
+                    );
                     cx.notify();
-                })),
-            );
+                },
+                cx,
+            ));
         }
         let mut row = div()
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(crate::theme::SPACE_2))
             .child(format_track);
-        let mut scale_track = crate::ui::segmented_track(cx);
-        for factor in [1u8, 2, 3] {
-            let selected = scale == factor;
-            scale_track = scale_track.child(
-                crate::ui::segmented_button(
+        if format != "svg" || raster_svg {
+            let scale_choices = [1u8, 2, 3];
+            let active_scale = scale_choices.iter().position(|&f| scale == f).unwrap_or(1);
+            let (scale_handles, scale_disabled) = self.roving_handles(
+                "export-selection-scale",
+                &["1x", "2x", "3x"],
+                active_scale,
+                &[false, false, false],
+                cx,
+            );
+            let mut scale_track = crate::ui::segmented_track(cx);
+            for (idx, factor) in scale_choices.into_iter().enumerate() {
+                let selected = scale == factor;
+                let btn = crate::ui::segmented_button(
                     format!("export-selection-scale-{factor}x"),
                     format!("{factor}×"),
                     selected,
@@ -349,10 +391,24 @@ impl AppView {
                     s.cache
                         .insert("export-selection-scale".into(), json!(factor));
                     cx.notify();
-                })),
-            );
+                }));
+                scale_track = scale_track.child(Self::attach_roving_keys(
+                    btn,
+                    idx,
+                    scale_handles.clone(),
+                    scale_disabled.clone(),
+                    move |s, target, _, cx| {
+                        s.cache.insert(
+                            "export-selection-scale".into(),
+                            json!(scale_choices[target]),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            row = row.child(scale_track);
         }
-        row = row.child(scale_track);
         let format_for_export = format.clone();
         row = row.child(
             crate::ui::primary_small("export-selection-run", "Export", cx).on_click(cx.listener(
@@ -519,14 +575,14 @@ mod tests {
         ];
 
         assert_eq!(
-            image_drop_target_in(&hits, (50., 50.), |_| false),
+            image_drop_target_in(&project, &hits, (50., 50.), |_| false),
             Some((page_id, img_id, size_id))
         );
         assert_eq!(
-            image_drop_target_in(&hits, (250., 50.), |_| false),
+            image_drop_target_in(&project, &hits, (250., 50.), |_| false),
             Some((page_id, box_id, size_id))
         );
-        assert_eq!(image_drop_target_in(&hits, (450., 30.), |_| false), None);
+        assert_eq!(image_drop_target_in(&project, &hits, (450., 30.), |_| false), None);
 
         let mut session = Session::new(project).unwrap();
         let uri = test_png_uri();
@@ -553,9 +609,86 @@ mod tests {
         assert_eq!(updated_box.style.shadow, box_el.style.shadow);
         assert_eq!(updated_box.layout, box_el.layout);
 
-        // One undo step reverts the Box image fill back to None.
         session.undo().unwrap();
         let (_, reverted_box) = session.project().element(box_id).unwrap();
         assert_eq!(reverted_box.image, None);
+    }
+
+    #[test]
+    fn des391_document_sections_and_cards_do_not_hijack_image_file_drops() {
+        let mut project = Project::new(
+            "DocDrop".into(),
+            Viewport {
+                width: 1440,
+                height: 900,
+            },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+        let section_id = Uuid::from_u128(0x3910_0001);
+        let nav_id = Uuid::from_u128(0x3910_0002);
+        let img_id = Uuid::from_u128(0x3910_0003);
+        let photo_box_id = Uuid::from_u128(0x3910_0004);
+        project.pages[0].sizes[0].replace_file_code(Some(
+            desegnos_core::PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><nav data-d="{nav_id}"><a>Home</a></nav><section data-d="{section_id}" class="hero"><h1>Welcome</h1><img data-d="{img_id}" src="assets/a.png"/><div data-d="{photo_box_id}" class="photo-slot"></div></section></main>"#
+                ),
+                css: r#".photo-slot { background-image: url("assets/bg.jpg"); }"#.into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let mut nav_el = empty_element(
+            ElementKind::Box,
+            Rect { x: 0., y: 0., width: 1440., height: 80. },
+        );
+        nav_el.id = nav_id;
+        let mut section_el = empty_element(
+            ElementKind::Box,
+            Rect { x: 0., y: 80., width: 1440., height: 600. },
+        );
+        section_el.id = section_id;
+        let mut img_el = empty_element(
+            ElementKind::Image,
+            Rect { x: 800., y: 120., width: 400., height: 300. },
+        );
+        img_el.id = img_id;
+        let mut photo_box_el = empty_element(
+            ElementKind::Box,
+            Rect { x: 100., y: 400., width: 200., height: 150. },
+        );
+        photo_box_el.id = photo_box_id;
+
+        let hits = vec![
+            hit_for(page_id, size_id, nav_el),
+            hit_for(page_id, size_id, section_el),
+            hit_for(page_id, size_id, img_el),
+            hit_for(page_id, size_id, photo_box_el),
+        ];
+
+        assert_eq!(
+            image_drop_target_in(&project, &hits, (200., 40.), |_| false),
+            None,
+            "dropping onto <nav> must place a new <img>, not fail trying to replace <nav>"
+        );
+        assert_eq!(
+            image_drop_target_in(&project, &hits, (300., 200.), |_| false),
+            None,
+            "dropping onto <section class='hero'> must place a new <img>, not wallpaper the section"
+        );
+        assert_eq!(
+            image_drop_target_in(&project, &hits, (900., 200.), |_| false),
+            Some((page_id, img_id, size_id)),
+            "dropping directly onto <img> must still replace the image"
+        );
+        assert_eq!(
+            image_drop_target_in(&project, &hits, (150., 450.), |_| false),
+            Some((page_id, photo_box_id, size_id)),
+            "dropping onto a childless leaf photo-slot div with url() background-image replaces it"
+        );
     }
 }

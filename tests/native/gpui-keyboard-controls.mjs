@@ -1,5 +1,3 @@
-// Guard GPUI's single keyboard-click route and actual roving segment focus.
-// The fixture is a disposable typography project created by gpui-editor.mjs.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -38,8 +36,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  const layers=phrase(await scan('keyboard-controls-before',dock),'Layers');if(layers){await click(right-18,layers.top+layers.height/2);await delay(200);}
  const initial=await read(),cssKey=Object.keys(initial).find(k=>initial[k].includes('#body-copy{background:'));assert.ok(cssKey);
  const caseRow=await find('Case');
- // Click the current None segment, then physically traverse successive
- // neighbors. A stale focus on None causes the historical upper→upper bug.
  await click(dock.left+72,caseRow.top+caseRow.height/2);await delay(250);
  const moveCase=async(direction,expected)=>{
    await key(direction);await delay(400);const s=await read();
@@ -59,8 +55,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
    else assert.doesNotMatch(s[cssKey],/list-style-type:\s*(disc|decimal)/);
  }
  await key('Escape');
- // Focus Menu from its actual following toolbar control using Tab traversal.
- // Menu used to track a non-tab-stop explicit handle.
  const menu=phrase(await scan('keyboard-menu-location'),'Menu');assert.ok(menu);
  const focusMenu=async(name)=>{
    await click(menu.left+menu.width+56,menu.top+menu.height/2);await delay(250);await key('Tab',['Shift']);await delay(200);

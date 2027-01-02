@@ -1,5 +1,3 @@
-// Focused GPUI controls should activate exactly once on Enter/Space. The
-// platform already produces a keyboard click on key-up.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';

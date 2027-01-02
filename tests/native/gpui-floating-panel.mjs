@@ -1,4 +1,3 @@
-// Runs via gpui-editor.mjs --floating-panel on its guarded private X11 display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -32,7 +31,6 @@ export async function prepareFloatingPanel(project) {
   const records = join(data, project.id, 'inline-requests');
   await mkdir(records, {recursive:true, mode:0o700});
   const requestId = randomUUID();
-  // Several saved turns exceed the minimum-height conversation viewport.
   const history = [
     {role:'user', text:prompt},
     {role:'assistant', text:reply},
@@ -43,8 +41,6 @@ export async function prepareFloatingPanel(project) {
     {role:'user',text:latestPrompt},
     {role:'assistant',text:'The sample is ready.'},
   ];
-  // The seeded authored hook is the canonical target; document layouts
-  // no longer expose a legacy elements array.
   const changed = {id:floatingPanelTarget.id,name:floatingPanelTarget.name};
   await writeFile(join(records, requestId+'.json'), JSON.stringify({
     projectId:project.id, owner:project.requestOwner, requestId, source:'inline', createdAt:'2026-12-01T12:00:00Z',
@@ -203,8 +199,6 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
     const record=await find('floating-panel-copy-record',original,latestPrompt);
     await click(middle(record));
     let word;
-    // Use the default-height panel, independent of the minimum-height
-    // layout regression tracked separately.
     for(let i=0;i<8;i++){
       const region={...original,top:original.top+78,bottom:original.bottom-145};
       word=phrase(await words(await capture('floating-panel-copy-message'),region),'quartz');
@@ -260,7 +254,6 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
   const copyWord = async (label, expected) => {
     const word = await scrollToWord(label);
     const start = middle(word);
-    // Stay on this text line and select only part of the author’s message.
     await drag({x:word.left-1,y:start.y},{x:word.left+word.width+1,y:start.y});
     await key('c',['Control']);
     const text = await clipboardText();
@@ -313,14 +306,12 @@ print(json.dumps(results))
     const record = await find('floating-panel-short-history-row',content,latestPrompt);
     await click(middle(record));
   }
-  // Primary action is visible immediately, even with a long conversation.
   const sendArea={...content,left:r.left+11,right:r.right-11,top:r.bottom-51,bottom:r.bottom-3};
   const sendBefore=await find('floating-panel-short-send-before-scroll',sendArea,'Send reply',true);
   await input({action:'wheel',point:{x:r.left+130,y:r.top+105},direction:'down',count:20});
   const field = await find('floating-panel-short-reply-field',content,'Reply to this request');
   const send = await find('floating-panel-short-send-button',sendArea,'Send reply',true);
   near(send.top,sendBefore.top,'Pinned Send stays visible in short window');
-  // Compact input has the label as its placeholder.
   await click(middle(field));
   await input({action:'text',text:followUp});
   await find('floating-panel-short-reply-entered',content,followUp);
@@ -328,8 +319,6 @@ print(json.dumps(results))
   for(let i=0;i<60 && !requests.length;i++) await delay(100);
   assert.equal(requests.length,1,'Send reply remains actionable after scrolling the short panel');
   assert.ok(requests[0].includes(followUp),'The loopback provider received the entered follow-up');
-  // Same-owner reply preserves the bounded recent conversation; the backend
-  // deliberately keeps only its latest 12 turns (bounded_history).
   assert.match(requests[0],/Finish the sample/,'Reply retains the latest saved prompt');
   assert.match(requests[0],/The sample is ready/,'Reply retains the latest saved answer');
   assert.doesNotMatch(requests[0],/Amber quartz|Violet summit/,'Old turns outside the history window are not sent');

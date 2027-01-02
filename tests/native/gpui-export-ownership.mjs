@@ -160,7 +160,6 @@ export async function verifyExportOwnership({call,folder,fixture}) {
   const inFlightId = await prepare();
   const {arrived,release} = fixture.holdNext();
   const inFlight = start(inFlightId);
-  // Keep the RPC outcome observed even when the timeout or a switch assertion fails.
   inFlight.catch(()=>{});
   try {
     assert.equal(await Promise.race([arrived,delay(5000,null,{ref:false})]),inFlightId,

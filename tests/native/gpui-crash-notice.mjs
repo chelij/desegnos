@@ -1,5 +1,3 @@
-// DES-310: a notice above the live canvas must own its input, not start
-// a canvas gesture whose capture-phase release swallows the notice action.
 import assert from 'node:assert/strict';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -14,7 +12,6 @@ export async function prepareCrashNotice(folder,launchEnv){
  const reports=join(data,'crash-reports');await mkdir(reports,{recursive:true});
  const pending=join(reports,'pending.json');
  await writeFile(pending,JSON.stringify({kind:'unexpected-exit',version:'0.3.0',os:'linux',arch:'x86_64',time:'2026-12-24T00:00:00Z',message:'Synthetic review crash message',location:'',backtrace:''}));
- // Even in the report path, never invoke the user's browser.
  const bin=join(folder,'notice-open-stubs'),openLog=join(folder,'notice-open.log');await mkdir(bin);
  for(const tool of ['xdg-open','gio','kde-open','kde-open5','kde-open6','gnome-open','sensible-browser','x-www-browser','open']){
    await writeFile(join(bin,tool),'#!/bin/sh\nprintf "%s\\n" "$@" >> "$DESEGNOS_TEST_OPEN_LOG"\nexit 0\n',{mode:0o755});
@@ -38,8 +35,6 @@ export async function verifyCrashNotice({folder,input,shot,window,visibleArtboar
    const rows=await read(name+'-before');
    let found=phrase(rows,label)||buttons.get(label);
    if(!found&&label==='Report on GitHub'){
-     // White-on-blue selected-button OCR can miss the label. It is
-     // immediately left of the visible secondary Dismiss action.
      const dismiss=phrase(rows,'Dismiss');
      if(dismiss)found={...dismiss,left:dismiss.left-110,width:75};
    }
@@ -64,8 +59,6 @@ export async function verifyCrashNotice({folder,input,shot,window,visibleArtboar
  }else await action('Dismiss','notice-dismiss');
  assert.equal(await readFile(fixture.pending,'utf8').catch(()=>null),null,'Pending crash record removed');
  assert.ok(!phrase(await read('notice-removed'),'closed unexpectedly last time'),'Notice visibly dismissed');
- // Clear selection chrome first so a thin adjacent paragraph is not
- // mistaken for a resize handle of the previous selection.
  await input({action:'click',point:{x:window.x+window.width/2,y:window.y+window.height-110}});await delay(250);
  const peer=await visibleArtboard([73,191,142],{tolerance:3});
  await input({action:'click',point:{x:Math.round(peer.x+peer.width*0.7),y:Math.round(peer.y+peer.height*0.65)}});await delay(500);

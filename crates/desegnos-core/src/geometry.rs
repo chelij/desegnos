@@ -222,6 +222,12 @@ impl Rgba {
         };
         let (r, g, b, a) = match hex.len() {
             3 => (digit(0)? * 17, digit(1)? * 17, digit(2)? * 17, 1.0),
+            4 => (
+                digit(0)? * 17,
+                digit(1)? * 17,
+                digit(2)? * 17,
+                f64::from(digit(3)? * 17) / 255.0,
+            ),
             6 => (
                 digit(0)? * 16 + digit(1)?,
                 digit(2)? * 16 + digit(3)?,

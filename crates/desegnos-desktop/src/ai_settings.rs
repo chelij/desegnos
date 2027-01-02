@@ -80,16 +80,6 @@ pub struct AiSettingsView {
 }
 
 impl AiSettingsView {
-    pub(super) fn require_ready(&self) -> Result<(), crate::native_error::NativeFailure> {
-        match &self.readiness.blocked_reason {
-            Some(reason) => Err(crate::native_error::NativeFailure::from_serializable(
-                reason,
-                crate::native_error::NativeErrorKind::AiSettings,
-            )),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn with_warning(mut self, warning: Option<String>) -> Self {
         if let Some(warning) = warning {
             self.readiness.ready = false;

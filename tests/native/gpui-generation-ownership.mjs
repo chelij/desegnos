@@ -72,7 +72,6 @@ export async function startGenerationOwnershipFixture(dataDirectory) {
 }
 
 export async function verifyGenerationOwnership({call, folder, fixture}) {
-  // Confirm legacy batch-generation RPCs are retired.
   for (const retired of [
     'prepare_generation',
     'get_generation',

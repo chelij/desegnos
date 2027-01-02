@@ -1,4 +1,3 @@
-//! Materialize historical artwork before exposing a mutable document session.
 
 use crate::{
     Element, Error, Page, Project, Result, page_file,
@@ -7,8 +6,6 @@ use crate::{
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use uuid::Uuid;
 
-/// Read-only checked projection of a legacy layout. Runtime behaviour is kept separate from
-/// authored JavaScript so a future storage cutover does not persist a second copy of it.
 #[derive(Debug)]
 pub struct LegacyLayoutProjection {
     pub code: crate::SharedPageCode,
@@ -17,10 +14,6 @@ pub struct LegacyLayoutProjection {
 }
 
 impl LegacyLayoutProjection {
-    /// Prepare the current rendered DOM without model placeholders, from an untouched project.
-    ///
-    /// This is migration preflight, not a storage operation. Callers cannot discard the old model
-    /// until its editor metadata and project-level asset bindings have also been migrated.
     pub fn prepare(project: &Project, page: Uuid, size: Uuid) -> Result<Self> {
         use crate::code_index::MODEL_SLOT;
         use crate::layer_index::layer_hook;
@@ -48,10 +41,6 @@ impl LegacyLayoutProjection {
             let dom = dom_query::Document::from(source.html.as_str());
             let mut seen = BTreeSet::new();
             for node in dom.select(&slot_selector).nodes() {
-                // An unhooked template was never expanded by the renderer.
-                // Preserve it as inert authored context, including any CSS
-                // or JS that observes its exact marker. Missing old layers
-                // are independently captured in the dormant source archive.
                 if !node.has_attr("data-d") && !node.has_attr("data-desegnos-id") {continue;}
                 let id=layer_hook(node)?.ok_or_else(|| Error("A model slot has no valid layer ID.".into()))?;
                 if !node.has_attr("data-d") || !ids.contains(&id) || !seen.insert(id) {
@@ -60,19 +49,9 @@ impl LegacyLayoutProjection {
             }
         }
         let mut working = project.clone();
-        // Use the actual browser painting path with tints, crop/masks and effective link markup,
-        // but do not bake slide master/deck overlays into editable source.
-        // Generated default rules belong to the render pass. Baking them into
-        // authored CSS makes a later project token edit look like an authored
-        // override and freezes pinned colours.
         let (_, files) = export_canvas_with_style_tokens(&mut working, page, Some(size), true, false)?;
         let path = page_file(owner).to_lowercase();
         let CanvasDocument { html, css, js: runtime_js, assets } = CanvasDocument::from_files(&path, files)?;
-        // Rendering links separate CSS/script assets into authored markup.
-        // When compilation only added those generated tags/wrappers, retain
-        // the original editor source instead of serializing render scaffolding
-        // into it. Exact byte comparison prevents dropping actual author
-        // changes or generated mixed-model fragments.
         let html = if let Some(source) = layout.code()
             && !source.html.trim().is_empty() && !source.has_model_slots()
             && {
@@ -171,17 +150,12 @@ impl LegacyLayoutProjection {
                 owner.name, layout.label, name,
             )));
         }
-        // Preserve explicit editor locks when preparing legacy artwork. A flag
-        // already authored in the document takes precedence over the mirror.
         let authored_index = layout.code().and_then(|source| source.layer_index().ok());
         let mut document = crate::DocTransaction::begin(&code);
         let mut metadata = crate::PrivateLayerMetadata::new();
         for id in locked_ids {
             if index.get(id).is_some_and(|entry| entry.editor_locked.is_none()) {
                 if authored_index.as_ref().is_some_and(|source| source.get(id).is_some()) {
-                    // Preserve the authored attribute bytes during projection.
-                    // Later annotation can choose a DOM marker only after
-                    // checking the authored stylesheet and scripts.
                     metadata.insert(id,crate::PrivateLayerProperties { locked:Some(true), ..Default::default() });
                 } else {
                     document.set_layer_lock(id, true)?;
@@ -203,14 +177,10 @@ fn omit_archived(nodes: &mut Vec<Element>, dormant: &crate::DormantLayers) {
 }
 
 impl Project {
-    /// True when this nonempty project already has one artwork source per
-    /// layout. A canonical layout can be empty, but still has a document.
     pub fn has_only_document_layouts(&self) -> bool {
         !self.pages.is_empty() && self.pages.iter().flat_map(|page| &page.sizes)
             .all(|layout| layout.document_source().is_some())
     }
-    /// An edit is atomic across every layout. Once a layout has been converted,
-    /// commands and generated snapshots must never reinstall its model mirror.
     pub(crate) fn validate_document_artwork_transition(&self, next: &Self, document_only: bool) -> Result<()> {
         use crate::validation::ensure;
         const MESSAGE: &str = "This edit would reintroduce model-based artwork into a document layout.";
@@ -235,7 +205,6 @@ impl Project {
 
 }
 
-/// Prepare a canonical project in memory; no database writes are made here.
 pub fn prepare_document_projects(project: &Project) -> Result<Project> {
     let eligible = super::document_open::automatically_convertible_legacy_layouts(project);
     prepare_entire_document_project(project, &eligible)
@@ -251,9 +220,6 @@ pub(super) fn prepare_entire_document_project(
     Ok(candidate)
 }
 
-/// Check independent candidate layouts when a project-wide migration is
-/// blocked. Each accepted scope retains its real DOM/runtime and participates
-/// in one working snapshot; a refused scope remains the original layout.
 pub(crate) fn prepare_independent_document_layouts(
     project: &Project, eligible: &std::collections::BTreeSet<(Uuid, Uuid)>,
 ) -> Option<Project> {
@@ -263,9 +229,6 @@ pub(crate) fn prepare_independent_document_layouts(
         .map(|layout| (page.id,layout.id))).collect();
     let mut candidate = project.clone();
     let mut converted = Vec::new();
-    // The whole checked set already failed. Bisect it so one unusual legacy
-    // layout doesn't keep every other artboard mutable. Bound the total
-    // attempted layout-work, including a file with many unsafe siblings.
     let mut attempts = 32usize;
     let mut work = scopes.len().saturating_mul(6);
     let mut pending = std::collections::VecDeque::new();
@@ -288,22 +251,16 @@ pub(crate) fn prepare_independent_document_layouts(
             Err(_) => {}
         }
     }
-    // A later independent conversion must not change an earlier one's paint
-    // dependencies, even when both layouts share an export plan.
     (!converted.is_empty() && converted.into_iter().all(|(page,size)| {
         let Ok(page)=project.page(page) else { return false; };
         page.size(size).is_some_and(|layout| verify_layout_artwork(project,&candidate,page,layout).is_ok())
     })).then_some(candidate)
 }
 
-/// Upgrade just the receiving layout of a checked structural edit. Do not
-/// change neighboring artwork or copy it from a different layout.
 pub(crate) fn prepare_document_layout(project: &Project, page_id: Uuid, size_id: Uuid) -> Result<Project> {
     prepare_document_layouts(project, &[(page_id,size_id)])
 }
 
-/// Materialize a scoped batch without recompiling existing artwork or writing
-/// each partial import to the project. Pointer endpoints are checked together.
 pub fn prepare_document_layouts(project: &Project, layouts: &[(Uuid,Uuid)]) -> Result<Project> {
     let eligible = super::document_open::automatically_convertible_legacy_layouts(project);
     prepare_eligible_document_layouts(project, layouts, &eligible)
@@ -324,8 +281,6 @@ pub(super) fn prepare_eligible_document_layouts(
         )?;
         prepare_layout_artwork(project, &mut candidate, page, size)?;
     }
-    // A remote donor has no element in the target frame. Both generated
-    // documents must be ready before the old model swap path can be retired.
     for pointer in &project.pointers {
         let Some(crate::PlayAction::Swap {element,with_element})=&pointer.play else {continue};
         let owner=project.layout_owner(*element);
@@ -375,9 +330,6 @@ fn prepare_layout_artwork(project: &Project, candidate: &mut Project, page: &Pag
     omit_archived(&mut live, &dormant);
     let groups = migrated_flat_groups(&live, &physical);
     let mut code = projection.code.into_inner();
-    // If the author uses the original spelling as a selector or data key,
-    // the editor stores its migrated display label under a separate
-    // attribute; the original selector must keep seeing the same DOM.
     let authored = dom_query::Document::from(code.html.as_str());
     let observes = |attribute: &str, dataset: &str| {
         let css_observes = |css: &str| {
@@ -414,31 +366,28 @@ fn prepare_layout_artwork(project: &Project, candidate: &mut Project, page: &Pag
     };
     let private_logical_mask = !groups.is_empty() && isolate.private_visibility;
     let mut labels = crate::PrivateLayerMetadata::new();
-    if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_logical_mask {
-        fn retain_editor_metadata(
-            nodes: &[crate::Element], isolate: crate::web_codegen::IsolatedLayerMetadata,
-            groups: &crate::LogicalGroups, private_logical_mask: bool,
-            metadata: &mut crate::PrivateLayerMetadata,
-        ) {
-            for node in nodes {
-                let private_group = private_logical_mask && groups.contains_key(&node.id);
-                if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_group {
-                    metadata.insert(node.id, crate::PrivateLayerProperties {
-                        label: isolate.private_name.then(|| node.name.clone().unwrap_or_default()),
-                        locked: isolate.private_lock.then_some(node.locked),
-                        kind: isolate.private_kind.then(|| crate::web_codegen::layer_kind_token(&node.kind).into()),
-                        visible: (isolate.private_visibility || private_group).then_some(node.visible),
-                        // Before conversion the flat anchor did not hide its
-                        // physical siblings. Only a deliberate editor/Play
-                        // group visibility change activates the private mask.
-                        logical_hidden: private_group.then_some(false),
-                    });
-                }
-                retain_editor_metadata(&node.children, isolate, groups, private_logical_mask, metadata);
+    fn retain_editor_metadata(
+        nodes: &[crate::Element], isolate: crate::web_codegen::IsolatedLayerMetadata,
+        groups: &crate::LogicalGroups, private_logical_mask: bool,
+        metadata: &mut crate::PrivateLayerMetadata,
+    ) {
+        for node in nodes {
+            let private_group = private_logical_mask && groups.contains_key(&node.id);
+            let ratio_lock = node.meta.aspect_ratio_locked;
+            if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_group || ratio_lock {
+                metadata.insert(node.id, crate::PrivateLayerProperties {
+                    label: isolate.private_name.then(|| node.name.clone().unwrap_or_default()),
+                    locked: isolate.private_lock.then_some(node.locked),
+                    kind: isolate.private_kind.then(|| crate::web_codegen::layer_kind_token(&node.kind).into()),
+                    visible: (isolate.private_visibility || private_group).then_some(node.visible),
+                    logical_hidden: private_group.then_some(false),
+                    aspect_ratio_locked: ratio_lock.then_some(true),
+                });
             }
+            retain_editor_metadata(&node.children, isolate, groups, private_logical_mask, metadata);
         }
-        retain_editor_metadata(&live, isolate, &groups, private_logical_mask, &mut labels);
     }
+    retain_editor_metadata(&live, isolate, &groups, private_logical_mask, &mut labels);
     crate::web_codegen::annotate_document_layers(&live,&mut code.html,false,isolate)?;
     if layout.code().is_none() {
         let mut composite_hooks = BTreeSet::new();
@@ -490,8 +439,6 @@ fn prepare_layout_artwork(project: &Project, candidate: &mut Project, page: &Pag
     destination.install_document_source(code).map_err(migration_error)
 }
 
-// Canvas rendering may emit internal markup and path differences. Assets,
-// JavaScript and editable hooks must still be available.
 fn verify_layout_artwork(project: &Project, candidate: &Project, page: &Page, size: &crate::PageSize) -> Result<()> {
     let old = CanvasDocument::for_editor_layout(project, page.id, size.id)?;
     let new = CanvasDocument::for_editor_layout(&candidate, page.id, size.id)?;
@@ -523,10 +470,6 @@ fn verify_layout_artwork(project: &Project, candidate: &Project, page: &Page, si
     Ok(())
 }
 
-// Preserve only the exact legacy flat case: an empty free Group hook and all
-// its children as separate DOM siblings. SharedPageCode validates their real
-// parent nodes and rejects overlaps, ancestry cycles and text-bearing
-// anchors. Never create a wrapper or change the real document ancestry.
 fn migrated_flat_groups(roots: &[Element], index: &crate::LayerIndex) -> crate::LogicalGroups {
     let mut groups = crate::LogicalGroups::new();
     fn visit(nodes: &[Element], index: &crate::LayerIndex, groups: &mut crate::LogicalGroups) {
@@ -549,8 +492,6 @@ fn migrated_flat_groups(roots: &[Element], index: &crate::LayerIndex) -> crate::
     groups
 }
 
-// Opening the same pixels is not sufficient if the first drag loses its
-// members. Accept verified editor ancestry, not just tagged DOM ancestry.
 fn check_migrated_ancestry(roots: &[Element], index: &crate::LayerIndex) -> Result<()> {
     fn check(nodes: &[Element], parent: Option<&Element>, index: &crate::LayerIndex) -> Result<()> {
         for node in nodes {
@@ -573,13 +514,9 @@ fn check_migrated_ancestry(roots: &[Element], index: &crate::LayerIndex) -> Resu
         }
         Ok(())
     }
-    // A more deeply nested hook isn't equivalent: clicking and dragging the
-    // intervening layer now takes a legacy sibling along with it.
     check(roots, None, index)
 }
 
-// Keep the old marker intact for CSS/JS while rejecting migration if the
-// author would still hide the target when the editor explicitly shows it.
 fn validate_isolated_visibility(nodes: &[Element], code: &crate::PageCode, width: f64, private: bool) -> Result<()> {
     const ERROR: &str = "The authored use of data-d-visible cannot keep editable visibility.";
     fn check(nodes: &[Element], document: &dom_query::Document, code: &crate::PageCode, width: f64, private: bool) -> Result<()> {
@@ -607,8 +544,6 @@ fn validate_isolated_visibility(nodes: &[Element], code: &crate::PageCode, width
 }
 
 
-/// Do not give an authored wrapper a control icon if it lacks an actual
-/// editable control. Copy its current DOM when its semantic target survives.
 fn check_migrated_editable_controls(nodes: &[Element], index: &crate::LayerIndex) -> Result<()> {
     use crate::ElementKind;
     for node in nodes {
@@ -636,9 +571,6 @@ fn check_migrated_editable_controls(nodes: &[Element], index: &crate::LayerIndex
     Ok(())
 }
 
-// An editor attribute added during migration is observable by author CSS/JS
-// even when its owning layer is hidden. Refuse explicit dependencies instead
-// of saving changed artwork. This preflight is not a proof for arbitrary JS.
 fn guard_migration_metadata(old: &CanvasDocument, new: &CanvasDocument, page: &str, layout: &str) -> Result<()> {
     const METADATA: [(&str, &str); 15] = [
         ("data-desegnos-play-composite", "desegnosPlayComposite"),
@@ -704,8 +636,6 @@ fn guard_migration_metadata(old: &CanvasDocument, new: &CanvasDocument, page: &s
 
 
 impl Project {
-    /// The old code editor bridge is used only for an actual compatibility
-    /// layout, including temporary drafts that are checked before conversion.
     pub(crate) fn commit_compatibility_source_edit(
         &mut self, page: Uuid, size: Uuid, before: &crate::SharedPageCode,
         transaction: crate::DocTransaction,
@@ -719,8 +649,6 @@ impl Project {
         let updated = transaction.commit(&current)?;
         let html_changed = current.html != updated.html;
         if layout.elements().is_empty() && !updated.has_model_slots() {
-            // Any edit that retires the last legacy slot must enter through
-            // the checked source boundary, not the mutable legacy writer.
             return layout.install_document_source(updated);
         }
         layout.try_replace_file_code(Some(updated))?;

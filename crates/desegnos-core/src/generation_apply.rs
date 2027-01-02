@@ -169,8 +169,6 @@ fn document_generation_owner(project: &Project, scope: &RequestScope, id: Uuid) 
         .filter(|(page, size)| size_is_document(project, *page, *size)
             && !project.element_subtree_ids_in_layout(*page, *size, id).is_empty());
     let Some((page, size)) = matches.next() else {
-        // Existing hook outside the assigned scope must not fall back to a
-        // legacy writer or be mistaken for a missing editable model layer.
         if project.pages.iter().any(|p| p.sizes.iter().any(|s|
             crate::Project::document_layout_has_layer(s, id))) {
             return Err(Error("The document artwork belongs to a different layout.".into()));
@@ -462,8 +460,6 @@ pub(crate) fn apply_operations_with_sources(
                     return Err(out_of_scope(Some(*element_id), "The generation result removed a layer outside its request."));
                 }
                 if let Some((page, size)) = document_generation_owner(project, scope, *element_id)? {
-                    // A root may not be removed if the request does not own
-                    // every document descendant that deletion would take.
                     ensure(project.element_subtree_ids_in_layout(page, size, *element_id).is_subset(&scope.allowed),
                         "This document layer contains artwork outside the request.")?;
                     project.remove_document_layers(page, size, &[*element_id])?;
@@ -547,8 +543,6 @@ pub(crate) fn apply_operations_with_sources(
                 }
                 crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
                 let index = if *behind == Some(true) { 0 } else { usize::MAX };
-                // The same visible insertion is needed for a compatibility
-                // layout with authored HTML: a model-only addition won't paint.
                 project.insert_visible_elements(*page_id, None, index, vec![built], None, Some(layout_id))?;
             }
             ElementOperation::AddReference { item } => {

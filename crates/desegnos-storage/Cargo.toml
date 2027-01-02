@@ -19,8 +19,11 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 zip = { version = "6", default-features = false, features = ["deflate"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 
-[lints]
-workspace = true
+[lints.rust]
+# Deny unsafe code everywhere in desegnos-storage; one narrowly scoped
+# `#[allow(unsafe_code)]` wraps Win32 `MoveFileExW(..., 0)` for atomic
+# no-replace directory publication on Windows (DES-323).
+unsafe_code = "deny"
 
 
 [target.'cfg(unix)'.dependencies]

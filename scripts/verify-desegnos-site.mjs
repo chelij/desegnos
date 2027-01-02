@@ -1,6 +1,3 @@
-// Automated save -> reopen -> export -> Desktop/Phone Chromium audit for a .desegnos site.
-// Always operates on a safe SQLite online-backup snapshot; never modifies the source project.
-// Usage: node scripts/verify-desegnos-site.mjs [path/to/site.desegnos] [--release]
 import assert from 'node:assert/strict';
 import {execFile,spawn} from 'node:child_process';
 import {once} from 'node:events';

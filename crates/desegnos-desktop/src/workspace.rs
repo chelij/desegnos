@@ -66,16 +66,11 @@ type OpenResult<T> = Result<T, ProjectOpenError>;
 const LEGACY_LAYOUT_ERROR: &str =
     "This project uses an older layout format. Open it in an earlier version of Desegnos.";
 
-// A private development-build probe can exercise the real Open and Recover
-// entry points on fixture files without enabling the unfinished cutover for
-// anyone's ordinary projects. Remove the probe when these paths are canonical.
 fn document_cutover_probe() -> bool {
     desegnos_core::LEGACY_LAYOUT_FIXTURES && cfg!(debug_assertions)
         && std::env::var_os("DESEGNOS_QA_DOCUMENT_CUTOVER").is_some_and(|flag| flag == "1")
 }
 
-/// A validated in-memory replacement, not a new on-disk head. The required
-/// path defers conversion errors until recovery ownership is confirmed.
 enum LayoutOpenMigration {
     None,
     Checked,
@@ -84,13 +79,23 @@ enum LayoutOpenMigration {
 
 impl LayoutOpenMigration {
     fn choose(project: &Project, required: bool, allow_native: bool) -> Self {
-        if project.pages.is_empty() || project.has_only_document_layouts() {
+        if project.pages.is_empty() {
+            return Self::None;
+        }
+        if project.has_only_document_layouts() {
+            if allow_native
+                && let Some(candidate) = desegnos_core::ensure_project_document_data_d_hooks(project)
+            {
+                return Self::Prepared(Box::new(candidate));
+            }
             return Self::None;
         }
         if required {
             return Self::Checked;
         }
         if allow_native && let Some(candidate) = desegnos_core::prepare_document_open(project) {
+            let candidate =
+                desegnos_core::ensure_project_document_data_d_hooks(&candidate).unwrap_or(candidate);
             return Self::Prepared(Box::new(candidate));
         }
         Self::None
@@ -101,7 +106,9 @@ impl LayoutOpenMigration {
     fn project(self, original: Project) -> desegnos_core::Result<Project> {
         match self {
             Self::None => Ok(original),
-            Self::Checked => desegnos_core::prepare_document_projects(&original),
+            Self::Checked => desegnos_core::prepare_document_projects(&original).map(|migrated| {
+                desegnos_core::ensure_project_document_data_d_hooks(&migrated).unwrap_or(migrated)
+            }),
             Self::Prepared(candidate) => Ok(*candidate),
         }
     }
@@ -326,6 +333,12 @@ pub struct Workspace {
     order: Vec<Uuid>,
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        crate::canvas_capture::shutdown_warm_cef_pool();
+    }
+}
+
 struct AutosaveMark {
     at: Instant,
     revision: u64,
@@ -465,8 +478,6 @@ impl OpenProject {
     }
 
     fn open_private_history(&mut self) -> NativeResult<()> {
-        // A restored project can be explicitly saved without editing again.
-        // Do not create an empty upgrade sidecar merely to save it.
         if let Some(legacy) = &mut self.legacy
             && legacy.file.is_none()
             && legacy.path.exists()
@@ -489,8 +500,6 @@ impl OpenProject {
         }
         let id = self.session.project().id;
         let path = pending_layout_upgrade_path(directory, id);
-        // Earlier checkpoints belong to the old edit store. The new candidate
-        // has not been published or written yet.
         self.flush_checkpoints()?;
         self.checkpoints = None;
         let file = self.file.as_ref().expect("saved project");
@@ -516,13 +525,11 @@ impl OpenProject {
         ) -> desegnos_core::Result<T>,
     ) -> NativeResult<T> {
         self.prepare_legacy_work()?;
-        // Earlier manual edits must be ordered before this one named request.
         self.flush_checkpoints()?;
         let (file, stamp) = if let Some(legacy) = &self.legacy {
             let file = legacy.file.as_ref().ok_or("The recovery file is missing.")?;
             (file, file.stamp().map_err(message)?)
         } else {
-            // An untitled project has a private project DB too.
             let file = self.file.as_ref().ok_or("The project file is missing.")?;
             let stamp = self.stamp.clone().ok_or("The saved version is missing.")?;
             (file, stamp)
@@ -544,8 +551,6 @@ impl OpenProject {
     fn discard_recovery(&mut self) -> NativeResult<()> {
         self.discard_checkpoints();
         if let Some(legacy) = &mut self.legacy {
-            // The legacy file can contain recovery saved by a previous version.
-            // Record the dismissal privately until Save can replace its head.
             if let Some(file) = &self.file
                 && let Some(work) = file.autosave_work().map_err(message)?
             {
@@ -616,8 +621,6 @@ fn load_request_owner(
     } else {
         crate::request_log::owner(directory, id, key.clone())
     };
-    // The design is still usable if local AI data is unreadable. Never fall
-    // back to the previous owner after changing files or alternatives.
     let owner = match result {
         Ok(owner) => Some((key, owner)),
         Err(error) => {
@@ -626,8 +629,6 @@ fn load_request_owner(
         }
     };
     if open.request_owner.as_ref().map(|(_, id)| id) != owner.as_ref().map(|(_, id)| id) {
-        // Creating an alternative and Save As can reuse the Session, but
-        // they must not carry another file/alternative's transient lock.
         open.session.clear_request_layer_protection();
     }
     open.request_owner = owner;
@@ -778,9 +779,6 @@ impl Workspace {
         }
     }
 
-    /// Plan the exact command once. Every way of introducing document
-    /// artwork is checked before picking the durable recovery store; no list
-    /// of command names can miss a newly introduced conversion path.
     fn prepare_manual_document_edit(
         &mut self, revision: u64, command: Command, delta_page: Option<Uuid>,
     ) -> NativeResult<desegnos_core::PreparedEditorEdit> {
@@ -788,6 +786,9 @@ impl Workspace {
         let prepare_private = !open.untitled && open.legacy.is_none() && open.file.is_some();
         let mixed = prepare_private && Self::touches_mixed_document_store(open.session.project(), &command);
         let plan = open.session.prepare_editor_edit(revision, command, delta_page).map_err(message)?;
+        if let Some(candidate) = plan.candidate() {
+            crate::canvas_capture::verify_locked_layers_in_browser(open.session.project(), candidate)?;
+        }
         if prepare_private && plan.candidate().is_some_and(|candidate|
             mixed || starts_document_artwork(open.session.project(), candidate))
         {
@@ -805,6 +806,12 @@ impl Workspace {
 
     fn file(&self) -> Option<&ProjectDatabase> {
         self.active.as_ref().and_then(|open| open.file.as_ref())
+    }
+    fn saved_file(&self) -> Option<&ProjectDatabase> {
+        self.active
+            .as_ref()
+            .filter(|open| !open.untitled)
+            .and_then(|open| open.file.as_ref())
     }
     fn is_untitled(&self) -> bool {
         self.active.as_ref().is_some_and(|open| open.untitled)
@@ -826,7 +833,7 @@ impl Workspace {
     }
 
     pub(super) fn head_version(&mut self) -> NativeResult<i64> {
-        self.file()
+        self.saved_file()
             .ok_or("Save this project before exporting it.")?
             .head_version()
             .map_err(message)
@@ -849,6 +856,9 @@ impl Workspace {
             .ok_or("Create or open a project first.")?;
         open.flush_checkpoints()?;
         let project = open.session.project();
+        if open.untitled {
+            return Err("Save this project before exporting it.".into());
+        }
         let file = open
             .file
             .as_ref()
@@ -999,8 +1009,6 @@ impl Workspace {
         let next = match batch.dry_run_with_inputs(current, Some(owner), run_id, false, Some(original), inputs) {
             Ok(next) => next,
             Err(conflict @ (DocOpConflict::Conflict { .. } | DocOpConflict::MissingTarget(_) | DocOpConflict::MissingLayout { .. })) => {
-                // All-or-nothing atomicity: reject the entire batch with zero writes
-                // and unchanged history whenever any precondition or edit conflicts.
                 return Ok(Outcome {
                     revision: None,
                     conflicts: vec![conflict.into_conflict()],
@@ -1009,6 +1017,7 @@ impl Workspace {
             }
             Err(other) => return Err(other.to_string().into()),
         };
+        validate_referenced_document_assets(current, &next)?;
         let (revision, changes) = if &next != current {
             let before = current.revision;
             let changes = crate::request_log::RequestChanges::between(current, &next);
@@ -1030,6 +1039,277 @@ impl Workspace {
         Ok(Outcome { revision, conflicts: Vec::new(), changes })
     }
 
+    pub(super) fn apply_inline_proposed_layouts(
+        &mut self,
+        project_id: Uuid,
+        expected_owner: Option<Uuid>,
+        layouts: &[crate::inline_edit::ProposedLayoutCode],
+    ) -> NativeResult<(u64, Uuid, Option<crate::request_log::RequestChanges>)> {
+        let open = self
+            .active
+            .iter_mut()
+            .find(|open| open.session.project().id == project_id)
+            .ok_or("The active project changed.")?;
+        let owner = open
+            .request_owner
+            .as_ref()
+            .map(|(_, id)| *id)
+            .ok_or("Desegnos could not open requests for this project.")?;
+        if expected_owner.is_some_and(|expected| expected != owner) {
+            return Err(
+                "The active alternative changed. Switch back before applying this AI proposal."
+                    .into(),
+            );
+        }
+        let current = open.session.project().clone();
+        let mut next = current.clone();
+        let mut updated_pages = std::collections::HashSet::new();
+        for layout in layouts {
+            let proposed_code = desegnos_core::PageCode {
+                html: layout.html.clone(),
+                css: layout.css.clone(),
+                js: layout.js.clone(),
+            };
+            if let Ok(existing_page) = next.page(layout.page_id).cloned() {
+                if layout.page_meta_changed && updated_pages.insert(layout.page_id) {
+                    next = next
+                        .apply(
+                            next.revision,
+                            Command::UpdatePage {
+                                page_id: layout.page_id,
+                                name: layout.page_name.clone(),
+                                path: layout
+                                    .page_path
+                                    .clone()
+                                    .unwrap_or_else(|| existing_page.path.clone()),
+                                background: layout
+                                    .page_background
+                                    .clone()
+                                    .unwrap_or_else(|| existing_page.background.clone()),
+                                included: layout.page_included.unwrap_or(existing_page.included),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                if existing_page.size(layout.size_id).is_some() {
+                    next = next
+                        .apply(
+                            next.revision,
+                            Command::SetLayoutCode {
+                                page_id: layout.page_id,
+                                size_id: layout.size_id,
+                                code: proposed_code,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else if layout.is_new_layout || layout.is_new_page {
+                    let x = existing_page
+                        .sizes
+                        .iter()
+                        .map(|s| s.x + f64::from(s.width))
+                        .fold(0.0_f64, f64::max)
+                        + if existing_page.sizes.is_empty() { 0.0 } else { 64.0 };
+                    let mut size = desegnos_core::PageSize::new_document(
+                        layout.size_id,
+                        layout.size_name.clone(),
+                        layout.width.unwrap_or(1440),
+                        layout.height.unwrap_or(900),
+                        layout
+                            .size_kind
+                            .unwrap_or(desegnos_core::BoundaryKind::Page),
+                        x,
+                        0.0,
+                    );
+                    size.try_replace_file_code(Some(desegnos_core::SharedPageCode::new(
+                        proposed_code,
+                    )))
+                    .map_err(|e| e.to_string())?;
+                    next = next
+                        .apply(
+                            next.revision,
+                            Command::AddPageSize {
+                                page_id: layout.page_id,
+                                size,
+                                moves: Vec::new(),
+                                reference: Vec::new(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    return Err("The target page or layout no longer exists.".into());
+                }
+            } else if layout.is_new_page {
+                let x = next
+                    .pages
+                    .iter()
+                    .flat_map(|p| p.sizes.iter())
+                    .map(|s| s.x + f64::from(s.width))
+                    .fold(0.0_f64, f64::max)
+                    + if next.pages.is_empty() { 0.0 } else { 120.0 };
+                let mut size = desegnos_core::PageSize::new_document(
+                    layout.size_id,
+                    layout.size_name.clone(),
+                    layout.width.unwrap_or(1440),
+                    layout.height.unwrap_or(900),
+                    layout
+                        .size_kind
+                        .unwrap_or(desegnos_core::BoundaryKind::Page),
+                    x,
+                    0.0,
+                );
+                size.try_replace_file_code(Some(desegnos_core::SharedPageCode::new(
+                    proposed_code,
+                )))
+                .map_err(|e| e.to_string())?;
+                let page_path = layout
+                    .page_path
+                    .clone()
+                    .unwrap_or_else(|| format!("/{}", layout.page_id));
+                let after_page_id = next.pages.last().map(|p| p.id);
+                next = next
+                    .apply(
+                        next.revision,
+                        Command::CreateBoundary {
+                            page: desegnos_core::Page {
+                                id: layout.page_id,
+                                name: layout.page_name.clone(),
+                                path: page_path,
+                                included: layout.page_included.unwrap_or(true),
+                                output: layout
+                                    .page_output
+                                    .unwrap_or(desegnos_core::OutputType::Webpage),
+                                sizes: vec![size].into(),
+                                background: layout
+                                    .page_background
+                                    .clone()
+                                    .unwrap_or_else(|| "#ffffff".into()),
+                                appearance: None,
+                            },
+                            after_page_id,
+                            moves: Vec::new(),
+                            reference: Vec::new(),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                updated_pages.insert(layout.page_id);
+            } else {
+                return Err("The target page or layout no longer exists.".into());
+            }
+        }
+        validate_referenced_document_assets(&current, &next)?;
+        crate::canvas_capture::verify_locked_layers_in_browser(&current, &next)?;
+        let before = current.revision;
+        let changes = crate::request_log::RequestChanges::between(&current, &next);
+        if starts_document_artwork(&current, &next) {
+            open.prepare_private_document_transition(&self.directory)?;
+        }
+        open.commit_ai(|session, checkpoint| {
+            session.commit_external_edit_with_checkpoint(
+                before,
+                next,
+                "Apply AI proposal",
+                checkpoint,
+            )
+        })?;
+        Ok((open.session.project().revision, owner, Some(changes)))
+    }
+}
+
+fn collect_project_document_asset_refs(project: &Project) -> std::collections::BTreeSet<Uuid> {
+    let mut ids = std::collections::BTreeSet::new();
+    for page in &project.pages {
+        for size in &page.sizes {
+            if let Some(code) = size.code() {
+                desegnos_core::collect_document_picture_ids(&code.html, &mut ids);
+                desegnos_core::collect_document_picture_ids(&code.css, &mut ids);
+                desegnos_core::collect_document_picture_ids(&code.js, &mut ids);
+            }
+        }
+    }
+    ids
+}
+
+fn validate_referenced_document_assets(current: &Project, next: &Project) -> Result<(), String> {
+    let prev_refs = collect_project_document_asset_refs(current);
+    let next_refs = collect_project_document_asset_refs(next);
+    for id in next_refs {
+        if !next.has_picture(id) && !prev_refs.contains(&id) {
+            return Err(format!(
+                "Referenced asset 'assets/{}' is missing from the project. Import it with import_asset first.",
+                id.simple()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Workspace {
+    pub(crate) fn commit_mcp_mutation(
+        &mut self,
+        label: &str,
+        auth_check: Option<&crate::mcp_server::McpAuthCheck>,
+        mutate: impl FnOnce(&Project) -> Result<(Project, serde_json::Value), String>,
+    ) -> NativeResult<(u64, Uuid, serde_json::Value)> {
+        if let Some(check) = auth_check {
+            check()?;
+        }
+        let open = self
+            .active
+            .as_mut()
+            .ok_or("No open project. Open or create a project in Desegnos first.")?;
+        let current = open.session.project().clone();
+        let (next, payload) = mutate(&current)?;
+        validate_referenced_document_assets(&current, &next)?;
+        let project_id = current.id;
+        if next == current {
+            return Ok((current.revision, project_id, payload));
+        }
+        crate::canvas_capture::verify_locked_layers_in_browser(&current, &next)?;
+        if let Some(check) = auth_check {
+            check()?;
+        }
+        let before = current.revision;
+        if starts_document_artwork(&current, &next) {
+            open.prepare_private_document_transition(&self.directory)?;
+        }
+        open.commit_ai(|session, checkpoint| {
+            session.commit_external_edit_with_checkpoint(before, next, label, checkpoint)
+        })?;
+        Ok((open.session.project().revision, project_id, payload))
+    }
+
+    pub(crate) fn undo_mcp(
+        &mut self,
+        auth_check: Option<&crate::mcp_server::McpAuthCheck>,
+    ) -> NativeResult<(u64, Uuid)> {
+        if let Some(check) = auth_check {
+            check()?;
+        }
+        let open = self
+            .active
+            .as_mut()
+            .ok_or("No open project. Open or create a project in Desegnos first.")?;
+        let project_id = open.session.project().id;
+        open.session.undo().map_err(|e| e.to_string())?;
+        Ok((open.session.project().revision, project_id))
+    }
+
+    pub(crate) fn redo_mcp(
+        &mut self,
+        auth_check: Option<&crate::mcp_server::McpAuthCheck>,
+    ) -> NativeResult<(u64, Uuid)> {
+        if let Some(check) = auth_check {
+            check()?;
+        }
+        let open = self
+            .active
+            .as_mut()
+            .ok_or("No open project. Open or create a project in Desegnos first.")?;
+        let project_id = open.session.project().id;
+        open.session.redo().map_err(|e| e.to_string())?;
+        Ok((open.session.project().revision, project_id))
+    }
+
     pub(super) fn pin_inline_variation_reference(
         &mut self,
         project_id: Uuid,
@@ -1038,7 +1318,7 @@ impl Workspace {
         rect: desegnos_core::Rect,
         name: String,
         picture_data_uri: String,
-    ) -> NativeResult<u64> {
+    ) -> NativeResult<(u64, Uuid)> {
         let open = self
             .active
             .iter_mut()
@@ -1070,9 +1350,11 @@ impl Workspace {
                 rect.x = max_right + 48.0;
             }
         }
+        open.prepare_edit()?;
         let revision = open.session.project().revision;
+        let reference_id = Uuid::new_v4();
         let item = desegnos_core::ReferenceItem {
-            id: Uuid::new_v4(),
+            id: reference_id,
             rect,
             kind: desegnos_core::ReferenceKind::Image {
                 picture: Uuid::new_v4(),
@@ -1089,7 +1371,11 @@ impl Workspace {
                 },
             )
             .map_err(|err| err.to_string())?;
-        Ok(open.session.project().revision)
+        let now = desegnos_storage::project_db::now_millis();
+        open.mark_checkpoint(revision, now);
+        let new_revision = open.session.project().revision;
+        self.autosave_if_due();
+        Ok((new_revision, reference_id))
     }
 
     pub fn initialize(
@@ -1286,6 +1572,19 @@ impl Workspace {
         Ok(Some((summary, pointer.project_path, pointer.untitled)))
     }
 
+    fn recovery_error_label(&self, project_id: Uuid) -> String {
+        match self.read_pointer(project_id) {
+            Ok(pointer) if !pointer.untitled => pointer
+                .project_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Saved project".into()),
+            _ => "Untitled project".into(),
+        }
+    }
+
     fn refresh_recoveries(&mut self) {
         let mut candidates = vec![];
         let mut errors = vec![];
@@ -1321,7 +1620,7 @@ impl Workspace {
                 Ok(Some(ownership)) => ownership,
                 Ok(None) => continue,
                 Err(error) => {
-                    errors.push(format!("{project_id}: {error}"));
+                    errors.push(format!("{}: {error}", self.recovery_error_label(project_id)));
                     continue;
                 }
             };
@@ -1350,7 +1649,9 @@ impl Workspace {
                         self.remove_untitled_database(project_id);
                     }
                 }
-                Err(error) => errors.push(format!("{project_id}: {error}")),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", self.recovery_error_label(project_id)));
+                }
             }
             drop(ownership);
         }
@@ -1393,7 +1694,7 @@ impl Workspace {
             path: (!self.is_untitled())
                 .then_some(self.file())
                 .flatten()
-                .map(|f| f.path().to_string_lossy().into_owned()),
+                .map(|f| desegnos_storage::display_path(f.path())),
             active_alternative: self.active.as_ref().and_then(|open| open.alternative.clone()),
             request_owner: self.active.as_ref().and_then(|open| open.request_owner.as_ref().map(|(_, id)| *id)),
             dirty: self.active_dirty(),
@@ -1414,6 +1715,10 @@ impl Workspace {
             open_projects: self.open_projects(),
             any_dirty: self.parked.iter().any(OpenProject::dirty) || self.active_dirty(),
         }
+    }
+
+    pub(crate) fn data_directory(&self) -> &Path {
+        &self.directory
     }
 
     fn displayed_recovery_error(&self) -> Option<String> {
@@ -1525,6 +1830,9 @@ impl Workspace {
         }) {
             let project = self.parked.remove(index);
             self.unpark(project);
+        }
+        if self.active.is_none() {
+            crate::canvas_capture::shutdown_warm_cef_pool();
         }
         self.refresh_recoveries();
     }
@@ -1705,9 +2013,9 @@ impl Workspace {
     fn open_path_with_layout_migration(
         &mut self, path: &Path, discard_recovery: bool, required: bool, allow_native: bool,
     ) -> OpenResult<()> {
-        let canonical = path.canonicalize().map_err(message)?;
-        // Reopening a file we actually own keeps its session, including Undo/Redo.
-        // An embedded project UUID identifies recovery state, not a particular file.
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| ProjectOpenError::Message(desegnos_storage::humanize_io_error(&e)))?;
         for open in self.active.iter().chain(&self.parked) {
             if let Some(file) = &open.file
                 && file.matches_open_path(&canonical).map_err(message)?
@@ -1728,11 +2036,11 @@ impl Workspace {
         {
             let original = open.file.as_ref().map_or_else(
                 || "the original".into(),
-                |file| file.path().display().to_string(),
+                |file| desegnos_storage::display_path(file.path()),
             );
             return Err(format!(
                 "Cannot open {} while {original} is open. They have the same project ID. Save or discard any changes, close the original, then open the copy again.",
-                file.path().display()
+                desegnos_storage::display_path(file.path())
             ).into());
         }
 
@@ -1746,8 +2054,6 @@ impl Workspace {
             return Err(LEGACY_LAYOUT_ERROR.into());
         }
         let revision = project.revision;
-        // Recovery is anchored to the saved head, never the in-memory document.
-        // Check ownership and unsaved work before preparing a conversion.
         let convert = LayoutOpenMigration::choose(&project, required, allow_native);
         let source_manifest = if convert.wanted() {
             Some(file_migration_anchor(&file, source_manifest)?)
@@ -1757,9 +2063,6 @@ impl Workspace {
             && !pointer.untitled
             && let Some(recorded) = pointer.legacy
         {
-            // An alternative can leave a canonical recovery over a saved
-            // v15 layout. Normal Open must offer that recovery even while
-            // automatic conversion of otherwise untouched files is disabled.
             let anchor = file_migration_anchor(&file, None)?;
             (recorded.base_manifest == anchor).then_some(anchor)
         } else {
@@ -1827,7 +2130,6 @@ impl Workspace {
             } else if sidecar.is_some() {
                 return Err("A recovery exists for another saved version of this project. The original and recovery remain on disk.".into());
             } else {
-                // The old private file was initialized but has no edits.
                 remove_private = true;
             }
             if sidecar.is_some() {
@@ -1847,7 +2149,6 @@ impl Workspace {
                     .read_pointer(project.id)
                     .is_ok_and(|pointer| pointer.project_path == file.path())
             {
-                // A previous Save completed before it could remove the sidecar.
                 remove_private = true;
             } else {
                 return Err("A recovery exists for another saved version of this project. The original and recovery remain on disk.".into());
@@ -1885,8 +2186,6 @@ impl Workspace {
         }
         let project = convert.project(project).map_err(message)?;
         self.require_document_layouts(&project)?;
-        // Failed conversion must not eat private work, even if this Open
-        // requested a discard. Only retire it after successful preflight.
         if remove_private {
             remove_project_files(&self.legacy_work_path(project.id)).map_err(message)?;
         }
@@ -2022,9 +2321,6 @@ impl Workspace {
     }
 
     pub(super) fn close_for_shutdown(&mut self) {
-        // Dropping each OpenProject stops its CheckpointQueue first (closing
-        // the WAL writer connection) and then drops its ProjectDatabase, which
-        // folds WAL -> DELETE so no -wal/-shm sidecars are left before exit.
         self.active = None;
         self.parked.clear();
     }
@@ -2074,8 +2370,6 @@ impl Workspace {
     }
 
     fn finish_save(&mut self, project: &Project, saved: Option<VersionSummary>) {
-        // The document is already durable. Failure to update app-local metadata
-        // must not turn an authorized, committed replacement into a failed save.
         let file = self.file().expect("a committed save has a file");
         let saved = match saved {
             Some(summary) => Ok((
@@ -2148,9 +2442,6 @@ impl Workspace {
                     active
                         .flush_checkpoints()
                         .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
-                    // Drop the WAL checkpoint writer before explicit Save so
-                    // SQLite can switch WAL -> DELETE and unlink -wal/-shm
-                    // immediately; the next edit restarts it lazily.
                     active.checkpoints = None;
                 }
                 let file = self.file().ok_or_else(|| {
@@ -2180,15 +2471,32 @@ impl Workspace {
                 active
                     .flush_checkpoints()
                     .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
-                let file = if let Some(source) = active.private_history() {
-                    ProjectDatabase::create_with_private_history(&path, project, now, source)
-                } else {
-                    ProjectDatabase::create(&path, project, now)
-                }
+                let (file, saved) = if !active.untitled
+                    && let Some(source) = active.file.as_ref()
+                {
+                    let (file, summary) = ProjectDatabase::create_preserving_history(
+                        &path,
+                        source,
+                        project,
+                        labels,
+                        label,
+                        now,
+                        active.private_history(),
+                    )
                     .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+                    (file, Some(summary))
+                } else if let Some(source) = active.private_history() {
+                    let file = ProjectDatabase::create_with_private_history(&path, project, now, source)
+                        .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+                    (file, None)
+                } else {
+                    let file = ProjectDatabase::create(&path, project, now)
+                        .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+                    (file, None)
+                };
                 active.checkpoints = None;
                 active.file = Some(file);
-                None
+                saved
             }
             SaveDestination::Existing(path) => {
                 let active = self.active.as_mut().expect("active project");
@@ -2242,8 +2550,6 @@ impl Workspace {
         appearance: Appearance,
         template: CanvasTemplate,
     ) -> NativeResult<()> {
-        // A new project starts with authoritative document source. The
-        // debug-only exemption is for creating v15 compatibility fixtures.
         let legacy_fixture = desegnos_core::LEGACY_LAYOUT_FIXTURES && cfg!(debug_assertions)
             && std::env::var_os("DESEGNOS_QA_LEGACY_NEW").is_some_and(|flag| flag == "1");
         self.create_untitled_with_document_conversion(appearance, template, !legacy_fixture)
@@ -2396,6 +2702,12 @@ impl Workspace {
         label: Option<String>,
     ) -> NativeResult<SaveProjectOutcome> {
         self.check_snapshot(project)?;
+        if save_as {
+            self.switch_guard.ensure_switch_allowed().map_err(|_| {
+                "Wait for the active AI request to finish, or cancel it before using Save As."
+                    .to_owned()
+            })?;
+        }
         self.invalidate_pending_save();
         let labels = self.session().expect("active project").version_labels().to_vec();
         let destination = self.save_destination(path)?;
@@ -2481,25 +2793,43 @@ impl Workspace {
                     .map_err(|failure| failure.message)?)
                 }
                 SaveDestination::New(path) => {
-                    let file = if let Some(source) = active.private_history() {
-                        ProjectDatabase::create_with_private_history(path, &project, now, source)
+                    let (file, saved) = if !active.untitled
+                        && let Some(source) = active.file.as_ref()
+                    {
+                        let (file, summary) = ProjectDatabase::create_preserving_history(
+                            path,
+                            source,
+                            &project,
+                            &pending.labels,
+                            pending.label.as_deref(),
+                            now,
+                            active.private_history(),
+                        )
+                        .map_err(message)?;
+                        (file, Some(summary))
+                    } else if let Some(source) = active.private_history() {
+                        let file = ProjectDatabase::create_with_private_history(path, &project, now, source)
+                            .map_err(message)?;
+                        (file, None)
                     } else {
-                        ProjectDatabase::create(path, &project, now)
-                    }
-                    .map_err(message)?;
+                        let file = ProjectDatabase::create(path, &project, now).map_err(message)?;
+                        (file, None)
+                    };
                     active.checkpoints = None;
                     active.file = Some(file);
-                    None
+                    saved
                 }
                 SaveDestination::Existing(path) => {
                     let file = ProjectDatabase::open(path).map_err(message)?;
-                    let saved = file.save_replacing_with_private_history(
+                    let history_source = (!active.untitled).then_some(active.file.as_ref()).flatten();
+                    let saved = file.save_replacing_preserving_history(
                         &project,
                         &observed,
                         true,
                         &pending.labels,
                         pending.label.as_deref(),
                         now,
+                        history_source,
                         active.private_history(),
                     )
                     .map_err(|failure| failure.message)?;
@@ -2547,8 +2877,6 @@ impl Workspace {
                 }),
             )?;
         } else if self.read_pointer(project_id)?.legacy.is_some() {
-            // The original has been changed since the legacy recovery was made.
-            // The explicit dismissal only removes the private recovery.
             remove_project_files(&self.legacy_work_path(project_id)).map_err(message)?;
             self.remove_pointer(project_id);
         } else {
@@ -2623,9 +2951,6 @@ impl Workspace {
             return Err(LEGACY_LAYOUT_ERROR.into());
         }
         let saved_revision = Some(loaded.project.revision);
-        // The private timeline already contains the layout decisions of the
-        // working session. Returning to it must not upgrade an untouched
-        // legacy sibling or change the meaning of the last Undo step.
         let convert = if from_private_timeline && !required {
             LayoutOpenMigration::None
         } else {
@@ -2640,10 +2965,6 @@ impl Workspace {
             Some(old) => {
                 if old.base_manifest != file_migration_anchor(&file, saved_manifest)? {
                     if loaded.project == work.project {
-                        // A process can stop after SQLite commits the first
-                        // document Save but before finish_save retires the old
-                        // recovery record. Exact equality (not just revision)
-                        // proves the sidecar contains no unsaved changes.
                         self.activate(
                             loaded.project,
                             Some(file),
@@ -2663,9 +2984,12 @@ impl Workspace {
             }
             None => saved_manifest.map(|base_manifest| LegacyRecovery { base_manifest, discarded: None }),
         };
-        // Convert the pending edits, not the saved baseline. The original
-        // autosave stays discoverable until a private checkpoint is written.
         let recovered = convert.project(work.project).map_err(message)?;
+        let recovered = if untitled && allow_native {
+            desegnos_core::ensure_project_document_data_d_hooks(&recovered).unwrap_or(recovered)
+        } else {
+            recovered
+        };
         if legacy.is_none() {
             file.configure_close_checkpoint(true).map_err(message)?;
         }
@@ -2715,6 +3039,7 @@ pub fn new_untitled_project(
 }
 
 pub fn save_untitled_project(
+    app: AppHandle,
     state: WorkspaceState<'_>,
     name: String,
     path: Option<PathBuf>,
@@ -2722,32 +3047,64 @@ pub fn save_untitled_project(
 ) -> Result<SaveProjectOutcome, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::SaveLocation.run(
         || -> NativeResult<SaveProjectOutcome> {
-            let mut state = state.locked();
-            if !state.is_untitled() {
-                return Err("This project already has a file. Use Save instead.".into());
-            }
-            let name = name.trim();
-            if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-                return Err(format!(
-                    "Enter a project name of up to {MAX_NAME_CHARS} characters."
-                ));
-            }
-            let current = state.project()?.clone();
-            if current.name != name {
-                let revision = current.revision;
-                state.with_session(|session| {
-                    session.rename_project(revision, name.to_owned())
-                })?;
-            }
-            if let Some(session) = state.session_mut() {
-                session.end_history_step();
-            }
-            let path = match path {
-                Some(path) => path,
-                None => free_project_path(&state.project_location()?, name)?,
+            let (outcome, rebind) = {
+                let mut state = state.locked();
+                if !state.is_untitled() {
+                    return Err("This project already has a file. Use Save instead.".into());
+                }
+                let old_owner = state.request_owner().ok();
+                let name = name.trim();
+                if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+                    return Err(format!(
+                        "Enter a project name of up to {MAX_NAME_CHARS} characters."
+                    ));
+                }
+                let current = state.project()?.clone();
+                if current.name != name {
+                    let revision = current.revision;
+                    state.with_session(|session| {
+                        session.rename_project(revision, name.to_owned())
+                    })?;
+                }
+                if let Some(session) = state.session_mut() {
+                    session.end_history_step();
+                }
+                let path = match path {
+                    Some(path) => path,
+                    None => free_project_path(&state.project_location()?, name)?,
+                };
+                let project = state.project()?.clone();
+                let outcome = state.save_untitled_checked(&project, path, label)?;
+                let rebind = if matches!(outcome, SaveProjectOutcome::Saved { .. })
+                    && let Some(prev_owner) = old_owner
+                    && let (Ok(new_owner), Ok(new_scope), Ok(saved_project)) = (
+                        state.request_owner(),
+                        state.inline_edit_scope(),
+                        state.project(),
+                    ) {
+                    Some((
+                        project.id,
+                        prev_owner,
+                        new_owner,
+                        new_scope,
+                        saved_project.revision,
+                    ))
+                } else {
+                    None
+                };
+                (outcome, rebind)
             };
-            let project = state.project()?.clone();
-            state.save_untitled_checked(&project, path, label)
+            if let Some((project_id, prev_owner, new_owner, new_scope, saved_revision)) = rebind {
+                let inline = app.state::<Mutex<crate::inline_edit::InlineEditState>>();
+                inline.locked().rebind_owner(
+                    project_id,
+                    prev_owner,
+                    new_owner,
+                    new_scope,
+                    Some(saved_revision),
+                );
+            }
+            Ok(outcome)
         },
     )
 }
@@ -2830,7 +3187,6 @@ pub fn close_project(
             }
             (state.view(), closed)
         };
-        // Inline completion takes its run lock before the workspace lock.
         if let Some(id) = closed {
             crate::inline_edit::close_project(&app, id);
         }
@@ -2867,8 +3223,6 @@ pub fn import_context(
     })
 }
 
-/// Restoring or switching history must not quietly reinstate an old second
-/// artwork store for layouts that were canonical in the active version.
 enum HistoryArtworkSource {
     DocumentOnly,
     AllDocument,
@@ -2965,8 +3319,6 @@ impl Workspace {
             && (active.pending_checkpoint.is_some()
                 || active.checkpoints.as_ref().is_some_and(|queue| queue.status().pending))
         {
-            // Do not force pending history onto disk for a target already
-            // known to be damaged. Wait for the writer only after preflight.
             active.file.as_ref().ok_or("Save this project first.")?
                 .validate_alternative(name).map_err(message)?;
             active.flush_checkpoints()?;
@@ -2992,8 +3344,6 @@ impl Workspace {
                 path: self.legacy_work_path(id),
                 file: None,
             });
-            // Replace the anchor when leaving or entering a converted view.
-            // With no pending edits, switching does not publish its artwork.
             if from_upgrade || legacy.is_some() {
                 let pointer = self.read_pointer(id).map_err(desegnos_core::Error)?;
                 if pointer.project_path != source || pointer.untitled {
@@ -3049,8 +3399,13 @@ impl Workspace {
 
     fn create_alternative(&mut self, name: &str) -> NativeResult<()> {
         self.ensure_branch_or_history_mutation_allowed()?;
+        if self.is_untitled() {
+            return Err("Save this project to track versions and alternatives.".into());
+        }
         self.save_before_switch()?;
-        let file = self.file().ok_or("Save this project first.")?;
+        let file = self
+            .saved_file()
+            .ok_or("Save this project to track versions and alternatives.")?;
         let branch = file.create_branch(name).map_err(message)?;
         let stamp = file.stamp().map_err(message)?;
         let active = self.active.as_mut().expect("active project");
@@ -3063,12 +3418,17 @@ impl Workspace {
 
     fn rename_alternative(&mut self, from: &str, to: &str) -> NativeResult<()> {
         self.ensure_branch_or_history_mutation_allowed()?;
+        if self.is_untitled() {
+            return Err("Save this project to track versions and alternatives.".into());
+        }
         self.require_no_pending_layout_edits()?;
         self.active
             .as_mut()
             .ok_or("Create or open a project first.")?
             .flush_checkpoints()?;
-        let file = self.file().ok_or("Create or open a project first.")?;
+        let file = self
+            .saved_file()
+            .ok_or("Save this project to track versions and alternatives.")?;
         let branch = file.rename_branch(from, to).map_err(message)?;
         let source = crate::request_log::OwnerKey::saved(file.path(), from);
         let destination = crate::request_log::OwnerKey::saved(file.path(), &branch);
@@ -3086,17 +3446,24 @@ impl Workspace {
 
     fn delete_alternative(&mut self, name: &str) -> NativeResult<()> {
         self.ensure_branch_or_history_mutation_allowed()?;
+        if self.is_untitled() {
+            return Err("Save this project to track versions and alternatives.".into());
+        }
         self.require_no_pending_layout_edits()?;
         self.active
             .as_mut()
             .ok_or("Create or open a project first.")?
             .flush_checkpoints()?;
-        let file = self.file().ok_or("Create or open a project first.")?;
+        let file = self
+            .saved_file()
+            .ok_or("Save this project to track versions and alternatives.")?;
         let history = file.history().map_err(message)?;
         if history.branch == name {
             self.switch_alternative(&history.primary_branch)?;
         }
-        let file = self.file().ok_or("Create or open a project first.")?;
+        let file = self
+            .saved_file()
+            .ok_or("Save this project to track versions and alternatives.")?;
         file.delete_branch(name).map_err(message)?;
         self.active.as_mut().expect("active project").stamp = Some(file.stamp().map_err(message)?);
         Ok(())
@@ -3104,6 +3471,9 @@ impl Workspace {
 
     fn restore_version(&mut self, version: i64) -> NativeResult<()> {
         self.ensure_branch_or_history_mutation_allowed()?;
+        if self.is_untitled() {
+            return Err("Save this project to track versions and alternatives.".into());
+        }
         self.require_no_pending_layout_edits()?;
         let active = self
             .active
@@ -3114,7 +3484,9 @@ impl Workspace {
         active.checkpoints = None;
         active.pending_checkpoint = None;
         let history_source=HistoryArtworkSource::current(active.session.project(), self.allow_legacy_fixtures);
-        let file = self.file().ok_or("Create or open a project first.")?;
+        let file = self
+            .saved_file()
+            .ok_or("Save this project to track versions and alternatives.")?;
         let restored = file
             .restore_with(version, desegnos_storage::project_db::now_millis(), |project| {
                 history_source.prepare(project).map(|(restored,_)| restored)
@@ -3126,8 +3498,6 @@ impl Workspace {
             .ok_or("Create or open a project first.")?;
         session.restore(restored).map_err(message)?;
         if restoring_upgrade {
-            // Restore explicitly installs a saved revision. Finish it like
-            // the first Save, without leaving an anchor for the old head.
             let project = session.project().clone();
             self.finish_save(&project, None);
             self.invalidate_pending_save();
@@ -3356,31 +3726,138 @@ pub async fn save_project_checked(
 ) -> Result<SaveProjectOutcome, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::SaveLocation
         .run_async(async {
-            let (project, choose_path) = {
+            let (project, choose_path, old_owner) = {
                 let mut state = state.locked();
                 let project = state.project()?.clone();
+                if save_as && !state.is_untitled() {
+                    state.switch_guard.ensure_switch_allowed().map_err(|_| {
+                        "Wait for the active AI request to finish, or cancel it before using Save As."
+                            .to_owned()
+                    })?;
+                }
+                let old_owner = state.request_owner().ok();
                 state.invalidate_pending_save();
-                (project, save_as)
+                (project, save_as, old_owner)
             };
             let picked = if choose_path {
                 let suggested = format!(
                     "{}.desegnos",
                     desegnos_storage::sanitize_project_name(&project.name)
                 );
-                let Some(path) = choose_save_path(app, suggested).await? else {
+                let Some(path) = choose_save_path(app.clone(), suggested).await? else {
                     return Ok(SaveProjectOutcome::Cancelled);
                 };
                 Some(path)
             } else {
                 None
             };
-            let mut state = state.locked();
-            if let Some(session) = state.session_mut() {
-                session.end_history_step();
+            let (outcome, rebind) = {
+                let mut state = state.locked();
+                if let Some(session) = state.session_mut() {
+                    session.end_history_step();
+                }
+                state.check_snapshot(&project)?;
+                let picked = copy_destination(picked)?;
+                let outcome = state.save_snapshot_checked(&project, picked, choose_path, label)?;
+                let rebind = if choose_path
+                    && matches!(outcome, SaveProjectOutcome::Saved { .. })
+                    && let Some(prev_owner) = old_owner
+                    && let (Ok(new_owner), Ok(new_scope), Ok(saved_project)) = (
+                        state.request_owner(),
+                        state.inline_edit_scope(),
+                        state.project(),
+                    ) {
+                    Some((prev_owner, new_owner, new_scope, saved_project.revision))
+                } else {
+                    None
+                };
+                (outcome, rebind)
+            };
+            if let Some((prev_owner, new_owner, new_scope, saved_revision)) = rebind {
+                let inline = app.state::<Mutex<crate::inline_edit::InlineEditState>>();
+                inline.locked().rebind_owner(
+                    project.id,
+                    prev_owner,
+                    new_owner,
+                    new_scope,
+                    Some(saved_revision),
+                );
             }
-            state.check_snapshot(&project)?;
-            let picked = copy_destination(picked)?;
-            state.save_snapshot_checked(&project, picked, choose_path, label)
+            Ok(outcome)
+        })
+        .await
+}
+
+pub async fn save_project_as_path(
+    app: AppHandle,
+    state: WorkspaceState<'_>,
+    path: PathBuf,
+    label: Option<String>,
+) -> Result<SaveProjectOutcome, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::SaveLocation
+        .run_async(async {
+            let (project, old_owner) = {
+                let mut state = state.locked();
+                let project = state.project()?.clone();
+                if !state.is_untitled() {
+                    state.switch_guard.ensure_switch_allowed().map_err(|_| {
+                        "Wait for the active AI request to finish, or cancel it before using Save As."
+                            .to_owned()
+                    })?;
+                }
+                let old_owner = state.request_owner().ok();
+                state.invalidate_pending_save();
+                (project, old_owner)
+            };
+            let (outcome, rebind) = {
+                let mut state = state.locked();
+                if let Some(session) = state.session_mut() {
+                    session.end_history_step();
+                }
+                state.check_snapshot(&project)?;
+                let target = if path.extension().is_none() {
+                    path.with_extension("desegnos")
+                } else {
+                    path
+                };
+                if target
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_none_or(|ext| !desegnos_storage::PROJECT_FILE_EXTENSIONS.contains(&ext))
+                {
+                    return Err("Project files must use .desegnos.".into());
+                }
+                if let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(message)?;
+                }
+                let outcome = state.save_snapshot_checked(&project, Some(target), true, label)?;
+                let rebind = if matches!(outcome, SaveProjectOutcome::Saved { .. })
+                    && let Some(prev_owner) = old_owner
+                    && let (Ok(new_owner), Ok(new_scope), Ok(saved_project)) = (
+                        state.request_owner(),
+                        state.inline_edit_scope(),
+                        state.project(),
+                    ) {
+                    Some((prev_owner, new_owner, new_scope, saved_project.revision))
+                } else {
+                    None
+                };
+                (outcome, rebind)
+            };
+            if let Some((prev_owner, new_owner, new_scope, saved_revision)) = rebind
+                && let Some(inline) = app.try_state::<Mutex<crate::inline_edit::InlineEditState>>()
+            {
+                inline.locked().rebind_owner(
+                    project.id,
+                    prev_owner,
+                    new_owner,
+                    new_scope,
+                    Some(saved_revision),
+                );
+            }
+            Ok(outcome)
         })
         .await
 }
@@ -3518,14 +3995,20 @@ fn open_recent(
         );
     }
     if let Err(error) = fs::metadata(path) {
+        let missing = matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        );
+        let detail = if missing {
+            "The file could not be found. It may have been moved or deleted.".to_owned()
+        } else {
+            desegnos_storage::humanize_io_error(&error)
+        };
         return Err(RecentProjectOpenError {
-            missing: matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+            missing,
             message: format!(
-                "Could not open this recent project ({}): {error}",
-                path.display()
+                "Could not open this recent project ({}): {detail}",
+                desegnos_storage::display_path(path)
             ),
         }
         .into());
@@ -3554,7 +4037,7 @@ pub fn get_project_history(
             if project_id.is_some_and(|id| !state.project().is_ok_and(|project| project.id == id)) {
                 return Ok(None);
             }
-            match state.file() {
+            match state.saved_file() {
                 Some(file) => file
                     .history()
                     .map(|history| Some(history.into()))
@@ -3636,6 +4119,9 @@ pub fn compact_history(
     crate::native_error::NativeErrorKind::Command.run(
         || -> NativeResult<crate::project_history::CompactReport> {
             let mut state = state.locked();
+            if state.is_untitled() {
+                return Err("Save this project to track versions and alternatives.".into());
+            }
             state.require_saved_layout_upgrade()?;
             state.ensure_branch_or_history_mutation_allowed()?;
             let active = state
@@ -3645,7 +4131,9 @@ pub fn compact_history(
             active.flush_checkpoints()?;
             active.checkpoints = None;
             active.pending_checkpoint = None;
-            let file = state.file().ok_or("Create or open a project first.")?;
+            let file = state
+                .saved_file()
+                .ok_or("Save this project to track versions and alternatives.")?;
             file.compact(desegnos_storage::project_db::now_millis())
                 .map(Into::into)
                 .map_err(message)
@@ -3718,8 +4206,6 @@ mod tests {
             assert_eq!(std::fs::read(&backup_path).unwrap(), bytes);
         }
 
-        // The copy is usable once the original is closed. Save must target the
-        // opened pathname, not another file whose embedded UUID matches it.
         workspace.close_tab(None, false).unwrap();
         workspace.open_file_tab(&backup_path, false).unwrap();
         assert_eq!(workspace.file().unwrap().path(), backup_path);
@@ -3760,8 +4246,6 @@ mod tests {
         };
         assert!(conflict.can_replace);
 
-        // A directory at the record pathname reliably fails on all filesystems,
-        // but does not affect the project database or the authorization above.
         let pointer = workspace.pointer_path(replacement.id);
         let backup = pointer.with_extension("test-backup");
         std::fs::rename(&pointer, &backup).unwrap();
@@ -4880,8 +5364,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             let page = project.home_page_id;
             let size = project.pages[0].base_size_id();
             let mut frame = empty_element(ElementKind::Embed, Rect { x: 30., y: 40., width: 240., height: 180. });
-            // Historical model validation required an address even when an
-            // authored srcdoc was the real visual source.
             frame.url = Some("https://example.invalid/historical-mirror".into());
             let id = frame.id;
             project.pages[0].sizes[0].legacy_elements_mut().push(frame);
@@ -5011,8 +5493,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         let mut alternative = empty_element(ElementKind::Box, Rect { y: 145., ..rect });
         alternative.style.stroke.width = 6.;
         alternative.style.stroke.color = Some("#6a54d4".into());
-        // Interactive children aren't part of the static native swap proof.
-        // A box's stroke alone is now covered by live document paint.
         let mut active = empty_element(ElementKind::Button, Rect { x: 10., y: 11., width: 30., height: 25. });
         active.url = Some("https://example.invalid/reference".into());
         alternative.children.push(active);
@@ -5406,8 +5886,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
                 css:String::new(),js:String::new(),
             }.into()));
             legacy.pages[0].sizes.push(doc);
-            // Another layout needs the compatibility editor, independently
-            // of the two safe layouts participating in this move.
             let untouched=metadata_sensitive_layout(&legacy.pages[0].sizes[0],510);
             legacy.pages[0].sizes.push(untouched);
             let file=directory.join("Mixed work.desegnos");
@@ -5462,8 +5940,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
                     &saved,state.stamp.as_ref(),&[],None,3,
                     work.file.as_ref(),Some(&work.recovery.base_manifest),
                 ).unwrap();
-                // Simulate closing after the committed partial upgrade but
-                // before retiring its recovery record.
                 drop(recovered);
                 assert!(sidecar.exists());
                 let mut interrupted=fixture_workspace(directory.join("app")).unwrap();
@@ -5936,7 +6412,7 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
 
     fn ordinary_internal_embed_migration(linked: bool,mixed:bool) {
         use desegnos_core::{BoundaryKind, CanvasDocument, Command, ElementKind, ElementPatch,
-            PageSize, Rect, empty_element};
+            Rect, empty_element};
         let (directory,mut workspace,old)=file_open_fixture("old-native-internal-embed");
         let page=old.home_page_id;
         let size=old.pages[0].base_size_id();
@@ -6310,8 +6786,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             &committed, open.stamp.as_ref(), &[], None, 2,
             legacy.file.as_ref(), Some(&legacy.recovery.base_manifest),
         ).unwrap();
-        // Deliberately skip finish_save, as if the process stopped
-        // immediately after crossing the database commit boundary.
         drop(workspace);
         assert!(sidecar.exists());
         let bytes = std::fs::read(&path).unwrap();
@@ -6396,8 +6870,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         workspace.recover(Some(project.id)).unwrap();
         assert_eq!(workspace.project().unwrap(), &expected);
         assert!(workspace.view().dirty);
-        // Abort again before touching the artwork or generating a private
-        // checkpoint. A subsequent Recover must still find the v15 work.
         drop(workspace);
         assert!(std::fs::read(&path).unwrap() == bytes);
         let mut workspace = fixture_workspace(directory.join("app")).unwrap();
@@ -6416,8 +6888,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         const CHILD: &str = "DESEGNOS_TEST_FIRST_SAVE_CRASH_DIRECTORY";
         const AFTER_COMMIT: &str = "DESEGNOS_TEST_FIRST_SAVE_AFTER_COMMIT";
         const NAME: &str = "First save crash fixture";
-        // Run the crash boundary in a separate process so SQLite connections,
-        // the private checkpoint writer and ownership locks are NOT dropped.
         if let Some(directory) = std::env::var_os(CHILD).map(std::path::PathBuf::from) {
             let path = directory.join("Original.desegnos");
             let mut workspace = fixture_workspace(directory.join("app")).unwrap();
@@ -6566,8 +7036,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         assert!(!workspace.view().dirty);
         assert!(workspace.view().can_undo);
 
-        // Go through the Recent entry point, then through both sorts of aliases
-        // supported by the Unix filesystem.
         let reopened = super::open_recent(&mut workspace, &path, false).unwrap();
         assert!(reopened.can_undo);
         #[cfg(unix)]
@@ -6587,7 +7055,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         assert_eq!(workspace.project().unwrap(), &edited);
         workspace.with_session(Session::undo).unwrap();
         assert_eq!(workspace.project().unwrap().name, project.name);
-        // Undo changes the session until it is explicitly saved.
         assert_eq!(workspace.file().unwrap().load().unwrap().project, edited);
         drop(workspace);
         std::fs::remove_dir_all(directory).unwrap();
@@ -6654,8 +7121,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         ).unwrap();
         let db = ProjectDatabase::open(&path).unwrap();
         let original = db.load().unwrap();
-        // Represent both historical formats: the original v14 version and a
-        // same-schema alternative still containing native artwork.
         db.create_branch("Native").unwrap();
         db.save(&original.project, &["Saved native layout".into()], None, 2).unwrap();
         let native = db.load().unwrap();
@@ -6669,8 +7134,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
 
         workspace.open_path(&path, false).unwrap();
         assert!(workspace.project().unwrap().has_only_document_layouts());
-        // Restoration is explicit: write a new canonical head, never amend
-        // the historical v14 row. Session Undo stays in canonical layouts.
         workspace.restore_version(original.version).unwrap();
         let file = workspace.file().unwrap();
         assert!(file.load().unwrap().project.has_only_document_layouts());
@@ -6701,9 +7164,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         workspace.flush_recovery();
         assert!(std::fs::read(&path).unwrap() == disk_before_recovery);
         drop(workspace);
-        // The previous explicit alternative switch can have a writer WAL
-        // to fold on close. Compare against the resulting saved head, and
-        // require that the next open/recovery makes no changes to its bytes.
         let disk_before_reopen = std::fs::read(&path).unwrap();
         let mut workspace = fixture_workspace(directory.join("app")).unwrap();
         assert!(matches!(
@@ -6950,7 +7410,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             .unwrap();
         let original = workspace.project().unwrap().clone();
 
-        // AI proposes A: red -> blue AND B: green -> purple.
         let ai_code = desegnos_core::PageCode {
             css: format!(
                 "[data-d=\"{a}\"] {{ color: blue; }}\n[data-d=\"{b}\"] {{ color: purple; }}\n"
@@ -6964,7 +7423,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             )
             .unwrap();
 
-        // User concurrently edits A: red -> orange.
         let user_code = desegnos_core::PageCode {
             css: format!(
                 "[data-d=\"{a}\"] {{ color: orange; }}\n[data-d=\"{b}\"] {{ color: green; }}\n"
@@ -7236,8 +7694,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         let edited = workspace.project().unwrap().clone();
         drop(workspace);
 
-        // Recover and immediately save: the private DB has not been lazily
-        // opened by a subsequent edit.
         let mut workspace = fixture_workspace(app_directory).unwrap();
         workspace.recover(Some(original.id)).unwrap();
         assert_eq!(&std::fs::read(&path).unwrap(), bytes);
@@ -7280,8 +7736,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         project.pages[0].sizes[0].legacy_elements_mut().push(layer);
         drop(ProjectDatabase::create(&path, &project, 1).unwrap());
         let mut workspace = fixture_workspace(directory.join("app")).unwrap();
-        // This test measures checkpoints on the legacy saved head. The
-        // ordinary migrated path checkpoints into its private DB instead.
         workspace.open_path_with_document_conversion(&path, false, false).unwrap();
 
         for name in ["First", "Second"] {
@@ -7420,7 +7874,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         let id = workspace.project().unwrap().id;
         let untitled_path = workspace.untitled_path(id);
 
-        // Hold an exclusive SQLite lock on the untitled DB while editing.
         let mut locker = ProcessCommand::new("python3")
             .arg("-c")
             .arg(
@@ -7452,7 +7905,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             "untitled edit must not block on SQLite lock, took {edit_elapsed:?}"
         );
 
-        // Release the SQLite lock and verify the queued background autosave persists.
         drop(locker.stdin.take());
         assert!(locker.wait().unwrap().success());
         workspace
@@ -7471,8 +7923,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
             "manual untitled edits must not pollute named version history"
         );
 
-        // A throttled follow-up edit still flushes cleanly on flush_recovery (Quit)
-        // and explicit Save cleans up the untitled database.
         rename_for_file_test(&mut workspace, "Flushed on quit");
         workspace.flush_recovery();
         let recovered = desegnos_storage::read_autosave(&untitled_path)
@@ -7509,7 +7959,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         workspace.create_alternative("Alt B").unwrap();
         workspace.switch_alternative("Main").unwrap();
 
-        // 1. Holding SwitchGuard refuses all alternative & restore operations without changing branch.
         let guard = workspace.switch_guard.track(desegnos_ai::CancellationToken::new());
         assert!(workspace.switch_alternative("Alt B").is_err());
         assert!(workspace.create_alternative("Alt C").is_err());
@@ -7522,7 +7971,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         );
         drop(guard);
 
-        // 2. Holding RequestLayerLock on Session also refuses all alternative & restore operations.
         let page_id = workspace.project().unwrap().home_page_id;
         let size_id = workspace.project().unwrap().pages[0].sizes[0].id;
         let lease = std::sync::Arc::new(desegnos_core::RequestLayerLock::new(page_id, size_id));
@@ -7538,7 +7986,6 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         );
         drop(lease);
 
-        // 3. Once unlocked, switch and restore succeed cleanly.
         workspace.switch_alternative("Alt B").unwrap();
         assert_eq!(
             workspace.active.as_ref().unwrap().alternative.as_deref(),
@@ -7547,6 +7994,308 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
         workspace.restore_version(v1).unwrap();
         assert!(workspace.active.as_ref().unwrap().checkpoints.is_none());
 
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn des350_inflight_and_untitled_desktop_rpc_lifecycle_matrix() {
+        let (directory, mut workspace, project) = file_open_fixture("des-350-lifecycle-matrix");
+
+        let saved_path = directory.join("SavedA.desegnos");
+        ProjectDatabase::create(&saved_path, &project, 1_000).unwrap();
+        workspace.open_file_tab(&saved_path, false).unwrap();
+        let saved_versions_before = workspace.file().unwrap().history().unwrap().versions.len();
+
+        workspace
+            .open_tab(|w| {
+                w.create_untitled(
+                    desegnos_core::Appearance::Light,
+                    desegnos_core::CanvasTemplate::Website,
+                )
+            })
+            .unwrap();
+        assert!(workspace.active.as_ref().unwrap().untitled);
+        assert!(workspace.saved_file().is_none(), "Untitled tab must have saved_file() == None");
+        for err in [
+            workspace.create_alternative("Alt X").unwrap_err(),
+            workspace.rename_alternative("Main", "Renamed").unwrap_err(),
+            workspace.delete_alternative("Main").unwrap_err(),
+        ] {
+            let msg = err.to_string();
+            for forbidden in ["os error", "rusqlite", "\\\\?\\", "FromUtf8Error", "ZipError"] {
+                assert!(!msg.contains(forbidden), "leaked internal error token {forbidden:?} in: {msg}");
+            }
+        }
+        let guard = workspace.switch_guard.track(desegnos_ai::CancellationToken::new());
+        let target_save_as = directory.join("SavedFromUntitled.desegnos");
+        let snapshot = workspace.project().unwrap().clone();
+        let blocked_err = workspace
+            .save_snapshot_checked(&snapshot, Some(target_save_as.clone()), true, None)
+            .err()
+            .expect("Save As must fail while SwitchGuard is held");
+        assert!(
+            blocked_err.to_ascii_lowercase().contains("finish") || blocked_err.to_ascii_lowercase().contains("running") || blocked_err.to_ascii_lowercase().contains("request"),
+            "Save As during active AI request must give an actionable message, got: {blocked_err}"
+        );
+        assert!(!target_save_as.exists(), "blocked Save As must not create partial file");
+        drop(guard);
+
+        workspace
+            .save_snapshot_checked(&snapshot, Some(target_save_as.clone()), true, None)
+            .unwrap();
+        assert!(target_save_as.exists());
+        assert!(!workspace.active.as_ref().unwrap().untitled);
+        assert!(workspace.saved_file().is_some());
+
+        let copy_path = directory.join("CopiedSnapshot.desegnos");
+        let saved_before_copy = workspace.saved_file().unwrap().path().to_path_buf();
+        let current_snapshot = workspace.project().unwrap().clone();
+        workspace.save_copy(&current_snapshot, copy_path.clone()).unwrap();
+        assert!(copy_path.exists());
+        assert_eq!(workspace.saved_file().unwrap().path(), saved_before_copy.as_path());
+        assert_eq!(
+            ProjectDatabase::open(&copy_path).unwrap().load().unwrap().project.id,
+            current_snapshot.id
+        );
+
+        let draft_page = workspace.project().unwrap().pages[0].id;
+        let draft_size = workspace.project().unwrap().pages[0].sizes[0].id;
+        let rev_before_stale_draft = workspace.project().unwrap().revision;
+        let stale_draft_err = workspace
+            .session_mut()
+            .unwrap()
+            .execute(
+                rev_before_stale_draft,
+                desegnos_core::Command::ApplyCodeDrafts {
+                    layouts: vec![desegnos_core::LayoutCodeDraft {
+                        page_id: draft_page,
+                        size_id: draft_size,
+                        html: None,
+                        css: Some(desegnos_core::CodeDraft {
+                            expected: "stale-base-does-not-match".into(),
+                            text: ".card { color: #112233; }".into(),
+                        }),
+                        js: None,
+                    }],
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(workspace.project().unwrap().revision, rev_before_stale_draft);
+        for forbidden in ["os error", "\\\\?\\", "rusqlite", "FromUtf8Error", "ZipError"] {
+            assert!(
+                !stale_draft_err.contains(forbidden),
+                "stale code draft error leaked {forbidden:?}: {stale_draft_err}"
+            );
+        }
+
+        let stripped = desegnos_storage::display_path(std::path::Path::new(r"\\?\C:\Users\demo\site.desegnos"));
+        assert!(!stripped.contains(r"\\?\"), "display_path must strip verbatim prefix: {stripped}");
+        let missing = directory.join("does-not-exist-350.desegnos");
+        let open_err = match workspace.open_path(&missing, false).unwrap_err() {
+            super::ProjectOpenError::Message(msg) => msg,
+            other => panic!("expected Message for missing file, got {other:?}"),
+        };
+        for forbidden in ["os error", "\\\\?\\", "rusqlite"] {
+            assert!(!open_err.contains(forbidden), "open_path error leaked {forbidden:?}: {open_err}");
+        }
+
+        for (name, bytes) in [
+            ("document.pdf", b"%PDF-1.7\n\x00\xff\xfe\xfd".as_slice()),
+            ("archive.zip", b"PK\x03\x04\x14\x00\xff\xfe".as_slice()),
+        ] {
+            let bin_path = directory.join(name);
+            std::fs::write(&bin_path, bytes).unwrap();
+            let bin_err = match workspace.open_path(&bin_path, false).unwrap_err() {
+                super::ProjectOpenError::Message(msg) => msg,
+                other => panic!("expected Message for binary {name}, got {other:?}"),
+            };
+            for forbidden in ["os error", "\\\\?\\", "rusqlite", "FromUtf8Error", "ZipError"] {
+                assert!(
+                    !bin_err.contains(forbidden),
+                    "binary open_path({name}) leaked {forbidden:?}: {bin_err}"
+                );
+            }
+        }
+
+        let missing_log_err = crate::request_log::get(&workspace.directory, Uuid::new_v4(), Uuid::new_v4())
+            .unwrap_err()
+            .to_string();
+        assert!(!missing_log_err.contains("os error"), "request_log::get leaked raw OS error: {missing_log_err}");
+
+        let proj_id = workspace.project().unwrap().id;
+        let owner_a = Uuid::new_v4();
+        let owner_b = Uuid::new_v4();
+        let req_id = Uuid::new_v4();
+        let detail = crate::request_log::RequestDetail {
+            project_id: proj_id,
+            owner: Some(owner_a),
+            request_id: req_id,
+            source: crate::request_log::RequestSource::Inline,
+            created_at: Some("2026-12-30T00:00:00Z".into()),
+            status: "done".into(),
+            summary: Some("Adjusted hero spacing".into()),
+            error: None,
+            conflicts: vec![],
+            proposed_layouts: vec![],
+            finish_reason: Some("stop".into()),
+            variation_count: Some(1),
+            variation_finish_reasons: vec![],
+            page_id: None,
+            size_id: None,
+            area_rect: None,
+            element_ids: vec![],
+            pointer_ids: vec![],
+            history: vec![],
+            changes: None,
+            generation_mode: Some(desegnos_core::GenerationMode::Global),
+        };
+        crate::request_log::save(&workspace.directory, &detail).unwrap();
+        let loaded = crate::request_log::get(&workspace.directory, proj_id, req_id).unwrap();
+        assert_eq!(loaded.summary.as_deref(), Some("Adjusted hero spacing"));
+        assert!(loaded.check_owner(owner_a).is_ok());
+        assert!(loaded.check_owner(owner_b).is_err());
+
+        let import_dir = directory.join("import-snap");
+        std::fs::create_dir_all(import_dir.join("assets")).unwrap();
+        let img_file = import_dir.join("assets").join("logo.png");
+        std::fs::write(&img_file, b"\x89PNG\r\n\x1a\n").unwrap();
+        let outside_file = directory.join("secret.png");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        let uri = crate::browser_capture::path_to_file_url(&img_file).expect("RFC 8089 file URI");
+        assert!(uri.starts_with("file:///"), "URI must start with file:///: {uri}");
+        assert!(!uri.contains(r"\\?\"), "URI must not contain Windows verbatim prefix: {uri}");
+
+        let mut inline = crate::inline_edit::InlineEditState::default();
+        inline.rebind_owner(proj_id, owner_a, owner_b, (owner_b, Some("Main".into())), None);
+
+        drop(workspace);
+        assert_eq!(
+            ProjectDatabase::open(&saved_path).unwrap().history().unwrap().versions.len(),
+            saved_versions_before
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn des366_refresh_recoveries_recovers_hot_journal_without_leaking_uuid() {
+        let directory = std::env::temp_dir().join(format!("desegnos-des366-{}", Uuid::new_v4()));
+        let untitled_dir = directory.join("untitled");
+        std::fs::create_dir_all(&untitled_dir).unwrap();
+        let mut proj = Project::new(
+            "Recovered Untitled".into(),
+            desegnos_core::Viewport { width: 1200, height: 800 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let project_id = proj.id;
+        let db_path = untitled_dir.join(format!("{project_id}.desegnos"));
+        let db = ProjectDatabase::create(&db_path, &proj, 1).unwrap();
+        proj.name = "Recovered After Crash".into();
+        proj.revision += 1;
+        db.autosave(&proj, 2).unwrap();
+        drop(db);
+
+        let journal_path = untitled_dir.join(format!("{project_id}.desegnos-journal"));
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let initial_pages = (db_bytes.len() / 4096) as u32;
+        let page1 = &db_bytes[0..4096];
+        let nonce: u32 = 0x1234_5678;
+        let mut cksum = nonce;
+        let mut offset = 4096usize - 200;
+        while offset > 0 {
+            cksum = cksum.wrapping_add(u32::from(page1[offset]));
+            offset = offset.saturating_sub(200);
+        }
+        let mut hot_journal = vec![0u8; 512 + 4 + 4096 + 4];
+        hot_journal[0..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        hot_journal[8..12].copy_from_slice(&1u32.to_be_bytes());
+        hot_journal[12..16].copy_from_slice(&nonce.to_be_bytes());
+        hot_journal[16..20].copy_from_slice(&initial_pages.to_be_bytes());
+        hot_journal[20..24].copy_from_slice(&512u32.to_be_bytes());
+        hot_journal[24..28].copy_from_slice(&4096u32.to_be_bytes());
+        hot_journal[512..516].copy_from_slice(&1u32.to_be_bytes());
+        hot_journal[516..516 + 4096].copy_from_slice(page1);
+        hot_journal[516 + 4096..516 + 4096 + 4].copy_from_slice(&cksum.to_be_bytes());
+        std::fs::write(&journal_path, &hot_journal).unwrap();
+        assert!(journal_path.exists());
+        super::write_session_pointer(&directory, project_id, &db_path, true, None).unwrap();
+
+        let corrupt_id = Uuid::new_v4();
+        let corrupt_path = untitled_dir.join(format!("{corrupt_id}.desegnos"));
+        std::fs::write(&corrupt_path, b"not a sqlite file").unwrap();
+        super::write_session_pointer(&directory, corrupt_id, &corrupt_path, true, None).unwrap();
+
+        let workspace = Workspace::from_directory(directory.clone(), false).unwrap();
+        let view = workspace.view();
+        assert!(
+            view.recoveries
+                .iter()
+                .any(|r| r.project_id == project_id && r.name == "Recovered After Crash"),
+            "hot-journal untitled recovery must appear in recoveries list"
+        );
+        assert!(!journal_path.exists(), "hot journal must be rolled back");
+        let err = view.recovery_error.as_deref().unwrap_or_default();
+        assert!(
+            !err.contains(&corrupt_id.to_string()),
+            "recovery_error must not leak raw internal project UUID: {err}"
+        );
+        assert!(
+            !err.contains("attempt to write a readonly database"),
+            "recovery_error must not leak raw SQLite error text: {err}"
+        );
+
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn des401_open_project_automatically_stamps_missing_data_d_hooks_and_populates_layers() {
+        let (directory, mut workspace, mut project) = file_open_fixture("des401-open-auto-hooks");
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        project.pages[0].sizes[0].replace_file_code(Some(
+            desegnos_core::PageCode {
+                html: concat!(
+                    "<!doctype html><html><body><div class=\"desegnos-viewport\"><main class=\"desegnos-page\">",
+                    "<section id=\"section-bells\" class=\"story-page-bells\">",
+                    "<div class=\"scene-hero-echo\" aria-hidden=\"true\"><img class=\"echo-logo\" src=\"assets/logo.svg\" alt=\"\"><div class=\"echo-tagline\">CREATIVITY UNBOUND</div></div>",
+                    "<div class=\"canvas-zoom-frame\" aria-hidden=\"true\"></div>",
+                    "</section>",
+                    "</main></div></body></html>"
+                )
+                .into(),
+                css: ".story-page-bells { position: relative; width: 1440px; height: 900px; }".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let path = directory.join("Unhooked Website.desegnos");
+        drop(ProjectDatabase::create(&path, &project, 1).unwrap());
+        let saved_disk_bytes = std::fs::read(&path).unwrap();
+
+        workspace.open_file_tab(&path, false).unwrap();
+        let view = workspace.view();
+        assert!(!view.dirty, "freshly opened project with auto-stamped hooks must not show dirty");
+        let opened = workspace.project().unwrap();
+        let layers = desegnos_core::editor_layout_elements(opened, &opened.pages[0], size_id);
+        fn count_all(nodes: &[desegnos_core::Element]) -> usize {
+            nodes.iter().map(|n| 1 + count_all(&n.children)).sum()
+        }
+        // section#section-bells + div.scene-hero-echo + img.echo-logo + div.echo-tagline + div.canvas-zoom-frame = 5 layers!
+        assert_eq!(
+            count_all(&layers),
+            5,
+            "opening project must auto-assign data-d so all 5 elements appear in Layers: {layers:#?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            saved_disk_bytes,
+            "open_file_tab must preserve on-disk bytes until explicit Save"
+        );
+        let _ = page_id;
+        drop(workspace);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1,5 +1,5 @@
 use crate::{Error, Result, validation::ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 
 pub const MAX_LAYER_LABEL_CHARS: usize = 80;
 pub const MAX_NAME_CHARS: usize = 120;
@@ -97,6 +97,145 @@ pub fn decode_image_data_uri(value: &str) -> Result<(&str, Vec<u8>)> {
         .map_err(|_| Error("An image contains invalid base64 data.".into()))?;
     ensure(!bytes.is_empty(), "An image must use canonical base64 data.")?;
     validate_image_bytes(mime, &bytes)?;
+    Ok((mime, bytes))
+}
+
+fn percent_decode_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0usize;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return Err(Error("An embedded image exceeds the import size limit.".into()));
+        }
+        if bytes[i] == b'%' {
+            let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            ) else {
+                return Err(Error(
+                    "An embedded SVG data URI contains invalid percent-encoding.".into(),
+                ));
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+pub fn is_valid_avif_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_len < 16 || box_len > bytes.len() {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if matches!(major, b"avif" | b"avis") {
+        return true;
+    }
+    let mut offset = 16usize;
+    while offset + 4 <= box_len {
+        if matches!(&bytes[offset..offset + 4], b"avif" | b"avis") {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+fn decode_forgiving_base64(payload: &str, max_decoded_bytes: usize) -> Result<Vec<u8>> {
+    let raw_bytes = if payload.contains('%') {
+        let decoded = percent_decode_bounded(payload, max_decoded_bytes.saturating_mul(2))?;
+        String::from_utf8(decoded)
+            .map_err(|_| Error("An image contains invalid base64 data.".into()))?
+    } else {
+        payload.to_owned()
+    };
+    let mut cleaned = String::with_capacity(raw_bytes.len());
+    for b in raw_bytes.bytes() {
+        if !b.is_ascii_whitespace() {
+            cleaned.push(char::from(b));
+        }
+    }
+    let mut pad_count = 0usize;
+    while cleaned.ends_with('=') {
+        cleaned.pop();
+        pad_count += 1;
+    }
+    ensure(
+        pad_count <= 2 && cleaned.len() % 4 != 1,
+        "An image contains invalid base64 data.",
+    )?;
+    ensure(
+        cleaned.len() <= max_decoded_bytes.saturating_mul(2),
+        "An embedded image exceeds the import size limit.",
+    )?;
+    STANDARD_NO_PAD
+        .decode(cleaned.as_bytes())
+        .map_err(|_| Error("An image contains invalid base64 data.".into()))
+}
+
+pub fn decode_imported_image_data_uri(value: &str) -> Result<(&'static str, Vec<u8>)> {
+    let trimmed = value.trim();
+    let rest = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        &trimmed[5..]
+    } else {
+        return Err(Error("An image must use an embedded data URI.".into()));
+    };
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| Error("An image data URI is missing its payload separator.".into()))?;
+    let mut parts = meta.split(';');
+    let raw_mime = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let mime: &'static str = match raw_mime.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "image/svg+xml" => "image/svg+xml",
+        "image/avif" => "image/avif",
+        _ => return Err(Error("Use a PNG, JPEG, WebP, GIF, AVIF or SVG image.".into())),
+    };
+    let mut is_base64 = false;
+    for param in parts {
+        let p = param.trim();
+        if p.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        }
+    }
+    let bytes = if is_base64 {
+        decode_forgiving_base64(payload, MAX_WEBSITE_FILE_BYTES)?
+    } else if mime == "image/svg+xml" {
+        percent_decode_bounded(payload, MAX_WEBSITE_FILE_BYTES)?
+    } else {
+        return Err(Error("An image must use an embedded base64 data URI.".into()));
+    };
+    ensure(
+        !bytes.is_empty() && bytes.len() <= MAX_WEBSITE_FILE_BYTES,
+        "An image must use non-empty data within the size limit.",
+    )?;
+    if mime == "image/avif" {
+        ensure(
+            is_valid_avif_bytes(&bytes),
+            "An image's contents do not match its media type.",
+        )?;
+    } else {
+        validate_image_bytes(mime, &bytes)?;
+    }
     Ok((mime, bytes))
 }
 

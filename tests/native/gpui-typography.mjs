@@ -1,4 +1,3 @@
-// Real Text Add modifier, browser paint and exact per-element history.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
@@ -16,7 +15,6 @@ export const typographyFixture={
   css:`html,body{margin:0;background:#172a44}main{position:absolute;left:180px;top:180px;width:600px}p{box-sizing:border-box;margin:0;width:520px;font:400 34px/1.2 Arial;color:#202020;padding:8px;white-space:pre-wrap}#body-copy{background:rgb(${yellow})${process.env.GPUI_TEST_TYPOGRAPHY_FIXED==="1"?";height:310px":""}${process.env.GPUI_TEST_TYPOGRAPHY_PADDED==="1"?";padding-bottom:48px":""}}#peer{background:rgb(${green});font-variant-numeric:oldstyle-nums}`,
   js:'/* typography fixture */'
  },
- // Identical layer hook in another independently owned artboard.
  phone:process.env.GPUI_TEST_TYPOGRAPHY_SIDEBAR==="1"
    ? {html:`<main><p data-d="${id}" data-d-kind="text">Phone unchanged</p></main>`,
       css:'body{background:#ffffdd}p{font:20px Arial;color:#333}',js:''}
@@ -55,7 +53,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
  const root=await read(),cssKey=Object.keys(root).find(k=>root[k].includes('#body-copy{background:'));
  assert.ok(cssKey);
  const add=async(label)=>{
-    // Add modifier beneath the Text extras, not the Layout/Appearance one.
     await click(center(await find('Add modifier',{after:'Text shadow'})));
     await delay(220);const choice=await find(label);console.log("Typography menu click",label,center(choice));await click(center(choice));await delay(450);await shot("typography-after-"+label.toLowerCase().replaceAll(" ","-"));
  };
@@ -71,8 +68,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
    const draftPeer=await visibleArtboard(green,{tolerance:3});
    await shot('typography-sidebar-draft');console.log('sidebar peer initial/draft',peerBefore,draftPeer);
    assert.ok(draftPeer.y<peerBefore.y-10,'Same-ID Desktop property draft must preview before commit');
-   // Restore the real copied original via the editor's paste route; a
-   // blind 180-character XTEST burst isn't a reliable typed-input oracle.
    await key('a',['Control']);await delay(120);await key('v',['Control']);await delay(1750);
    await key('a',['Control']);await key('c',['Control']);
    assert.equal(await clipboardText(),paragraph,'Restored focused draft');

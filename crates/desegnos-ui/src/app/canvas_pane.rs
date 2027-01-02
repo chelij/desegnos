@@ -6,9 +6,6 @@ use desegnos_core::{CanvasDocument, EditorCanvasCompiler};
 const HOST: &str = "/__editor_canvas__";
 const BRIDGE: &str = "/__editor_bridge__.js";
 const RESIZE_QUIET: Duration = Duration::from_millis(72);
-// Known model-only hits can start a drag promptly. Authored geometry may not
-// match the model, so leave enough time for busy renderers (even under loaded
-// software-GL / parallel test runs) to answer through the live DOM.
 const DRAG_PICK_WAIT: Duration = Duration::from_millis(40);
 const CLICK_PICK_WAIT: Duration = Duration::from_millis(520);
 const STALE_CLICK_PICK_WAIT: Duration = Duration::from_millis(1500);
@@ -34,17 +31,12 @@ impl DocumentKey {
         (self.project, self.page, self.size)
     }
 
-    /// An old layout frame may be given the current project's content stamp
-    /// only when both document keys describe that same project snapshot.
     fn same_scene_revision(self, other: Self) -> bool {
         self.project == other.project && self.revision == other.revision && self.preview == other.preview
             && self.play_session==other.play_session
     }
 }
 
-/// Decides `(new_scene, should_compile)` for `update_cef_canvas`.
-/// Must NOT re-trigger `new_scene` or wipe `reply` once `requested == Some(key)`
-/// while `pane.doc.key` is still on the previous project awaiting `reload_warm`.
 fn cef_scene_compile_decision(
     requested: Option<DocumentKey>,
     pane_key: Option<DocumentKey>,
@@ -83,7 +75,7 @@ struct Layout {
     world: Rect,
     viewport: Viewport,
     scale: f64,
-    offset: [u32; 2], // Chromium view origin, in CSS pixels after scaling.
+    offset: [u32; 2],
     full: bool,
 }
 
@@ -135,8 +127,6 @@ impl Layout {
         }
         let crop =
             |scale, overscan| Self::slice(world, visible, aperture, dpr, scale, zoom, overscan);
-        // Spend the pixel budget on the visible area first. Only lower the
-        // raster scale if the visible area alone cannot fit a single surface.
         let scale = largest_fit(zoom, |scale| crop(scale, 0.).within(MAX_OSR_PIXELS))
             .expect("a one-DIP crop fits");
         let overscan =
@@ -244,8 +234,6 @@ impl Layout {
     }
 }
 
-// Preserve the requested scale exactly whenever it fits. The boundary is
-// quantized to Chromium DIPs, so verify actual rounded pixel dimensions.
 fn largest_fit(max: f64, fits: impl Fn(f64) -> bool) -> Option<f64> {
     if fits(max) {
         return Some(max);
@@ -332,8 +320,6 @@ fn store_display_frame(
                 && visible.layout.density() > frame.layout.density()
         })
     {
-        // Keep the sharp texture in front, including on subsequent paints
-        // from this warmup generation before CEF returns to the crop.
         return [overview.replace(frame), None];
     }
 
@@ -494,6 +480,8 @@ struct HitReply {
     #[serde(default)]
     passive: bool,
     #[serde(default)]
+    unhooked: Option<Vec<usize>>,
+    #[serde(default)]
     bounds: BTreeMap<String, [f64; 4]>,
     revision: Option<u64>,
 }
@@ -524,9 +512,6 @@ struct BoundsReply {
     size_id: Option<String>,
 }
 
-// A full bounds packet can still omit layers after its 2,048-box budget.
-// Only explicit painted or hidden/invisible receipts describe visibility;
-// absent IDs must fall back to source eligibility rather than become hidden.
 fn scroll_paint_receipts(reply: &BoundsReply) -> BTreeMap<Uuid,bool> {
     let mut measured = BTreeMap::new();
     for (raw, rect) in &reply.bounds {
@@ -534,7 +519,6 @@ fn scroll_paint_receipts(reply: &BoundsReply) -> BTreeMap<Uuid,bool> {
             measured.insert(id, rect.iter().all(|v|v.is_finite()) && rect[2]>0. && rect[3]>0.);
         }
     }
-    // The JS measures visibility before it skips animated geometry.
     for raw in &reply.animated_geometry {
         if let Ok(id)=Uuid::parse_str(raw) { measured.insert(id,true); }
     }
@@ -827,6 +811,10 @@ struct InspectedStyle {
     layout_writing_mode: String,
     background_color: String,
     background_image: String,
+    #[serde(default)]
+    background_clip: String,
+    #[serde(default)]
+    webkit_text_fill_color: String,
     color: String,
     font_family: String,
     font_size: String,
@@ -839,6 +827,24 @@ struct InspectedStyle {
     border_top_style: String,
     border_top_width: String,
     border_top_color: String,
+    #[serde(default)]
+    border_right_style: String,
+    #[serde(default)]
+    border_right_width: String,
+    #[serde(default)]
+    border_right_color: String,
+    #[serde(default)]
+    border_bottom_style: String,
+    #[serde(default)]
+    border_bottom_width: String,
+    #[serde(default)]
+    border_bottom_color: String,
+    #[serde(default)]
+    border_left_style: String,
+    #[serde(default)]
+    border_left_width: String,
+    #[serde(default)]
+    border_left_color: String,
     #[serde(default)]
     border_radius: String,
     border_top_left_radius: String,
@@ -877,9 +883,6 @@ impl InspectedStyle {
                 map.insert(format!("--desegnos-inspected-colour-{id}"),value.clone());
             }
         }
-        // Layout fields belong to the tagged element, not an inner visual
-        // control chosen for paint inspection. Reserved keys are read-only
-        // measured metadata and never committed to the document.
         for (key, value) in [
             ("display", &self.layout_display), ("parent-display", &self.layout_parent_display),
             ("parent-id", &self.layout_parent_id), ("stack-pin", &self.layout_stack_pin),
@@ -907,10 +910,20 @@ impl InspectedStyle {
             || self.background_color.eq_ignore_ascii_case("transparent");
         if !bg_transparent && !self.background_color.is_empty() {
             map.insert("background-color".into(), self.background_color.clone());
-        } else if self.background_image != "none" && !self.background_image.is_empty() {
-            map.insert("background".into(), self.background_image.clone());
         } else {
             map.insert("background-color".into(), "transparent".into());
+        }
+        if self.background_image != "none" && !self.background_image.is_empty() {
+            map.insert("background-image".into(), self.background_image.clone());
+        }
+        if !self.background_clip.is_empty() {
+            map.insert("background-clip".into(), self.background_clip.clone());
+        }
+        if !self.webkit_text_fill_color.is_empty() {
+            map.insert(
+                "-webkit-text-fill-color".into(),
+                self.webkit_text_fill_color.clone(),
+            );
         }
         if !self.color.is_empty() {
             map.insert("color".into(), self.color.clone());
@@ -939,14 +952,58 @@ impl InspectedStyle {
         if !self.text_decoration_line.is_empty() {
             map.insert("text-decoration".into(), self.text_decoration_line.clone());
         }
-        if self.border_top_style == "none" || self.border_top_width == "0px" {
+        let has_other_sides = !self.border_right_style.is_empty()
+            || !self.border_bottom_style.is_empty()
+            || !self.border_left_style.is_empty();
+        let all_sides: [(&str, &str, &str, &str); 4] = [
+            ("top", &self.border_top_style, &self.border_top_width, &self.border_top_color),
+            ("right", &self.border_right_style, &self.border_right_width, &self.border_right_color),
+            ("bottom", &self.border_bottom_style, &self.border_bottom_width, &self.border_bottom_color),
+            ("left", &self.border_left_style, &self.border_left_width, &self.border_left_color),
+        ];
+        for (side, style, width, color) in all_sides {
+            if !style.is_empty() {
+                map.insert(format!("border-{side}-style"), style.to_owned());
+            }
+            if !width.is_empty() {
+                map.insert(format!("border-{side}-width"), width.to_owned());
+            }
+            if !color.is_empty() {
+                map.insert(format!("border-{side}-color"), color.to_owned());
+            }
+        }
+        let side_is_active = |style: &str, width: &str| {
+            !style.is_empty()
+                && !matches!(style, "none" | "hidden")
+                && width
+                    .trim()
+                    .trim_end_matches("px")
+                    .parse::<f64>()
+                    .is_ok_and(|w| w > 0.0)
+        };
+        let active_sides: Vec<(&str, &str, &str)> = if has_other_sides {
+            all_sides
+                .into_iter()
+                .filter(|(_, style, width, _)| side_is_active(style, width))
+                .map(|(_, style, width, color)| (style, width, color))
+                .collect()
+        } else if side_is_active(&self.border_top_style, &self.border_top_width) {
+            vec![(&self.border_top_style, &self.border_top_width, &self.border_top_color)]
+        } else {
+            Vec::new()
+        };
+        if active_sides.is_empty() {
             map.insert("border".into(), "none".into());
         } else {
-            if !self.border_top_width.is_empty() {
-                map.insert("border-width".into(), self.border_top_width.clone());
+            let (first_style, first_width, first_color) = active_sides[0];
+            if active_sides.iter().all(|(s, _, _)| *s == first_style) && !first_style.is_empty() {
+                map.insert("border-style".into(), first_style.to_owned());
             }
-            if !self.border_top_color.is_empty() {
-                map.insert("border-color".into(), self.border_top_color.clone());
+            if active_sides.iter().all(|(_, w, _)| *w == first_width) && !first_width.is_empty() {
+                map.insert("border-width".into(), first_width.to_owned());
+            }
+            if active_sides.iter().all(|(_, _, c)| *c == first_color) && !first_color.is_empty() {
+                map.insert("border-color".into(), first_color.to_owned());
             }
         }
         if !self.border_radius.is_empty() {
@@ -1013,10 +1070,11 @@ struct InspectedScope {
     ids: Vec<Uuid>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InspectedStyles {
     scope: Option<InspectedScope>,
     request: u64,
+    version: u64,
     styles: BTreeMap<Uuid, BTreeMap<String, String>>,
     containers: BTreeMap<Uuid, desegnos_core::BrowserLayerContainers>,
 }
@@ -1027,6 +1085,7 @@ impl InspectedStyles {
         self.styles.clear();
         self.containers.clear();
         self.request = self.request.wrapping_add(1);
+        self.version = self.version.wrapping_add(1);
     }
 
     fn has_state(&self) -> bool {
@@ -1040,6 +1099,7 @@ impl InspectedStyles {
         self.styles.clear();
         self.containers.clear();
         self.request = self.request.wrapping_add(1);
+        self.version = self.version.wrapping_add(1);
         self.scope = Some(scope);
         Some(self.request)
     }
@@ -1076,6 +1136,7 @@ impl InspectedStyles {
                 }
             }
         }
+        self.version = self.version.wrapping_add(1);
         true
     }
 
@@ -1110,8 +1171,6 @@ fn browser_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> 
     let edge = |v: f64| ((origin + v * zoom) * scale).round();
     let first = edge(start);
     let last = edge(start + extent);
-    // GPUI floors the origin and ceils the size after converting back to
-    // device pixels. Tiny interior offsets only protect those two roundings.
     (last > first).then(|| {
         (
             ((first + 0.125) / scale) as f32,
@@ -1358,19 +1417,14 @@ fn sample_browser_frame_hex(frame: &BrowserImage, x: f64, y: f64) -> Option<Stri
         from_patch.or_else(|| sample_bgra(&frame.image, frame.crop, x, y))
     };
     let [b, g, r, a] = sample?;
-    match a {
-        0 => None,
-        255 => Some(bgra_hex([b, g, r, a])),
-        _ => {
-            let channel = |c| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
-            Some(bgra_hex([channel(b), channel(g), channel(r), a]))
-        }
+    if a == 0 {
+        None
+    } else {
+        Some(bgra_hex([b, g, r, a]))
     }
 }
 
 fn sample_browser_hex(frames: [Option<BrowserImage>; 2], x: f64, y: f64) -> Option<String> {
-    // Sample in reverse paint order: the high-density crop sits above the
-    // overview, and neither contributes pixels outside the artboard clip.
     frames
         .into_iter()
         .rev()
@@ -1434,9 +1488,6 @@ struct OverviewCaptureJob {
     cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A released direct click on an inactive artboard. The InputRouter owned
-/// its pointer gesture; only the asynchronous, revision-fenced DOM result
-/// remains. Never infer a leaf from fallback geometry of another layout.
 #[derive(Clone)]
 pub(super) struct DeepLayoutPick {
     pub(super) generation: Uuid,
@@ -1450,9 +1501,6 @@ pub(super) struct DeepLayoutPick {
     pub(super) previous: Vec<(Uuid,Uuid,Uuid)>,
 }
 
-/// A real outside click while a rich draft is still owned by its CEF
-/// document. Do not activate a different layout/worker until the old
-/// document has acknowledged its commit. Capture release/motion meanwhile.
 struct PendingInlineExit {
     generation:Uuid,
     project:Uuid,
@@ -1484,6 +1532,8 @@ pub(super) struct CefCanvas {
     doc_generation: u64,
     resize_timer: Option<Uuid>,
     inspected: InspectedStyles,
+    property_preview_inspection: Option<(DocumentKey, InspectedStyles)>,
+    last_committed_inspection: Option<(DocumentKey, InspectedStyles)>,
     live_rects: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, Rect>>,
     live_unrotated_sizes: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, (f64, f64)>>,
     live_quads: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, super::scene_quad::SceneQuad>>,
@@ -1492,7 +1542,6 @@ pub(super) struct CefCanvas {
     last_known_live_rects: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, Rect>>,
     hidden_in_dom: BTreeMap<(Uuid, Uuid), std::collections::BTreeSet<Uuid>>,
     invisible_in_dom: BTreeMap<(Uuid, Uuid), std::collections::BTreeSet<Uuid>>,
-    // Whole-document visibility packet, not the smaller click-pick bounds reply.
     scroll_paint_snapshot: Option<(DocumentKey, u64, BTreeMap<Uuid,bool>)>,
     animated_geometry: BTreeMap<(Uuid, Uuid), std::collections::BTreeSet<Uuid>>,
     projected_revision: Option<(Uuid, u64)>,
@@ -1510,17 +1559,12 @@ impl CefCanvas {
 
 fn script_html(html:&str,play:Option<(&[Uuid],Option<&PlayMutation>,&str)>)->Vec<u8>{
     let config=play.map(|(sources,mutation,receipt)|json!({"sources":sources,"mutation":mutation,"receipt":receipt})).unwrap_or(Value::Null);
-    // Generated swaps can carry author text. Never embed an unescaped HTML
-    // closing script token into the initial browser-only configuration.
     let config=config.to_string().replace('<',"\\u003c");
     let tag = format!(
         "<script>window.__desegnosCanvasPlay={};document.currentScript.remove();</script><script src=\"{}{BRIDGE}\"></script>",
         config,
         CanvasDocument::ORIGIN
     );
-    // Inside `<iframe sandbox="allow-scripts">` (opaque origin), external `<link rel="stylesheet">`
-    // tags need `crossorigin="anonymous"` so Blink permits CSSOM `sheet.cssRules` reads (used by
-    // Play `Show` cascade resolution) against the `Access-Control-Allow-Origin: *` worker mount.
     let patched = html
         .replace(
             "<link rel=\"stylesheet\" href=",
@@ -1530,7 +1574,6 @@ fn script_html(html:&str,play:Option<(&[Uuid],Option<&PlayMutation>,&str)>)->Vec
             "<link rel='stylesheet' href=",
             "<link rel='stylesheet' crossorigin='anonymous' href=",
         );
-    // Preserve standards mode and place the editor hooks before page scripts.
     let insertion = if patched
         .trim_start()
         .to_ascii_lowercase()
@@ -1770,9 +1813,6 @@ impl Pane {
             let sent_draft = self.overlay.as_mut().is_some_and(|overlay| {
                 !std::mem::take(&mut overlay.draft).is_empty()
             });
-            // The wrapper and iframe receive messages asynchronously. A
-            // committed document (including Undo/Redo) must explicitly
-            // clear the iframe draft even if the wrapper cache is empty.
             let clear_draft = sent_draft || !dragging;
             let css = if css_changed { json!(&next.doc.css) } else { Value::Null };
             let backdrop = json!(background_changed.then(|| canvas_background(background)));
@@ -1802,7 +1842,7 @@ impl Pane {
         self.clear_pointer();
         if self.doc.key.playing() {
             for (_,key) in std::mem::take(&mut self.play_keys) {
-                send_cef_key(&self.worker,&key,true);
+                send_cef_key(&self.worker,&key,true,false);
             }
             self.worker.send(json!({"cmd":"focus","focused":false}));
         }
@@ -1886,7 +1926,12 @@ impl Pane {
     }
 }
 
-pub(super) fn send_cef_key(worker: &canvas_worker::Worker, key: &Keystroke, up: bool) {
+pub(super) fn send_cef_key(
+    worker: &canvas_worker::Worker,
+    key: &Keystroke,
+    up: bool,
+    capslock: bool,
+) {
     let code = match key.key.as_str() {
         "backspace" => 8,
         "tab" => 9,
@@ -1956,7 +2001,7 @@ pub(super) fn send_cef_key(worker: &canvas_worker::Worker, key: &Keystroke, up: 
             0
         }
     };
-    let modifiers = cef_modifiers(key.modifiers);
+    let modifiers = cef_modifiers_with_capslock(key.modifiers, capslock);
     let char_code = if matches!(code, 9 | 13 | 32) { code } else { 0 };
     worker.send(json!({
         "cmd": "key",
@@ -1969,7 +2014,11 @@ pub(super) fn send_cef_key(worker: &canvas_worker::Worker, key: &Keystroke, up: 
     if !up {
         if let Some(text) = &key.key_char {
             if !(key.modifiers.control || key.modifiers.platform || key.modifiers.alt) {
-                for character in text.encode_utf16() {
+                #[cfg(target_os = "windows")]
+                let adjusted = apply_cef_key_char_capslock(text, key.modifiers.shift, capslock);
+                #[cfg(not(target_os = "windows"))]
+                let adjusted = text.as_str();
+                for character in adjusted.encode_utf16() {
                     worker.send(json!({
                         "cmd": "key",
                         "kind": "char",
@@ -1993,8 +2042,38 @@ pub(super) fn send_cef_key(worker: &canvas_worker::Worker, key: &Keystroke, up: 
     }
 }
 
+fn apply_cef_key_char_capslock(text: &str, shift: bool, capslock: bool) -> String {
+    if !capslock {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            if shift {
+                if ch.is_uppercase() {
+                    out.extend(ch.to_lowercase());
+                } else {
+                    out.push(ch);
+                }
+            } else if ch.is_lowercase() {
+                out.extend(ch.to_uppercase());
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn cef_modifiers(m: Modifiers) -> u32 {
-    (u32::from(m.shift) << 1)
+    cef_modifiers_with_capslock(m, false)
+}
+
+fn cef_modifiers_with_capslock(m: Modifiers, capslock: bool) -> u32 {
+    u32::from(capslock)
+        | (u32::from(m.shift) << 1)
         | (u32::from(m.control) << 2)
         | (u32::from(m.alt) << 3)
         | (u32::from(m.platform) << 7)
@@ -2012,6 +2091,10 @@ impl CefCanvas {
             || self.requested.is_some()
             || self.compile.is_some()
             || self.reply.is_some()
+    }
+
+    pub(super) fn inspected_version(&self) -> u64 {
+        self.inspected.version
     }
 
     pub(super) fn inspected_style(
@@ -2033,8 +2116,47 @@ impl CefCanvas {
             .get(pane.session, self.doc_generation, artboard, pane.doc.key.revision, id)
     }
 
-    /// The actual materialized stylesheet for a current, measured artboard.
-    /// Used when detaching a project token without losing a scoped CSS value.
+    pub(super) fn capture_property_preview_inspection(&mut self, project: Uuid, revision: u64) {
+        self.property_preview_inspection = self.pane.as_ref().and_then(|pane| {
+            let key = pane.doc.key;
+            if key.project != project || key.revision != revision || key.preview != 0 || key.playing() {
+                return None;
+            }
+            let scope = self.inspected.scope.as_ref()?;
+            let id = *scope.ids.first()?;
+            self.inspected_style(pane.artboard, id)?;
+            Some((key, self.inspected.clone()))
+        });
+    }
+
+    fn property_preview_readback(
+        &self, project: Uuid, revision: u64, artboard: Artboard, id: Uuid,
+    ) -> Option<&InspectedStyles> {
+        let (key, readback) = self.property_preview_inspection.as_ref()?;
+        if key.project != project || key.revision != revision || (key.page, key.size) != artboard {
+            return None;
+        }
+        readback.styles.contains_key(&id).then_some(readback)
+    }
+
+    fn committed_presentation_readback(
+        &self, project: Uuid, artboard: Artboard, id: Uuid,
+    ) -> Option<&InspectedStyles> {
+        let (key, readback) = self.last_committed_inspection.as_ref()?;
+        if key.project != project
+            || (key.page, key.size) != artboard
+            || key.preview != 0
+            || key.playing()
+        {
+            return None;
+        }
+        let pane = self.pane.as_ref()?;
+        if pane.doc.key.project != project || pane.artboard != artboard {
+            return None;
+        }
+        readback.styles.contains_key(&id).then_some(readback)
+    }
+
     pub(super) fn inspected_document(
         &self, artboard: Artboard, id: Uuid, revision: u64,
     ) -> Option<&CanvasDocument> {
@@ -2069,6 +2191,17 @@ impl CefCanvas {
         id: Uuid,
     ) -> Option<super::scene_quad::SceneQuad> {
         self.live_quads.get(&key)?.get(&id).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_live_quad_for_test(
+        &mut self,
+        key: (Uuid, Uuid),
+        id: Uuid,
+        quad: super::scene_quad::SceneQuad,
+    ) {
+        self.live_rects.entry(key).or_default().insert(id, quad.aabb());
+        self.live_quads.entry(key).or_default().insert(id, quad);
     }
 
     fn update_animated_geometry(known: &mut BTreeMap<(Uuid, Uuid), std::collections::BTreeSet<Uuid>>, key: (Uuid, Uuid), raw: &[String]) -> bool {
@@ -2151,8 +2284,6 @@ impl CefCanvas {
             .is_some_and(|ids| ids.contains(&id))
     }
 
-    /// Only use a full Blink visibility packet from this exact document
-    /// generation. A stale/optimistic geometry projection is not eligibility.
     pub(super) fn scroll_painted_now(
         &self, project: Uuid, key: Artboard, revision: u64, id: Uuid,
     ) -> Option<bool> {
@@ -2167,9 +2298,6 @@ impl CefCanvas {
         painted.get(&id).copied()
     }
 
-    /// Shift or resize cached CEF live rects to match an optimistically
-    /// committed geometry preview so the selection outline stays at the
-    /// dropped position/size until CEF posts fresh DOM bounds.
     pub(super) fn project_live_rects(&mut self, before: &Project, after: &Project) {
         fn collect(
             elements: &[Element],
@@ -2189,15 +2317,9 @@ impl CefCanvas {
                 continue;
             };
             if let Some(index) = after_size.document_source().and_then(|code| code.layer_index().ok()) {
-                // Browser-owned geometry has no model rect to diff. Retain
-                // the last real paint for surviving hooks until the fresh
-                // document reports bounds; never replace it with zeros.
                 rects.retain(|id, _| index.get(*id).is_some());
                 if let Some(quads) = self.live_quads.get_mut(&(page_id, size_id)) {
                     quads.retain(|id, _| index.get(*id).is_some());
-                    // CSS/HTML changes can alter positioning or real parents.
-                    // A fresh coherent browser packet will reclassify them;
-                    // speculative bounds remain usable for ordinary geometry.
                     if before_size.document_source() != after_size.document_source() {
                         for quad in quads.values_mut() { quad.free_sibling_group = None; }
                     }
@@ -2267,9 +2389,34 @@ impl CefCanvas {
         self.projected_revision = Some((after.id, after.revision));
     }
 
-    /// Keep the last document draft's measured geometry on release, without
-    /// manufacturing an Element tree. Native adoption and the next CEF paint
-    /// are asynchronous; a selected group must keep all its descendant bounds.
+    pub(super) fn mark_projected_revision(&mut self, project_id: Uuid, revision: u64) {
+        self.projected_revision = Some((project_id, revision));
+    }
+
+    pub(super) fn seed_copied_live_quads(
+        &mut self,
+        artboard: (Uuid, Uuid),
+        origins: &[(Uuid, super::scene_quad::SceneQuad)],
+        (dx, dy): (f64, f64),
+        new_containing_origin: Option<(f64, f64)>,
+    ) {
+        let quads = self.live_quads.entry(artboard).or_default();
+        let rects = self.live_rects.entry(artboard).or_default();
+        let remembered = self.last_known_live_rects.entry(artboard).or_default();
+        let sizes = self.live_unrotated_sizes.entry(artboard).or_default();
+        for &(copy_id, source_quad) in origins {
+            let mut moved = source_quad.translated(dx, dy);
+            if let Some(origin) = new_containing_origin {
+                moved.containing_origin = Some(origin);
+            }
+            let aabb = moved.aabb();
+            quads.insert(copy_id, moved);
+            rects.insert(copy_id, aabb);
+            remembered.insert(copy_id, aabb);
+            sizes.insert(copy_id, moved.local_size);
+        }
+    }
+
     pub(super) fn project_document_placements(
         &mut self,
         artboard: (Uuid, Uuid),
@@ -2296,7 +2443,7 @@ impl CefCanvas {
             rects.insert(placement.id, after.aabb());
             remembered.insert(placement.id, after.aabb());
             sizes.insert(placement.id, after.local_size);
-            if resized { continue; } // Child reflow will come from Chromium.
+            if resized { continue; }
             let dx = after.matrix[4] - before.matrix[4];
             let dy = after.matrix[5] - before.matrix[5];
             let mut queue = index.get(placement.id).map_or_else(Vec::new, |layer| layer.children.clone());
@@ -2316,16 +2463,8 @@ impl CefCanvas {
         }
     }
 
-    /// Synchronize cached CEF live rects when the authoritative project changes
-    /// (Undo/Redo, Nudge, Properties, Align, Code/AI edits), without double-shifting
-    /// edits already projected optimistically by `commit_canvas_gesture`.
     pub(super) fn sync_live_rects_for_transition(&mut self, before: &Project, after: &Project) {
-        // Unlike visible projected quads, hidden parent bases cannot be
-        // projected across source edits without a fresh DOM measurement.
         self.hidden_parent_bases.clear();
-        // The running-animation omission is a browser fact, not projected
-        // geometry. Keep it through Save and unrelated same-document edits;
-        // the next scoped packet (or a reload) replaces/clears it.
         if before.id != after.id {
             self.live_rects.clear();
             self.live_unrotated_sizes.clear();
@@ -2391,6 +2530,8 @@ impl CefCanvas {
         self.failed = None;
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.inspected.clear();
+        self.property_preview_inspection = None;
+        self.last_committed_inspection = None;
         self.live_rects.clear();
         self.live_unrotated_sizes.clear();
         self.live_quads.clear();
@@ -2441,7 +2582,12 @@ impl CefCanvas {
             pane.loaded
                 && pane.visible
                 && drag.item.is_none()
-                && !drag.modifiers.alt
+                && (!drag.modifiers.alt
+                    || (drag.resize.is_none()
+                        && matches!(
+                            drag.document_copy.as_deref(),
+                            Some(DocumentDragCopy::Prepared { .. })
+                        )))
                 && !drag.origins.is_empty()
                 && drag.references.is_empty()
                 && drag
@@ -2690,9 +2836,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Uuid, Uuid)> {
+        #[cfg(test)]
+        if self.backend.is_mock() {
+            return None;
+        }
         let binary = canvas_worker::executable()?;
-        // The released geometry preview moves the native selection immediately.
-        // Keep CEF on the drag overlay until the backend confirms the edit.
         let project = if self.released_geometry_preview.is_some() {
             self.session.project()
         } else {
@@ -2790,6 +2938,7 @@ impl AppView {
             self.cef_canvas.failed = None;
             self.cef_canvas.doc_generation = self.cef_canvas.doc_generation.wrapping_add(1);
             self.cef_canvas.inspected.clear();
+            self.cef_canvas.last_committed_inspection = None;
             self.cef_canvas.clear_cached_overviews(window);
             if let Some(pane) = self.cef_canvas.pane.as_mut() {
                 pane.visible = false;
@@ -2882,9 +3031,6 @@ impl AppView {
                     || reply.path != pane.doc.path
                     || (pane.loaded && pane.image.is_none())
                 {
-                    // A cross-layout edit can make the departing frame
-                    // obsolete before the active layout changes. Never bless
-                    // those old pixels with the new project's content stamp.
                     if pane.doc.key.same_scene_revision(reply.key) && pane.artboard != artboard
                         && pane.overlay.is_none()
                     {
@@ -2943,8 +3089,6 @@ impl AppView {
             pane.artboard = artboard;
             pane.artwork_world = world;
             pane.visible_world = visible;
-            // Moving the artboard moves its whole set of textures without
-            // asking Chromium to produce another frame.
             for frame in [&mut pane.image, &mut pane.overview].into_iter().flatten() {
                 if frame.matches(artboard, world) {
                     frame.relocate(world);
@@ -3014,9 +3158,10 @@ impl AppView {
             }
             let has_artwork = artwork.is_some();
             if let Some(overlay) = requested_overlay {
-                let awaiting_patch = state.compile.is_some() && pane.doc.key != key;
-                // The native edit and the document compilation finish separately.
-                // Releasing the mouse must not clear the overlay between them.
+                let awaiting_patch = (state.compile.is_some()
+                    || state.requested != Some(key)
+                    || state.reply.is_some())
+                    && pane.doc.key != key;
                 let hold = !dragging
                     && overlay.draft.is_empty()
                     && (committing || awaiting_patch)
@@ -3040,8 +3185,6 @@ impl AppView {
             return None;
         }
         let reply = reply?;
-        // Always capture a full frame before switching to a slice, including
-        // when opening into a restored high zoom.
         let layout = target_layout
             .filter(|layout| layout.full)
             .unwrap_or_else(|| Layout::overview(world, dpr, zoom));
@@ -3154,14 +3297,10 @@ impl AppView {
         self.code.clear_dom();
         self.code.dom_scope = Some(scope);
         if !selectors.is_empty() {
-            // The values are JSON string literals, never executable page code.
             pane.worker.script(format!("window.highlightSelector({},{})", self.code.request, json!(selectors)));
         }
     }
 
-    /// Send swatch motion to a ready canvas before GPUI lays out the
-    /// Properties dock. The regular render path uses the same overlay state,
-    /// so it cannot enqueue an identical update or resurrect a cleared tint.
     pub(super) fn sync_tint_preview_now(&mut self) -> bool {
         if self.display_project.is_some() || self.cef_canvas.compile.is_some()
             || self.preview_open() || self.play.is_some() || self.width_preview.is_some()
@@ -3188,6 +3327,62 @@ impl AppView {
         } else {
             false
         }
+    }
+
+    pub(super) fn inspector_style(&self, artboard: Artboard, id: Uuid) -> Option<&BTreeMap<String, String>> {
+        let project = self.session.project();
+        if self.fields.presenting_properties && self.width_preview.is_none() && self.play.is_none() {
+            if self.display_project.is_some() {
+                return self.cef_canvas.property_preview_readback(project.id, project.revision, artboard, id)?.styles.get(&id);
+            }
+            if self.cef_canvas.inspected_document(artboard, id, project.revision).is_some()
+                && let Some(live) = self.cef_canvas.inspected_style(artboard, id)
+            {
+                return Some(live);
+            }
+            return self.cef_canvas.committed_presentation_readback(project.id, artboard, id)?.styles.get(&id);
+        }
+        self.cef_canvas.inspected_document(artboard, id, project.revision)?;
+        self.cef_canvas.inspected_style(artboard, id)
+    }
+
+    pub(super) fn inspector_containers(&self, artboard: Artboard, id: Uuid) -> Option<&desegnos_core::BrowserLayerContainers> {
+        let project = self.session.project();
+        if self.fields.presenting_properties && self.width_preview.is_none() && self.play.is_none() {
+            if self.display_project.is_some() {
+                return self.cef_canvas.property_preview_readback(project.id, project.revision, artboard, id)?.containers.get(&id);
+            }
+            if let Some(live) = self.cef_canvas.inspected_containers(artboard, id, project.revision) {
+                return Some(live);
+            }
+            return self.cef_canvas.committed_presentation_readback(project.id, artboard, id)?.containers.get(&id);
+        }
+        self.cef_canvas.inspected_containers(artboard, id, project.revision)
+    }
+
+    pub(super) fn inspector_stack_flow(
+        &self,
+        artboard: Artboard,
+        id: Uuid,
+    ) -> Option<&desegnos_core::StackFlow> {
+        let project = self.session.project();
+        if let Some(live) = self.cef_canvas.stack_flow(artboard, id, project.revision) {
+            return Some(live);
+        }
+        if self.fields.presenting_properties
+            && self.width_preview.is_none()
+            && self.play.is_none()
+            && self.cef_canvas.pane.as_ref().is_some_and(|pane| {
+                pane.doc.key.project == project.id && pane.artboard == artboard
+            })
+        {
+            return self
+                .cef_canvas
+                .stack_flows
+                .get(&artboard)
+                .and_then(|(_, flows)| flows.get(&id));
+        }
+        None
     }
 
     pub(super) fn sync_cef_inspected_styles(&mut self, artwork: Option<(Uuid, Uuid)>) {
@@ -3333,7 +3528,6 @@ impl AppView {
                                     .strip_prefix(&pane.nonce)
                                     .is_some_and(|s| s.starts_with(":ready:"))))
                     {
-                        // Ignore stale ready/reload IPC from a superseded patchCanvas reload.
                     } else if message.contains("\"playInput\"")
                         && let Ok(reply)=serde_json::from_str::<PlayInputReply>(&message)
                         && reply.token==pane.nonce && pane.doc.key.playing()
@@ -3381,6 +3575,10 @@ impl AppView {
                             reply,
                         )
                     {
+                        if pane.doc.key.preview == 0 && !pane.doc.key.playing() {
+                            self.cef_canvas.last_committed_inspection =
+                                Some((pane.doc.key, self.cef_canvas.inspected.clone()));
+                        }
                         changed = true;
                         measured_style_changed |= !self.cef_canvas.inspected.containers.is_empty();
                     } else if message.len() <= canvas_worker::MAX_IPC_BYTES
@@ -3422,10 +3620,8 @@ impl AppView {
                             .is_some_and(|s|s.loading && s.request == Some(reply.request) && s.artboard == pane.artboard) {
                             stack_hit = Some((reply.request,pane.artboard,reply.revision,reply.ids));
                         } else if let Some(pick) = pane.pick.as_mut().filter(|pick| pick.request == reply.request) {
-                            // A held resize preview can already be on screen
-                            // while Chromium still has the old DOM.
                             if pick.accept_reply_revision(reply.revision) {
-                                hit = Some((reply.ids, reply.passive));
+                                hit = Some((reply.ids, reply.passive, reply.unhooked));
                             } else if std::env::var_os("DESEGNOS_FRAME_TIMING").is_some() {
                                 eprintln!("desegnos-cef-pick-stale {} wanted={} actual={:?}",
                                     reply.request, pick.expected_revision, reply.revision);
@@ -3665,8 +3861,8 @@ impl AppView {
             self.finish_layer_stack(request,artboard,revision,ids,cx);
             changed = true;
         }
-        if let Some((ids, passive)) = hit {
-            self.finish_cef_pick(Some((ids, passive)), window, cx);
+        if let Some((ids, passive, unhooked)) = hit {
+            self.finish_cef_pick(Some((ids, passive, unhooked)), window, cx);
         }
         for (session,artboard,ids,href) in play_events {
             if self.play.as_ref().is_some_and(|p|p.id==session&&(p.boundary,p.size)==artboard) {
@@ -3698,6 +3894,7 @@ impl AppView {
             }
         }
         if inline_stale {self.set_notice("This text changed in the page. Reopen text editing or edit it in Code.",false,cx);}
+        let mut inline_outcome = properties::InlineCommitOutcome::Refused;
         if let Some((target, payload)) = inline_commit
             && self.inline_text==Some(target)
         {
@@ -3713,7 +3910,11 @@ impl AppView {
                     .filter(|_|!self.request_locks_layer(target.0,target.2,target.1))
                     .map(|code|desegnos_core::patch_rich_inline_html(code,target.1,&rich.expected,&rich.html));
                 match next {
-                    Some(Ok(code))=>self.commit_layout_modifier(target.0,target.2,code,cx),
+                    Some(Ok(code))=>{
+                        if self.commit_layout_modifier_checked(target.0,target.2,code,cx) {
+                            inline_outcome = properties::InlineCommitOutcome::QueuedEdit;
+                        }
+                    }
                     Some(Err(error))=>{
                         self.cef_canvas.invalidate_document();
                         self.refresh();
@@ -3726,22 +3927,40 @@ impl AppView {
                     }
                 }
             } else if expected.is_none() {
-                self.commit_property(target,"/text",&Value::Null,&payload.text,cx);
+                inline_outcome = self.commit_property(target,"/text",&Value::Null,&payload.text,cx);
             }
             changed=true;
         }
         if inline_finished {
-            // ContentEditable may temporarily change real layout or style
-            // without a document revision (including Cancel). Never retain
-            // a measurement of that ephemeral edit as the committed inspector
-            // snapshot; the next render requests a fresh scoped inspection.
             self.cef_canvas.inspected.clear();
             let deferred=self.inline_deferred_native.take();
+            let deferred_mode = self.inline_deferred_mode.take();
             let exit=self.cef_canvas.pending_inline_exit.take();
             let replay=deferred.as_ref().is_none_or(|(command,_,_)|
                 matches!(command.as_str(),"save_project_checked"|"save_untitled_project"|"save_project_copy"));
             if let Some((command,args,owner))=deferred && owner==self.session.project().id {
                 self.invoke(&command,args,cx);
+            }
+            if let Some((mode, owner)) = deferred_mode
+                && owner == self.session.project().id
+            {
+                match inline_outcome {
+                    properties::InlineCommitOutcome::QueuedEdit => {
+                        self.deferred_mode_after_edit = Some((mode, owner));
+                    }
+                    properties::InlineCommitOutcome::UnchangedNoop => {
+                        if self.has_pending_edit_project() {
+                            self.deferred_mode_after_edit = Some((mode, owner));
+                        } else {
+                            match mode {
+                                "play" => self.toggle_play(window, cx),
+                                "preview" => self.preview(window, cx),
+                                _ => {}
+                            }
+                        }
+                    }
+                    properties::InlineCommitOutcome::Refused => {}
+                }
             }
             if replay && let Some(exit)=exit &&
                 self.input_router.is_current_tab(Some(exit.project),exit.epoch,self.active_project_id()) && window.is_window_active() {
@@ -3749,11 +3968,6 @@ impl AppView {
                     InlineExitAction::Canvas{down,motion,release}=>{
                         if let Some((artboard,pick))=inline_exit_pick.take(){
                             let (hit,ordinary,_)=self.resolve_inline_exit_pick(artboard,pick);
-                            // Preserve physical pointer origin and movement
-                            // delta, including motion arriving after replay.
-                            // The captured DOM identity selects the reflowed
-                            // layer even though the original point no longer
-                            // intersects its restored box.
                             self.down_at(&down,Some(hit),ordinary,true,window,cx);
                             if let Some(release)=release{self.finish_canvas_mouse_up(&release,window,cx);}
                             else if let Some(motion)=motion{self.canvas_movement(&motion,window,cx);}
@@ -4071,8 +4285,6 @@ impl AppView {
         let capture_pending = self.cef_canvas.overview_capture.as_ref()
             .is_some_and(|job| job.project_id == project_id && job.stamps == target_stamps);
         let project_clone = (!capture_pending).then(|| project.clone());
-        // A replacement is asynchronous. Do not keep painting an invalid
-        // inactive frame (or sampling its colors) until the capture arrives.
         for (artboard, ..) in &missing {
             if let Some((_, stale)) = self.cef_canvas.cached_overviews.remove(artboard) {
                 stale.drop_images(window);
@@ -4181,8 +4393,6 @@ impl AppView {
                     }
                     if ready && !invalidated {
                         invalidated = true;
-                        // Give Chromium one frame to commit the iframe compositor tree
-                        // before forcing a clean post-ready full paint.
                         Timer::after(Duration::from_millis(60)).await;
                         worker.send(json!({"cmd": "invalidate"}));
                         continue;
@@ -4274,8 +4484,11 @@ impl AppView {
         let over_toolbar = self.input_router.canvas_drag().is_none()
             && self.pointer_over_floating_toolbar(e.position);
         let rich_camera=self.inline_rich_expected.is_some()&&self.input_router.canvas_drag().is_some_and(|d|d.pan||d.zoom);
-        let interactive = (self.cef_accepts_input() || self.cef_inline_editing()) && !over_toolbar&&!rich_camera;
-        let picking = (self.cef_can_pick() || self.cef_inline_editing()) && !over_toolbar&&!rich_camera;
+        let (cb_l, cb_t, cb_r, cb_b) = self.canvas_bounds.get();
+        let over_canvas = (cb_l..cb_r).contains(&f64::from(e.position.x))
+            && (cb_t..cb_b).contains(&f64::from(e.position.y));
+        let interactive = (self.cef_accepts_input() || self.cef_inline_editing()) && !over_toolbar && !rich_camera && over_canvas;
+        let picking = (self.cef_can_pick() || self.cef_inline_editing()) && !over_toolbar && !rich_camera;
         if let Some(pane) = &mut self.cef_canvas.pane {
             if interactive {
                 pane.pointer(self.camera, e.position, e.modifiers, None);
@@ -4293,8 +4506,6 @@ impl AppView {
         false
     }
 
-    /// Release the webpage pointer immediately. Keep an unresolved editor
-    /// gesture intact until its DOM hit arrives, even if the mouse is now up.
     pub(super) fn cef_mouse_up(
         &mut self,
         e: &MouseUpEvent,
@@ -4303,8 +4514,6 @@ impl AppView {
     ) -> bool {
         if self.play.is_some(){
             let bit=match e.button{MouseButton::Left=>16,MouseButton::Middle=>32,MouseButton::Right=>64,_=>return false};
-            // An outside-canvas capture listener sees every chrome release.
-            // Only the actual browser press owns a matching release.
             if !self.cef_canvas.pane.as_ref().is_some_and(|pane|pane.doc.key.playing()&&pane.pressed&bit!=0){return false;}
             if self.cef_play_input()&&self.play_canvas_point(e.position){
                 if let Some(pane)=self.cef_canvas.pane.as_mut(){pane.pointer(self.camera,e.position,e.modifiers,Some((e.button,true,e.click_count)));}
@@ -4382,8 +4591,6 @@ impl AppView {
         else {
             return false;
         };
-        // DOM hits use page coordinates even for the overview visible beyond
-        // a pending crop. Pointer delivery itself stays clipped to the crop.
         let Some([x, y]) = pane.input_layout()
             .and_then(|layout| layout.document_point(self.camera, e.position))
         else {
@@ -4456,7 +4663,7 @@ impl AppView {
     }
     fn finish_cef_pick(
         &mut self,
-        picked: Option<(Vec<String>, bool)>,
+        picked: Option<(Vec<String>, bool, Option<Vec<usize>>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4484,9 +4691,69 @@ impl AppView {
             return;
         }
         let (page, size) = pane.artboard;
+        if let Some((_, _, Some(ref body_path))) = picked
+            && self.tool == "select"
+            && !self.canvas_paused
+            && !self.cef_inline_editing()
+            && !self.inline_request_busy()
+            && let Some(project_id) = active_project
+            && !self.code.has_drafts(Some(project_id))
+            && !self.code.has_conflict_for(project_id, Some((page, size)))
+            && let Some(code) = self
+                .session
+                .project()
+                .page(page)
+                .ok()
+                .and_then(|p| p.size(size))
+                .and_then(|s| s.document_source())
+                .cloned()
+        {
+            let seed = desegnos_core::deterministic_code_draft_hook_seed(
+                project_id,
+                page,
+                size,
+                &code.html,
+            );
+            let stamped = desegnos_core::ensure_generated_data_d_hooks(&code.html, None, seed);
+            if !stamped.assigned_ids.is_empty() && stamped.html != code.html {
+                let clicked_id =
+                    desegnos_core::resolve_hooked_id_at_body_path(&stamped.html, body_path);
+                if let Some(pane) = &mut self.cef_canvas.pane {
+                    pane.clear_pointer();
+                }
+                self.execute(
+                    Command::SetLayoutCode {
+                        page_id: page,
+                        size_id: size,
+                        code: desegnos_core::PageCode {
+                            html: stamped.html,
+                            css: code.css.clone(),
+                            js: code.js.clone(),
+                        },
+                    },
+                    cx,
+                );
+                let target = clicked_id.map(|id| (page, id, size));
+                if pick.event.modifiers.shift {
+                    if let Some(t) = target {
+                        if self.selected.is_none() {
+                            self.replace_selected(Some(t));
+                        } else if self.selected != Some(t) && !self.additional.contains(&t) {
+                            self.additional.insert(t);
+                        }
+                    }
+                } else {
+                    self.replace_selected(target);
+                }
+                self.boundary = Some((page, size));
+                self.clear_links();
+                cx.notify();
+                return;
+            }
+        }
         let (hit, ordinary_hit) = match picked {
             None => (None, None),
-            Some((ids, passive)) => {
+            Some((ids, passive, _)) => {
                 let mut editable_ids = ids
                     .iter()
                     .filter_map(|raw| Uuid::parse_str(raw.strip_prefix("d-").unwrap_or(raw)).ok())
@@ -4523,8 +4790,6 @@ impl AppView {
         self.down_at(&pick.event, hit, ordinary_hit, false, window, cx);
         if let Some(release) = pick.release {
             self.finish_canvas_mouse_up(&release, window, cx);
-            // Only replay against the accepted DOM selection. A timeout,
-            // empty canvas or new focus owner must not operate on a stale layer.
             if routed_selection.is_some_and(|target|
                 self.selected == Some(target) || self.additional.contains(&target))
                 && self.focus.is_focused(window) && self.inline_text.is_none()
@@ -4577,9 +4842,6 @@ impl AppView {
 
     pub(super) fn commit_cef_inline_edit(&self) {
         if let Some(pane) = self.cef_canvas.pane.as_ref().filter(|p| p.loaded && p.visible) {
-            // The iframe captures paint-order hit identity before collapsing an
-            // editing-expanded layer. Other artboards deliberately stay on
-            // the existing deferred coordinate path.
             let exit_point=self.cef_canvas.pending_inline_exit.as_ref().filter(|_|self.tool=="select").and_then(|exit|{
                 let event=match &exit.action{
                     InlineExitAction::Canvas{down,..}=>down,
@@ -4671,22 +4933,23 @@ impl AppView {
     }
 
     pub(super) fn cef_key(&mut self,key:&Keystroke,up:bool,window:&Window) {
+        let capslock = window.capslock().on;
         if self.play.is_some(){
             if !self.focus.is_focused(window)||!self.cef_play_input(){return;}
             let Some(pane)=self.cef_canvas.pane.as_mut()else{return};
             let identity=key.key.to_ascii_lowercase();
             if up{
-                if pane.play_keys.remove(&identity).is_some(){send_cef_key(&pane.worker,key,true);}
+                if pane.play_keys.remove(&identity).is_some(){send_cef_key(&pane.worker,key,true,capslock);}
             }else{
                 pane.worker.send(json!({"cmd":"focus","focused":true}));
                 pane.play_keys.insert(identity,key.clone());
-                send_cef_key(&pane.worker,key,false);
+                send_cef_key(&pane.worker,key,false,capslock);
             }
             return;
         }
         if !self.cef_inline_editing()||!self.focus.is_focused(window){return;}
         if let Some(pane)=self.cef_canvas.pane.as_ref().filter(|p|p.loaded&&p.visible){
-            send_cef_key(&pane.worker,key,up);
+            send_cef_key(&pane.worker,key,up,capslock);
         }
     }
 
@@ -4764,18 +5027,14 @@ mod viewport_tests {
             revision: 1,
             preview: 0, play_session:None,
         };
-        // Frame 1: switching from B to A starts a new scene and compile.
         assert_eq!(
             cef_scene_compile_decision(Some(key_b), Some(key_b), false, None, key_a),
             (true, true)
         );
-        // Frame 2: compile of A finished (reply_key == Some(key_a)) while pane still holds B.
-        // Must NOT re-trigger new_scene or recompile (which would wipe reply_a before reload_warm).
         assert_eq!(
             cef_scene_compile_decision(Some(key_a), Some(key_b), false, Some(key_a), key_a),
             (false, false)
         );
-        // While compile of A is in flight, must NOT restart compile.
         assert_eq!(
             cef_scene_compile_decision(Some(key_a), Some(key_b), true, None, key_a),
             (false, false)
@@ -4958,7 +5217,6 @@ mod viewport_tests {
         let sharp = image.as_ref().unwrap().image.clone();
         let mut overview = None;
 
-        // More than one paint may arrive for the warmup generation.
         for _ in 0..2 {
             let incoming = frame(artboard, low_res);
             let warmed = incoming.image.clone();
@@ -4994,7 +5252,6 @@ mod viewport_tests {
         let incoming = frame(artboard, low_res);
         let full = incoming.image.clone();
 
-        // Warming a different artboard must not keep the old artboard on screen.
         let incoming = DisplayFrame {
             artboard: (artboard.0, Uuid::new_v4()),
             ..incoming
@@ -5059,6 +5316,8 @@ mod viewport_tests {
             layout_numeric_variant: String::new(), layout_numeric_features: String::new(), layout_writing_mode: String::new(),
             background_color: "rgba(0, 0, 0, 0)".into(),
             background_image: "none".into(),
+            background_clip: String::new(),
+            webkit_text_fill_color: String::new(),
             color: String::new(),
             font_family: String::new(),
             font_size: String::new(),
@@ -5071,6 +5330,15 @@ mod viewport_tests {
             border_top_style: "none".into(),
             border_top_width: "0px".into(),
             border_top_color: String::new(),
+            border_right_style: String::new(),
+            border_right_width: String::new(),
+            border_right_color: String::new(),
+            border_bottom_style: String::new(),
+            border_bottom_width: String::new(),
+            border_bottom_color: String::new(),
+            border_left_style: String::new(),
+            border_left_width: String::new(),
+            border_left_color: String::new(),
             border_radius: String::new(),
             border_top_left_radius: String::new(),
             border_top_right_radius: String::new(),
@@ -5101,8 +5369,6 @@ mod viewport_tests {
         assert!(!from.same_scene_revision(DocumentKey { revision: 16, ..other_layout }));
         assert!(!from.same_scene_revision(DocumentKey { preview: 2, ..other_layout }));
         assert!(!from.same_scene_revision(DocumentKey { project: Uuid::new_v4(), ..other_layout }));
-        // A rapid Stop→Play may repeat the generation counter, but cannot
-        // reuse paint or click receipts from the old browser realm.
         let first_play=DocumentKey{preview:1u64<<63,play_session:Some(Uuid::new_v4()),..from};
         let next_play=DocumentKey{play_session:Some(Uuid::new_v4()),..first_play};
         assert!(!first_play.same_scene_revision(next_play));
@@ -5178,7 +5444,6 @@ mod viewport_tests {
         cef.doc_generation = 1;
         cef.pane = Some(dummy_pane(session, "nonce-1", key, 1));
 
-        // Main alternative inspects the layer and gets opacity 0.25.
         let main_scope = InspectedScope {
             session,
             doc_generation: 1,
@@ -5188,6 +5453,18 @@ mod viewport_tests {
         };
         let main_req = cef.inspected.begin(main_scope).unwrap();
         let mut measured = inspected_style_with_opacity(element, "0.25");
+        measured.border_top_left_radius = "8px 12px".into();
+        measured.border_top_right_radius = "6px 12px".into();
+        measured.layout_display = "grid".into();
+        measured.layout_columns = "100px 200px".into();
+        measured.layout_aspect_ratio = "16 / 9".into();
+        measured.layout_text_wrap_style = "balance".into();
+        measured.layout_paragraph_spacing = "18px".into();
+        measured.font_size = "24px".into();
+        measured.filter = "invert(0.25)".into();
+        measured.box_shadow = "0px 2px 4px rgb(0, 0, 0)".into();
+        let palette_id = Uuid::new_v4();
+        measured.palette.insert(palette_id.to_string(), "rgb(10, 20, 30)".into());
         measured.containers = Some(desegnos_core::BrowserLayerContainers {
             outer: vec![desegnos_core::BrowserContainer { names: vec![], width: 600.0 }],
             child: None,
@@ -5215,12 +5492,49 @@ mod viewport_tests {
         assert!(cef.inspected_containers((page, size), element, 8).is_none());
         assert!(cef.inspected_containers((page, Uuid::new_v4()), element, 7).is_none());
 
-        // Alternative switch to Staging keeps the same project/page/size/revision/element.
+        cef.last_committed_inspection = Some((key, cef.inspected.clone()));
+        cef.capture_property_preview_inspection(project, 7);
+        for generation in 2..5 {
+            cef.doc_generation = generation;
+            cef.inspected.clear();
+            assert!(cef.inspected_style((page, size), element).is_none());
+            let baseline = cef.property_preview_readback(project, 7, (page, size), element).unwrap();
+            assert_eq!(baseline.styles[&element]["opacity"], "0.25");
+            let values = &baseline.styles[&element];
+            for (key, value) in [
+                ("border-top-left-radius", "8px 12px"),
+                ("border-top-right-radius", "6px 12px"),
+                ("--desegnos-inspected-layout-display", "grid"),
+                ("--desegnos-inspected-layout-columns", "100px 200px"),
+                ("--desegnos-inspected-layout-aspect-ratio", "16 / 9"),
+                ("--desegnos-inspected-layout-text-wrap-style", "balance"),
+                ("--desegnos-inspected-layout-paragraph-spacing", "18px"),
+                ("font-size", "24px"),
+                ("filter", "invert(0.25)"),
+                ("box-shadow", "0px 2px 4px rgb(0, 0, 0)"),
+            ] { assert_eq!(values[key], value, "stable committed readback for {key}"); }
+            assert_eq!(values[&format!("--desegnos-inspected-colour-{palette_id}")], "rgb(10, 20, 30)");
+            assert_eq!(baseline.containers[&element].outer[0].width, 600.0);
+        }
+        assert!(cef.property_preview_readback(project, 8, (page, size), element).is_none());
+        assert!(cef.property_preview_readback(Uuid::new_v4(), 7, (page, size), element).is_none());
+        assert!(cef.property_preview_readback(project, 7, (page, Uuid::new_v4()), element).is_none());
+        assert!(cef.property_preview_readback(project, 7, (page, size), Uuid::new_v4()).is_none());
+
+        assert!(cef.inspected_containers((page, size), element, 8).is_none());
+        let post_commit = cef.committed_presentation_readback(project, (page, size), element).unwrap();
+        assert_eq!(post_commit.styles[&element]["border-top-left-radius"], "8px 12px");
+        assert_eq!(post_commit.containers[&element].outer[0].width, 600.0);
+        assert!(cef.committed_presentation_readback(Uuid::new_v4(), (page, size), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, Uuid::new_v4()), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, size), Uuid::new_v4()).is_none());
+
         cef.invalidate_document();
+        assert!(cef.property_preview_readback(project, 7, (page, size), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, size), element).is_none());
         assert!(cef.doc_generation > 1);
         assert!(cef.inspected_style((page, size), element).is_none());
 
-        // A late in-flight Main reply must be rejected even with the same nonce.
         assert!(!cef.inspected.accept(
             session,
             "nonce-1",
@@ -5235,7 +5549,6 @@ mod viewport_tests {
         ));
         assert!(cef.inspected_style((page, size), element).is_none());
 
-        // Once Staging compiles and patches the pane at the new doc_generation, re-inspection succeeds.
         cef.requested = Some(key);
         let staging_gen = cef.doc_generation;
         cef.pane.as_mut().unwrap().doc_generation = staging_gen;
@@ -5269,6 +5582,45 @@ mod viewport_tests {
     }
 
     #[test]
+    fn des325_inspected_style_emits_four_side_border_measurements() {
+        let id = Uuid::new_v4();
+        let mut dashed = inspected_style_with_opacity(id, "1");
+        dashed.border_top_style = "dashed".into();
+        dashed.border_top_width = "8px".into();
+        dashed.border_top_color = "rgb(210, 210, 210)".into();
+        dashed.border_right_style = "dashed".into();
+        dashed.border_right_width = "8px".into();
+        dashed.border_right_color = "rgb(210, 210, 210)".into();
+        dashed.border_bottom_style = "dashed".into();
+        dashed.border_bottom_width = "8px".into();
+        dashed.border_bottom_color = "rgb(210, 210, 210)".into();
+        dashed.border_left_style = "dashed".into();
+        dashed.border_left_width = "8px".into();
+        dashed.border_left_color = "rgb(210, 210, 210)".into();
+        let decls = dashed.to_declarations();
+        assert_eq!(decls.get("border-style").map(String::as_str), Some("dashed"));
+        assert_eq!(decls.get("border-width").map(String::as_str), Some("8px"));
+        assert_eq!(decls.get("border-top-style").map(String::as_str), Some("dashed"));
+        assert_eq!(decls.get("border-bottom-style").map(String::as_str), Some("dashed"));
+
+        let mut mixed = inspected_style_with_opacity(id, "1");
+        mixed.border_top_style = "solid".into();
+        mixed.border_top_width = "4px".into();
+        mixed.border_top_color = "rgb(0, 0, 0)".into();
+        mixed.border_right_style = "none".into();
+        mixed.border_right_width = "0px".into();
+        mixed.border_bottom_style = "dashed".into();
+        mixed.border_bottom_width = "4px".into();
+        mixed.border_bottom_color = "rgb(0, 0, 0)".into();
+        mixed.border_left_style = "none".into();
+        mixed.border_left_width = "0px".into();
+        let mixed_decls = mixed.to_declarations();
+        assert_eq!(mixed_decls.get("border-top-style").map(String::as_str), Some("solid"));
+        assert_eq!(mixed_decls.get("border-bottom-style").map(String::as_str), Some("dashed"));
+        assert!(!mixed_decls.contains_key("border-style"), "mixed borders must not claim a single border-style");
+    }
+
+    #[test]
     fn warm_load_payload_uses_scale_and_monotonic_generation() {
         let view = Viewport {
             width: 96,
@@ -5290,7 +5642,6 @@ mod viewport_tests {
         assert_eq!(payload["dark"], true);
         assert_eq!(payload["generation"], 5);
 
-        // Old same-size frame from generation 0 or 4 cannot be accepted for generation 5.
         assert!(!coherent_paint(gen2, view, 0, view.pixels()));
         assert!(!coherent_paint(gen2, view, 4, view.pixels()));
         assert!(coherent_paint(gen2, view, gen2, view.pixels()));
@@ -5312,7 +5663,6 @@ mod viewport_tests {
         cef.pane = Some(dummy_pane(Uuid::new_v4(), "nonce-a", key, 1));
         assert!(cef.needs_close());
 
-        // Workspace replacement calls invalidate_document() before sync_cef_canvas runs.
         cef.invalidate_document();
         assert!(cef.requested.is_none());
         assert!(
@@ -5368,12 +5718,10 @@ mod viewport_tests {
         assert_eq!(projected.width, 310.);
         assert_eq!(projected.height, 115.);
 
-        // Authoritative reply for the same revision must not double-shift.
         cef.sync_live_rects_for_transition(&before, &after);
         let after_reply = cef.live_rect(artboard, el_id).unwrap();
         assert_eq!(after_reply, projected);
 
-        // Undo (Ctrl+Z) transitions back to `before` and must immediately move the bounding box back.
         let mut undone = before.clone();
         undone.revision = after.revision + 1;
         cef.sync_live_rects_for_transition(&after, &undone);
@@ -5390,7 +5738,6 @@ mod viewport_tests {
         use std::collections::BTreeMap;
         let id=Uuid::new_v4();let key=(Uuid::new_v4(),Uuid::new_v4());
         let artwork=Rect{x:1000.,y:500.,width:900.,height:650.};
-        // Rotated box, own shift and a nonzero untagged containing block.
         let packet=vec![40.,20., 100.,200., 100.,240., 80.,240., 80.,200., 0.,1.,
             0.,1.,-1.,0.,0.5,0.5,1.,0.,0.,1., 30.,-10., 50.,60.];
         let mut quads=BTreeMap::new();
@@ -5479,8 +5826,6 @@ mod viewport_tests {
         }];
         let mut cef = CefCanvas::default();
 
-        // When an inactive panel is display: none in DOM on cold open (no prior
-        // live rect), it must be marked hidden with no stale live or last-known rect.
         assert!(super::apply_live_bounds(
             &mut cef.live_rects,
             &mut cef.last_known_live_rects,
@@ -5496,8 +5841,6 @@ mod viewport_tests {
         assert!(cef.last_known_live_rect(artboard, el_id).is_none());
         assert!(!hits[0].painted);
 
-        // When the panel becomes active (or has an opacity:0 layout box at 0,0),
-        // live bounds restore painted and align hit.rect to the authored DOM box.
         let mut bounds = std::collections::BTreeMap::new();
         bounds.insert(el_id.to_string(), [0., 0., 800., 500.]);
         assert!(super::apply_live_bounds(
@@ -5515,8 +5858,6 @@ mod viewport_tests {
         assert_eq!(hits[0].rect.x, artwork_world.x);
         assert_eq!(hits[0].rect.y, artwork_world.y);
 
-        // Hiding the element again (display: none) preserves its last_known_live_rect
-        // so attached pointer anchors do not jump to the stale saved rect.
         assert!(super::apply_live_bounds(
             &mut cef.live_rects,
             &mut cef.last_known_live_rects,
@@ -5763,5 +6104,53 @@ mod viewport_tests {
         assert_eq!(sample(23.8, 32.25).as_deref(), Some("#37dc0f"));
         assert_eq!(sample(23.8, 32.5).as_deref(), Some("#0a141e"));
         assert_eq!(sample(24.1, 32.25), None, "Clip the crop to the artboard");
+    }
+
+    #[test]
+    fn des335_eyedropper_reads_straight_translucent_bgra_without_double_unpremultiply() {
+        let artwork = Rect { x: 0., y: 0., width: 2., height: 1. };
+        let frame = super::BrowserImage {
+            artwork,
+            crop: artwork,
+            patches: Vec::new(),
+            dimensions: [2, 1],
+            image: Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::from_raw(2, 1, vec![207, 233, 242, 138, 0, 0, 0, 0]).unwrap(),
+            )])),
+        };
+        assert_eq!(
+            super::sample_browser_frame_hex(&frame, 0.25, 0.5).as_deref(),
+            Some("#f2e9cf")
+        );
+        assert_eq!(super::sample_browser_frame_hex(&frame, 1.25, 0.5), None);
+    }
+
+    #[test]
+    fn des369_cef_key_capslock_folds_alphabetic_case_and_sets_modifier_flag() {
+        assert_eq!(super::apply_cef_key_char_capslock("a", false, false), "a");
+        assert_eq!(super::apply_cef_key_char_capslock("a", false, true), "A");
+        assert_eq!(super::apply_cef_key_char_capslock("A", true, true), "a");
+        assert_eq!(super::apply_cef_key_char_capslock("A", true, false), "A");
+        assert_eq!(super::apply_cef_key_char_capslock("1", false, true), "1");
+        assert_eq!(super::apply_cef_key_char_capslock("!", true, true), "!");
+        assert_eq!(super::apply_cef_key_char_capslock("é", false, true), "É");
+        assert_eq!(
+            super::cef_modifiers_with_capslock(gpui::Modifiers::none(), true),
+            1
+        );
+        assert_eq!(
+            super::cef_modifiers_with_capslock(gpui::Modifiers::shift(), true),
+            3
+        );
+    }
+
+    #[test]
+    fn des370_canvas_pane_layer_hook_excludes_desegnos_page_root() {
+        assert!(
+            include_str!("canvas_pane.js").contains(
+                r#"const layerHook = "[data-d]:not(.desegnos-page),[data-desegnos-id]:not(.desegnos-page)";"#
+            ),
+            "canvas_pane.js layerHook must exclude .desegnos-page so pointer-events:none passive picking works"
+        );
     }
 }

@@ -1,5 +1,3 @@
-// A focused native control owns activation, but canvas Enter must still
-// finish an active Pen draft (one history step).
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';

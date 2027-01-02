@@ -91,13 +91,10 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   await click(entry.left+entry.width/2,entry.top+entry.height/2);
   await delay(400);
   await waitForCanvasPixel(target,[67,133,255],'The Tint option must immediately recolor the imported image',4500,2);
-  // The active dropdown also says Tint. Use the label column to find the color row.
   await changeField('Tint',130,'#20a060');
   await waitForCanvasPixel(target,tint,'An entered tint must change the original RGB pixels',4500,2);
   await waitForCanvasPixel(clear,background,'Transparent pixels must keep showing the page behind them',4500,2);
   if(documentOnly){
-    // The current hex field owns focus after its committed edit; Shift+Tab
-    // reaches the actual neighbouring swatch trigger without a mouse click.
     await key('Tab',['Shift']);await delay(120);await key('Return');await delay(300);
     assert.ok(phrase(await readPanel('tint-keyboard-enter'),'Project colours'),
       'Enter on focused Tint swatch opens the picker once');
@@ -146,7 +143,6 @@ print(json.dumps(points))
       const expected=rgb.map((c,channel)=>Math.round(c*strength+original[channel]*(1-strength)));
       await waitForCanvasPixel(target,expected,'Hover must paint the chosen tint before commit',650,3);
       console.log('Tint hover', rgb, Date.now()-start, 'ms');
-      // Moving to the next coordinate also proves the palette did not jump.
     }
     const steps=palette.map((rgb,i)=>({
       point:points[i],rgb:rgb.map((c,channel)=>Math.round(c*strength+original[channel]*(1-strength))),
@@ -160,8 +156,6 @@ print(json.dumps(points))
   let points=await locatePalette();
   await probe(points,1);
   const none = needed(await readPanel('tint-none-open'), 'None');
-  // The popup's None action is the narrow row above the palette. Use its
-  // location (not the unrelated Properties "None" fields).
   const candidate = (await readPanel('tint-none-options')).filter(w=>w.text==='None' && w.left>dock.left+115 && w.left<dock.right-90);
   const noneRow = candidate.find(w=>w.top<points[0].y && w.top>points[0].y-200) ?? none;
   await move({x:Math.round(noneRow.left+noneRow.width/2),y:Math.round(noneRow.top+noneRow.height/2)});
@@ -177,8 +171,6 @@ print(json.dumps(points))
     points=await locatePalette();
     await click(points[palette.length].x,points[palette.length].y);
     await waitForCanvasPixel(target,pin,'Clicking a pinned colour commits it',4500,3);
-    // Saving immediately after the popup disappears must work without a
-    // canvas focus workaround; previously the saved URL remained literal blue.
     assert.ok((await saveTintCss()).includes('desegnos-tint-pin-'+importTintFixture.pin.id.replaceAll('-','')),
       'Ctrl+S immediately after selecting a pin persists the pinned Tint');
     points=await locatePalette();

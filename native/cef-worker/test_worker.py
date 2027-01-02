@@ -232,7 +232,6 @@ def exercise(exe, root, env):
             center = 4 * ((pixels[1] // 2) * pixels[0] + pixels[0] // 2)
             assert updated["pixels"][center:center+4] == bytes(bgra), "Paint contained stale placement"
         staged(41, 101, 77, 1.5, 1, (152, 116), (85, 204, 17, 255))
-        # Same output size must still invalidate and publish the new placement.
         staged(42, 101, 77, 1.5, 1.25, (152, 116), (170, 51, 119, 255))
         staged(43, 128, 96, 2.0, 1, (256, 192), (85, 204, 17, 255))
         worker.send("script", source="window.ipc.postMessage('dpr:'+devicePixelRatio)")
@@ -368,7 +367,6 @@ def exercise_head_styles(exe, root, env, bridge):
 
         first = '<style>#author{background:#ac1923} #order{background:#bb2299}</style>'
         patch(first)
-        # The author sheet is painted, but the later companion wins equal specificity.
         see(1, 0, (12, 12, "ac1923"), (34, 12, "1596cd"))
 
         worker.send("script", source=f"patchCanvas({json.dumps(css.replace('1596cd', 'f4892b'))},null,null,false,false)")

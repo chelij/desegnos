@@ -65,8 +65,6 @@ const exec=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.u
 
 async function seedProject(path, name, code, secondPage = false, appearanceFixture, shapeFixture, otherLayoutCode, withAlternative = false, includeRequestOwner = false) {
   const native = spawn(process.env.DESEGNOS_NATIVE_BINARY ?? join(root,'target/debug/desegnos'), ['--gpui-backend'],
-    // This helper authors the on-disk control fixture before the editor's
-    // optional open-time migration. New in the GUI can still use the probe.
     {stdio:['pipe','pipe','inherit'], env:{...Object.fromEntries(Object.entries(process.env)
       .filter(([key]) => key !== 'DESEGNOS_QA_DOCUMENT_CUTOVER')),DESEGNOS_QA_LEGACY_NEW:'1'}});
   const lines = createInterface({input:native.stdout});
@@ -256,7 +254,6 @@ if(!process.argv.includes('--isolated')){
  if (process.argv.includes('--property-sliders') || process.argv.includes('--property-sliders-125')) {
    env.GPUI_EDITOR_PROPERTY_SLIDERS='1';
    env.GPUI_X11_SCALE_FACTOR=process.argv.includes('--property-sliders-125') ? '1.25' : '1';
-   // The delayed-reply assertion pauses only this isolated backend child.
    env.DESEGNOS_OUT_OF_PROCESS_BACKEND='1';
  }
  if (process.argv.includes('--boundary-background')) { env.GPUI_EDITOR_BOUNDARY_BACKGROUND='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
@@ -298,8 +295,6 @@ if(!process.argv.includes('--isolated')){
   assert.ok(process.argv.includes('--entry'),'The CEF lifecycle probe must use the native launcher (--entry)');
   env.GPUI_EDITOR_CEF_LIFECYCLE='1';
   env.GPUI_X11_SCALE_FACTOR='1';
-  // Exercise the real launcher with an inherited path too long for CEF's
-  // singleton socket. The worker, not the caller, owns the short fallback.
   env.TMPDIR=join(scratch,'cef-long-temp-'+'x'.repeat(108));
   await mkdir(env.TMPDIR,{mode:0o700});
  }
@@ -434,8 +429,6 @@ if(!process.argv.includes('--isolated')){
    : null;
  const baseline = process.env.GPUI_EDITOR_OSR_BASELINE === '1';
  const timing = process.env.GPUI_EDITOR_OSR_TIMING === '1';
- // This visual fixture uses no AI credentials. Do not let a freshly created
- // desktop keyring steal focus in the private Xvfb session.
  let motionPortal;
  if ((scrollEntrance && process.env.DES292_NATIVE_PHASE === 'motion') || (slideTransitions && process.env.DES294_NATIVE_PHASE === 'motion')) {
    assert.ok(process.env.DBUS_SESSION_BUS_ADDRESS, 'private dbus-run-session');
@@ -463,8 +456,6 @@ if(!process.argv.includes('--isolated')){
    const stripes = Array.from({length:96},(_,i)=>`<rect x="${2*i}" width="1" height="24" fill="#fff"/>`).join('');
    await seedProject(join(folder,'projects','crop.desegnos'), 'Native-density crop fixture', {
      html:`<!doctype html><html><body><main><div id="crop-target" data-d="${cropFixture.id}"></div><div id="live-marker"></div><svg id="pattern" viewBox="0 0 192 24" shape-rendering="crispEdges">${stripes}</svg><span id="glyph-check">HHHHHHHHHH</span></main></body></html>`,
-     // Exercise an IPC arrival after the old 40 ms budget and the actual
-     // mouse release. The selection must come from CEF, not model fallback.
      js:`const hitTest = document.elementsFromPoint.bind(document);
        document.elementsFromPoint = (x, y) => {
          const until = performance.now() + 85;
@@ -645,11 +636,11 @@ with sqlite3.connect(path) as c:
     try {
       if (process.env.GPUI_EDITOR_WRAPPER==='1') {
         const command = (await readFile(`/proc/${child.pid}/comm`,'utf8')).trim();
-        if (command === 'desegnos-gpui') editorPid=child.pid; // POSIX launcher exec.
+        if (command === 'desegnos-gpui') editorPid=child.pid;
         else {
           const children = (await readFile(`/proc/${child.pid}/task/${child.pid}/children`,'utf8')).trim().split(/\s+/).filter(Boolean);
           if (!children.length) throw Error('Waiting for editor child');
-          editorPid=Number(children[0]); // Also support old launcher builds for before/after probes.
+          editorPid=Number(children[0]);
         }
       }
       state=await input({action:'inspect'});
@@ -729,8 +720,6 @@ with sqlite3.connect(path) as c:
     assert.deepEqual(pixel, expected, message);
   };
   const ink = process.env.GPUI_EDITOR_THEME==='dark' ? [48,95,149] : [224,61,49];
-  // Derive the artwork geometry from GPUI's actual pixels. An X11 child
-  // could move without presenting a frame, and CEF must not create one.
   const canvasX = Math.round(x+75*panScale), canvasRight = Math.round(x+width-270*panScale);
   const pixelBounds = async (colors, {left=canvasX,top=y+64,right=canvasRight,bottom=y+height-24,tolerance=0}={}) =>
     JSON.parse((await exec('python3',['-c',`
@@ -769,8 +758,6 @@ print(json.dumps(bounds))
     assert.equal((await input({action:'inspect'})).children.length,0,'Live CEF must remain composited in GPUI, without an X11 child');
     return workers[0].pid;
   };
-  // Shapes store #d9d9d9; on the X11 OSR canvas the opaque interior has
-  // measured #d7d7d7. Keep the 2-level budget specific to that fill.
   const defaultRectangle = [217,217,217];
   const waitForDefaultRectangle = (point,message) =>
     waitForCanvasPixel(point,defaultRectangle,message,2500,2);
@@ -784,7 +771,6 @@ print(json.dumps(bounds))
     const backendPid=services[0].pid;
     const backendArgs=(await readFile(`/proc/${backendPid}/cmdline`,'utf8')).split('\0');
     assert.ok(backendArgs.includes('--gpui-backend'),'Only the owned backend can be paused');
-    // Keep the real native command pending while checking GPUI and CEF.
     process.kill(backendPid,'SIGSTOP');
     try { return await run(); }
     finally { process.kill(backendPid,'SIGCONT'); }
@@ -914,8 +900,6 @@ print(json.dumps(bounds))
     const restored=await visibleArtboard(recovered);
     assert.ok(restored.x>before.x && restored.y>before.y && restored.width>=25 && restored.height>=20);
     assert.deepEqual((await pixelBounds([keep]))[0],before,'Restoring must not restyle or move existing artwork');
-    // Redo selects the restored layer, so its fill swatch can appear
-    // before the artwork frame. Sample the measured art region only.
     const crop={left:restored.x-4,top:restored.y-4,
       right:restored.x+restored.width+4,bottom:restored.y+restored.height+4};
     const waitHidden=async()=>{
@@ -930,8 +914,6 @@ print(json.dumps(bounds))
     await waitHidden();
     await key('z',['Control','Shift']);
     await visibleArtboard(recovered,crop);
-    // Deselect again: blue selection handles cover up to two pixels of
-    // the otherwise unchanged painted outline at fractional canvas zoom.
     await input({action:'click',point:{x:restored.x+restored.width+36,y:restored.y+restored.height+35}});
     await delay(300);
     assert.deepEqual(await visibleArtboard(recovered,crop),restored,'Redo must restore the exact same paint');
@@ -1087,8 +1069,6 @@ print(json.dumps(dict(groups=groups,texts=texts)))
         await delay(100);
       }
       assert.ok(browser, 'Preview must open its own browser surface');
-      // Sample only inside WebKit, not the matching artwork on the CEF
-      // canvas behind it. The editor can be the opposite theme to the page.
       try {
         await visibleArtboard(color, {left:browser.x+2,top:browser.y+2,
           right:browser.x+browser.width-2,bottom:browser.y+browser.height-2,tolerance:3});
@@ -1112,8 +1092,6 @@ rgb=tuple(map(int,sys.argv[4:]))
 row=ImageGrab.grab(bbox=(left,y,right,y+1),xdisplay=os.environ["DISPLAY"]).convert("RGB")
 print(json.dumps([len(list(run)) for visible,run in itertools.groupby(v==rgb for v in row.getdata()) if visible]))
 `,...([canvasX,canvasRight,first.y+Math.round(first.height/3),...color].map(String))])).stdout);
-      // Desktop and Tablet start together; the authored color must have
-      // a distinct painted region on both, rather than just the active view.
       assert.ok(regions.filter(width=>width>=8).length>=2,
         `Two distinct layout SVGs must retain the saved ${mode} appearance: ${JSON.stringify(regions)}`);
       await checkPreviewArtwork(mode,color);
@@ -1406,7 +1384,7 @@ print(json.dumps(dict(rect=rect, live=live, transitions=transitions, glyphEdges=
       await waitForCanvasPixel(anchor,[244,105,50],'Undo must restore the cropped element',2500,2);
       await key('Escape');
     }
-    await click(49*dpr,396*dpr); // Hand tool.
+    await click(49*dpr,396*dpr);
     const far={x:anchor.x+85,y:y+height-100};
     const near={x:far.x,y:y+180};
     const base=await lastView();
@@ -1448,8 +1426,6 @@ print(json.dumps([[left+pts[0],left+pts[-1]] if (pts:=[i for i,v in enumerate(p)
       assert.ok((await descendants(editorPid)).some(p=>p.exe.startsWith('desegnos-cef')),'Opening a page must start CEF');
     }
     if (osrRequest) {
-      // The yellow stripe proves no webpage listeners ran. Green is the
-      // positive control: the same button receives a click in Select mode.
       const target = {x:ink[1][0]+2,y:yy};
       await key('f');
       let phases = [];
@@ -1499,8 +1475,6 @@ crop.resize((crop.width*2,crop.height*2)).save(sys.argv[2])
       console.log('Request kept live animation and blocked DOM pointer and key input; Select delivered the click');
     } else if (!baseline && !timing) {
       await input({action:'activate',active:false});
-      // Let an already in-flight frame finish, then sample over a whole CSS
-      // cycle with the desktop still showing the inactive editor window.
       await delay(220);
       const held = await readInk(yy);
       assert.ok(held[2] || held[3], 'Defocus must keep the last painted artwork on screen');
@@ -1522,7 +1496,7 @@ crop.resize((crop.width*2,crop.height*2)).save(sys.argv[2])
     }
     if (!osrRequest) {
       const anchor={x:ink[0][0]+1,y:yy};
-      await click(49,396); // Hand tool.
+      await click(49,396);
       for (const [label, count] of [['2×',15],['4×',10]]) {
         const zooming = input({action:'wheel',point:anchor,count,direction:'up',modifiers:['Control']});
         if (!baseline && !timing) {
@@ -1618,7 +1592,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
       'Selecting the second page must make it live');
     await waitForCanvasPixel({x:fitted.x+Math.round(fitted.width/2),y:sampleY},[255,255,255],
       'The previously active page must return to cached artwork');
-    await cefBrowser(); // Active green CEF art and white former active fallback asserted above.
+    await cefBrowser();
     console.log('Box zoom preserved the active page CSS, kept the other page cached, and released the Z tool');
   } else if (liveMenus) {
     assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
@@ -1659,7 +1633,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     const artboard=await visibleArtboard(color);
     const worker=await cefBrowser();
     await input({action:'click',point:{x:artboard.x+12,y:artboard.y-12}});
-    const picker = at(1150,442); // Colour grid below the None row.
+    const picker = at(1150,442);
     const inspector = await canvasPixel(picker);
     await click(width-238,324);
     await delay(450);
@@ -1805,8 +1779,6 @@ else:
       await key('Return');
       assert.deepEqual(await saveRect({overCanvas:true}),nudged,'Canvas Palette Redo restores the committed nudge');
 
-      // Keep both project directions available while exercising the local
-      // field history. The next project Undo is Add, while Redo is Nudge.
       await key('z',['Control']);
       assert.deepEqual(await saveRect({overCanvas:true}),original,'Leave a real project Redo on the stack');
       const shownX=String(Math.round(original.x*100)/100);
@@ -1845,7 +1817,7 @@ else:
       const held = input({action:'drag',from:{x:x+505,y:y+348},to:{x:x+525,y:y+326},hold:1050});
       await delay(300);
       try {
-        await undo(); // Press while the third point's own gesture is held.
+        await undo();
       } finally {
         await held;
       }
@@ -1918,7 +1890,7 @@ print(json.dumps({'x':left+p[0],'y':top+p[1],'area':len(largest)}))
 `,join(folder,'property-wheel-edited-box.png'),...[x+130,y+190,x+width-275,y+height-75].map(String)])).stdout);
       await waitForDefaultRectangle(movedPoint, 'Click must reach the actual wheel-edited rectangle');
       await input({action:'click',point:movedPoint});
-      await delay(680); // Exceeds CEF's 520ms no-reply pick deadline.
+      await delay(680);
       await shot('property-wheel-canvas-return');
       const toolbar = await words(join(folder,'property-wheel-canvas-return.png'),{
         left:x+Math.round(width*.47),top:y,right:x+width,bottom:y+44,
@@ -2088,8 +2060,6 @@ print(json.dumps({'x':left+p[0],'y':top+p[1],'area':len(largest)}))
     assert.deepEqual(child, parent, name + ': first submenu row not aligned with its parent');
   };
 
-  // The launcher can return from X11 click delivery before GPUI paints the
-  // popup. Never calibrate the highlight from the underlying artwork.
   const beforeMenu = await menuPixels('menu-before-open', samples);
   const samePixel = (first, second) => first.every((channel,i) => channel === second[i]);
   await click(928,22);
@@ -2189,8 +2159,6 @@ print(json.dumps({'x':left+p[0],'y':top+p[1],'area':len(largest)}))
   } else {
   await key('r');await click(350,300);await delay(700);await shot('inserted-layer');
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
-  // Canvas selection can arrive asynchronously from CEF after mouse-up.
-  // Exercise renaming a selected layer, not F2 racing the hit-test reply.
   await click(370,320);await delay(180);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
   await click(width/2,height/2-36);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
@@ -2270,7 +2238,6 @@ print(json.dumps({'x':knob,'y':y,'start':start+1,'end':end-1}))`,
   const before=getElements(await inspectProject());assert.equal(before.length,2);
   const union=elements=>{const minX=Math.min(...elements.map(e=>e.rect.x)),minY=Math.min(...elements.map(e=>e.rect.y));return{x:minX,y:minY,width:Math.max(...elements.map(e=>e.rect.x+e.rect.width))-minX,height:Math.max(...elements.map(e=>e.rect.y+e.rect.height))-minY};};
   const beforeBounds=union(before);corner=screen({x:beforeBounds.x+beforeBounds.width,y:beforeBounds.y+beforeBounds.height});
-  // Ctrl disables the per-axis grid snaps so this checks the aspect constraint itself.
   await input({action:'drag',from:corner,to:{x:corner.x+40,y:corner.y+20},modifiers:['Control']});await delay(400);await key('s',['Control']);await delay(600);
   const after=getElements(await inspectProject()),afterBounds=union(after);assert.ok(afterBounds.width>beforeBounds.width+50,'Multi-selection did not resize');assert.ok(Math.abs(afterBounds.width/afterBounds.height-beforeBounds.width/beforeBounds.height)<0.01,'Multi-selection lost its aspect ratio');await shot('resized-selection');
   const copyFrom=screen({x:after[1].rect.x+after[1].rect.width/2,y:after[1].rect.y+after[1].rect.height/2});
@@ -2316,8 +2283,6 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   const mixedResized=await inspectProject();assert.ok(mixedResized.reference[0].rect.width>mixedNote.rect.width,'Mixed resize lost the note');assert.ok(getElements(mixedResized).find(e=>e.id===textLayer.id).rect.width>mixedText.rect.width,'Mixed resize lost the layer');await shot('resized-mixed-selection');
   await key('z',['Control']);await delay(400);await key('s',['Control']);await delay(500);const mixedUndone=await inspectProject();assert.deepEqual(mixedUndone.reference[0].rect,mixedNote.rect,'Mixed resize did not undo the note in one step');assert.deepEqual(getElements(mixedUndone).find(e=>e.id===textLayer.id).rect,mixedText.rect,'Mixed resize did not undo the layer in one step');
   await click(130,520);await delay(400);await shot('responsive-before');await click(width-180,260);await delay(500);await shot('responsive-width');
-  // Scan through the lower artboard interior, below the inserted layers.
-  // The edge of a white run near a layer is not the artboard edge.
   const artboardStart=screen({x:sizes[0].x,y:sizes[0].y+sizes[0].height*0.72});
   const artboardEnd=screen({x:sizes[0].x+sizes[0].width,y:sizes[0].y+sizes[0].height*0.80});
   const widths=JSON.parse((await exec('python3',['-c',`from PIL import Image

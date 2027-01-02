@@ -108,13 +108,16 @@ async fn answer(
         return method_not_allowed();
     }
     let path = request.uri().path();
-    let Some(rest) = path.strip_prefix(&format!("/{}", shared.token)) else {
+    let (rest, via_token_prefix) = if let Some(rest) = path.strip_prefix(&format!("/{}", shared.token)) {
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return missing();
+        }
+        (rest.trim_start_matches('/'), true)
+    } else if trusted_token_referer(&request, address, &shared.token) {
+        (path.trim_start_matches('/'), false)
+    } else {
         return missing();
     };
-    if !rest.is_empty() && !rest.starts_with('/') {
-        return missing();
-    }
-    let rest = rest.trim_start_matches('/');
     let Some(path) = decode_path(rest) else {
         return missing();
     };
@@ -127,6 +130,25 @@ async fn answer(
     };
     if metadata.len() > shared.limit {
         return missing();
+    }
+    if !via_token_prefix && mime(&file.to_string_lossy()) == "text/html; charset=utf-8" {
+        let query = request
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let location = if rest.is_empty() {
+            format!("/{}/{query}", shared.token)
+        } else {
+            format!("/{}/{rest}{query}", shared.token)
+        };
+        let mut redirect = response(
+            StatusCode::TEMPORARY_REDIRECT,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+            Vec::new(),
+        );
+        redirect.headers_mut().insert("location", header(&location));
+        return redirect;
     }
     let head = request.method() == "HEAD";
     let bytes = if head {
@@ -203,6 +225,17 @@ fn trusted_host(request: &Request<Incoming>, address: SocketAddr) -> bool {
         .get("host")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|host| host == format!("127.0.0.1:{}", address.port()))
+}
+
+fn trusted_token_referer(request: &Request<Incoming>, address: SocketAddr, token: &str) -> bool {
+    let prefix = format!("http://127.0.0.1:{}/{token}", address.port());
+    request
+        .headers()
+        .get("referer")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|referer| {
+            referer == prefix || referer.starts_with(&format!("{prefix}/"))
+        })
 }
 
 fn header(value: &str) -> HeaderValue {
@@ -439,6 +472,73 @@ mod tests {
             response.contains("content-type: text/html; charset=windows-1252"),
             "{response}"
         );
+        site.stop();
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn des382_root_relative_html_navigation_redirects_back_under_token_prefix() {
+        use std::io::{Read, Write};
+        let folder =
+            std::env::temp_dir().join(format!("desegnos-local-site-nav-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("index.html"), b"<a href=\"/about\">About</a>").unwrap();
+        std::fs::write(
+            folder.join("about.html"),
+            b"<link rel=\"stylesheet\" href=\"about.css\"><h1>About</h1>",
+        )
+        .unwrap();
+        std::fs::write(folder.join("about.css"), b"h1 { color: #2563eb; }").unwrap();
+
+        let mut site = super::LocalSite::default();
+        let url = site.serve(&folder, 1024 * 1024).unwrap();
+        let rest = url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split_once('/'))
+            .unwrap();
+        let port: u16 = rest.0.parse().unwrap();
+        let token = rest.1.trim_end_matches('/');
+
+        let mut stream =
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /about?tab=team HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nReferer: http://127.0.0.1:{port}/{token}/index.html\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 307"),
+            "expected 307 redirect preserving token prefix, got: {resp_str}"
+        );
+        assert!(
+            resp_str
+                .to_ascii_lowercase()
+                .contains(&format!("location: /{token}/about?tab=team").to_ascii_lowercase()),
+            "expected Location header with token prefix, got: {resp_str}"
+        );
+
+        let mut css_stream =
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        css_stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            css_stream,
+            "GET /{token}/about.css HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nReferer: http://127.0.0.1:{port}/{token}/about\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut css_resp = Vec::new();
+        css_stream.read_to_end(&mut css_resp).unwrap();
+        let css_str = String::from_utf8_lossy(&css_resp);
+        assert!(css_str.starts_with("HTTP/1.1 200"), "{css_str}");
+        assert!(css_str.contains("color: #2563eb;"), "{css_str}");
+
         site.stop();
         std::fs::remove_dir_all(&folder).ok();
     }

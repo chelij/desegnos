@@ -62,6 +62,7 @@ impl Project {
                 pointer.validate()?;
                 self.validate_overlay_pointer(&pointer)?;
                 self.validate_scroll_to_section_pointer(&pointer, true)?;
+                self.validate_go_to_page_pointer(&pointer, true)?;
                 self.ensure_no_scroll_conflict(&pointer)?;
                 self.ensure_behaviour_source(&pointer, None)?;
             }
@@ -92,6 +93,7 @@ impl Project {
         pointer.validate()?;
         self.validate_overlay_pointer(&pointer)?;
         self.validate_scroll_to_section_pointer(&pointer, true)?;
+        self.validate_go_to_page_pointer(&pointer, true)?;
         self.ensure_no_scroll_conflict(&pointer)?;
         self.ensure_behaviour_source(&pointer, Some(pointer_id))?;
         *self.pointer_mut(pointer_id)? = pointer;
@@ -109,7 +111,7 @@ impl Project {
         let layout=page.size(*size).ok_or_else(||Error("This layout no longer exists.".into()))?;
         let code=layout.document_source().ok_or_else(||Error("Choose an editable web layer.".into()))?;
         validate_overlay_elements(code,*trigger,*target,settings.close)?;
-        ensure(!self.pointers.iter().any(|p|p.id!=pointer.id&&(p.overlay().is_some()||p.scroll_to_section().is_some())&&p.from==pointer.from),
+        ensure(!self.pointers.iter().any(|p|p.id!=pointer.id&&(p.overlay().is_some()||p.scroll_to_section().is_some()||p.go_to_page().is_some())&&p.from==pointer.from),
             "This trigger already has a built-in click action.")?;
         Ok(())
     }
@@ -252,6 +254,156 @@ impl Project {
         Ok(())
     }
 
+    pub(crate) fn validate_go_to_page_pointer(
+        &self,
+        pointer: &Pointer,
+        check_lock: bool,
+    ) -> Result<()> {
+        if pointer.go_to_page().is_none() {
+            return Ok(());
+        }
+        let PointerSource::Element {
+            page_id,
+            element_id: trigger,
+            size_id: Some(size),
+        } = &pointer.from
+        else {
+            return Err(Error("Choose a trigger layer in a web layout.".into()));
+        };
+        let page = self.page(*page_id)?;
+        ensure(
+            page.output == crate::OutputType::Webpage,
+            "Go to page is available on website layouts.",
+        )?;
+        let layout = page
+            .size(*size)
+            .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+        let code = layout
+            .document_source()
+            .ok_or_else(|| Error("Choose an editable web layer.".into()))?;
+        let index = code.layer_index()?;
+        ensure(
+            index.get(*trigger).is_some(),
+            "The trigger layer is missing.",
+        )?;
+        if check_lock {
+            ensure(
+                !index.locked_by_ancestry(*trigger),
+                "Unlock the selected layer or its group to change Go to page.",
+            )?;
+        }
+        match &pointer.to {
+            PointerTarget::Boundary {
+                page_id: dest_page, ..
+            } => {
+                ensure(
+                    dest_page != page_id,
+                    "Choose a different destination page.",
+                )?;
+                let dest = self.page(*dest_page)?;
+                ensure(
+                    dest.output == crate::OutputType::Webpage,
+                    "Go to page requires a website page destination.",
+                )?;
+            }
+            PointerTarget::Url { url } => {
+                ensure(
+                    crate::validation::valid_link_url(url),
+                    "Enter a valid destination URL.",
+                )?;
+            }
+            _ => {
+                return Err(Error(
+                    "Choose a destination website page or URL.".into(),
+                ));
+            }
+        }
+        ensure(
+            !self.pointers.iter().any(|p| {
+                p.id != pointer.id
+                    && p.play.is_some()
+                    && matches!(
+                        p.from,
+                        PointerSource::Element {
+                            page_id: other_page,
+                            element_id: other_trigger,
+                            size_id: other_size,
+                        } if other_page == *page_id
+                            && other_trigger == *trigger
+                            && other_size.is_none_or(|s| s == *size)
+                    )
+            }),
+            "This trigger already has a click action in this layout.",
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_pointer_go_to_page(
+        &mut self,
+        id: Uuid,
+        to: Option<PointerTarget>,
+        settings: Option<crate::GoToPageSettings>,
+    ) -> Result<()> {
+        let mut pointer = self.pointer_mut(id)?.clone();
+        if let PointerSource::Element {
+            page_id,
+            element_id: trigger,
+            size_id: Some(size),
+        } = &pointer.from
+            && let Ok(page) = self.page(*page_id)
+            && let Some(code) = page.size(*size).and_then(|l| l.document_source())
+        {
+            let index = code.layer_index()?;
+            ensure(
+                !index.locked_by_ancestry(*trigger),
+                "Unlock the selected layer or its group to change Go to page.",
+            )?;
+        }
+        match settings {
+            None => {
+                let Some(previous) = pointer.go_to_page().cloned() else {
+                    return Ok(());
+                };
+                if previous.owned {
+                    self.pointers.retain(|p| p.id != id);
+                    self.prune_requests();
+                    return Ok(());
+                }
+                pointer.play = None;
+                pointer.kind = previous.previous_kind;
+            }
+            Some(mut settings) => {
+                if let Some(previous) = pointer.go_to_page() {
+                    settings.owned = previous.owned;
+                    settings.previous_kind = previous.previous_kind;
+                } else {
+                    ensure(
+                        pointer.play.is_none()
+                            && pointer.wiring.is_none()
+                            && (pointer.kind == PointerKind::Reference
+                                || pointer.comment.trim().is_empty()),
+                        "Remove the existing interaction before adding Go to page.",
+                    )?;
+                    settings.owned = false;
+                    settings.previous_kind = pointer.kind;
+                }
+                if let Some(to) = to {
+                    pointer.to = to;
+                }
+                pointer.kind = PointerKind::Change;
+                pointer.play = Some(crate::PlayAction::GoToPage { settings });
+                pointer.play_comment.clear();
+                pointer.wiring = None;
+                pointer.validate()?;
+                self.validate_go_to_page_pointer(&pointer, true)?;
+            }
+        }
+        pointer.validate()?;
+        self.ensure_behaviour_source(&pointer, Some(id))?;
+        *self.pointer_mut(id)? = pointer;
+        Ok(())
+    }
+
     pub(crate) fn set_pointer_overlay(&mut self,id:Uuid,to:Option<PointerTarget>,settings:Option<crate::OverlaySettings>)->Result<()>{
         let mut pointer=self.pointer_mut(id)?.clone();
         match settings{
@@ -289,8 +441,6 @@ impl Project {
     }
 }
 
-// Use actual DOM ancestry, not editor Fit-group projection. A popover must
-// be a real HTML frame, and the trigger cannot be hidden with its target.
 fn overlay_nodes(code:&crate::SharedPageCode)->dom_query::Document{
     dom_query::Document::from(code.html.as_str())
 }
@@ -309,9 +459,6 @@ fn frame_eligible(code:&crate::SharedPageCode,id:Uuid,node:dom_query::NodeRef<'_
 pub fn overlay_eligible_targets(code:&crate::SharedPageCode,trigger:Uuid)->Vec<(Uuid,String)>{
     let Ok(index)=code.layer_index()else{return vec![]};
     let doc=overlay_nodes(code);let Some(source)=node_for(&doc,trigger)else{return vec![]};
-    // LayerIndex already records nearest authored tagged ancestry (including
-    // through untagged wrappers); scan parsed nodes once rather than reparse
-    // the complete page for every candidate.
     doc.select("[data-d],[data-desegnos-id]").nodes().iter().filter_map(|&node|{
         let id=node.attr("data-d").or_else(||node.attr("data-desegnos-id")).and_then(|s|Uuid::parse_str(&s).ok())?;
         if id==trigger||ancestor(node,source)||ancestor(source,node)||!frame_eligible(code,id,node){return None}
@@ -343,9 +490,6 @@ pub(crate) fn validate_overlay_elements(code:&crate::SharedPageCode,trigger:Uuid
     Ok(())
 }
 
-/// Cached source-side target set, independent of a particular trigger.
-/// Physical ancestry is retained so the caller can exclude a trigger and its
-/// descendants without re-parsing the DOM or rebuilding the cascade.
 #[derive(Debug, Default)]
 pub(crate) struct ScrollSourceTargets {
     sources: std::collections::BTreeSet<Uuid>,
@@ -365,8 +509,6 @@ pub(crate) fn scroll_source_targets_for_width(
         .or_else(|| node.attr("data-desegnos-id"))
         .and_then(|s| Uuid::parse_str(&s).ok());
     let mut counts = BTreeMap::<Uuid, usize>::new();
-    // Count both aliases so ambiguous duplicate hooks cannot resolve to a
-    // wrong target after author edits.
     for node in hooks.nodes() {
         let d=node.attr("data-d").and_then(|s|Uuid::parse_str(&s).ok());
         let legacy=node.attr("data-desegnos-id").and_then(|s|Uuid::parse_str(&s).ok());

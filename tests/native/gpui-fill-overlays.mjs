@@ -34,15 +34,11 @@ export async function verifyFillOverlays({folder,path,input,shot,key,window,pixe
  const withoutOverlays=await save();verify(withoutOverlays,0);await paint('fill-empty-stack',[[0,255,0],[255,255,0],[0,255,0]]);
  await edit('Fill','#9a34c2');const finalBase=await save();verify(finalBase,0);assert.match(finalBase[cssKey],/background-color:\s*#9a34c2/i);await paint('fill-base-after-remove',[[0,255,0],[255,255,0],[0,255,0]]);
  await key('z',['Control']);await delay(400);assert.deepEqual(await save(),withoutOverlays);
- // A spotlight's center is part of the actual paint, not disposable
- // inspector metadata. Verify immediate persistence and stop editing.
  await add();const radial='radial-gradient(circle at 20% 30%, #ff0000 0%, transparent 100%)';await edit('Overlay 1',radial);const spot=await save();verify(spot,1);assert.match(spot[cssKey],/radial-gradient\(circle at 20% 30%/i,'off-center spotlight persists');
  await select();const spotRow=await seek('Overlay 1');await click(dock.right-47,spotRow.top+spotRow.height/2);await delay(350);let panelRows=await panel('fill-spotlight-panel');
  assert.ok(phrase(panelRows,'Add stop'),'gradient editor opens with its stop controls');
  const stop=panelRows.find(w=>/^#?ff0000$/i.test(w.text));
  const tabs=phrase(panelRows,'Solid')??phrase(panelRows,'Linear');assert.ok(tabs,'gradient mode row');
- // OCR may mistake a tiny leading # glyph for another character. The
- // stop color field starts immediately after the swatch under these tabs.
  await click(stop?stop.left+Math.max(8,stop.width/2):dock.left+50,stop?stop.top+stop.height/2:tabs.top+tabs.height/2+27);await delay(150);await key('a',['Control']);await input({action:'text',text:'#123456'});await key('Return');await delay(500);
  const editedSpot=await save();verify(editedSpot,1);assert.match(editedSpot[cssKey],/radial-gradient\(circle at 20% 30%,\s*#123456/i,'gradient stop edit must retain center');
  await key('z',['Control']);await delay(400);assert.deepEqual(await save(),spot);

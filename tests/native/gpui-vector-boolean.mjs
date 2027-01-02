@@ -62,10 +62,8 @@ doc=BeautifulSoup(sys.stdin.read(),'html.parser');print(json.dumps([{"id":p['dat
    const expected=phase==='wrapper'||phase==='wrapper-left'?/shared CSS.*Code/i:phase==='structural'?/structural CSS.*Code/i:/absolute.*parent|absolutely positioned sibling/i;
    assert.match(notice,expected,'actionable refusal: '+notice);if(phase==='wrapper-left')assert.match(notice,/left/i);
    assert.deepEqual(await save(),base,'refusal preserves exact all code blobs');
-   // A refusal never creates an Undo step: the first Undo has nothing to undo.
    await key('z',['Control']);await delay(400);assert.deepEqual(await save(),base);
    if(phase==='structural'){
-     // Same shared selector remains untouched when a different pair is combined.
      await key('Escape');await clickWorld(660,205);await delay(400);await clickWorld(915,425,{modifiers:['Shift']});await delay(350);
      await at(await seek('Combine','guard-unrelated-combine',canvas));await delay(250);await at(await seek('Union','guard-unrelated-union'));await delay(700);
      const valid=await save();assert.equal(compound(valid).length,1);assert.ok(source(valid).c.includes('#first ~ #peer'));
@@ -77,15 +75,12 @@ doc=BeautifulSoup(sys.stdin.read(),'html.parser');print(json.dumps([{"id":p['dat
  await at(await seek('Combine','selection-combine',canvas));await delay(250);await at(await seek('Subtract','subtract-menu'));await delay(700);await shot('ring-attempt');
  let ring=await save();let [r]=compound(ring);assert.ok(r,'compound saved');assert.equal(r.rule,'evenodd');assert.equal((r.d.match(/M/g)||[]).length,2);assert.equal(r.fill,'#ef521c');await shot('ring-after-subtract');
  assert.ok(!source(ring).h.includes(ids.outer)&&!source(ring).h.includes(ids.inner));await undo(base);await redo(ring);
- // Click the empty interior after clearing selection; it must not select the
- // transparent wrapper. The Properties heading is no longer the result.
  await key('Escape');await clickWorld(390,270);await delay(450);await shot('hole-pick');
  const holeWords=await words(join(folder,'hole-pick.png'),dock);
  assert.ok(!phrase(holeWords,'Subtract'),'transparent hole must not select its wrapper');
  await clickWorld(250,155);await delay(350);await clickWorld(250,155,{button:3});await delay(300);
  await at(await seek('Copy as SVG','copy-svg'));await delay(1000);let svg=await clipboardText();
  assert.match(svg,/fill-rule="evenodd"/);assert.ok(!svg.includes('data:image/png'));await writeFile(join(folder,'compound-selection.svg'),svg);
- // Edit an inner contour independently using native Points.
  await clickWorld(250,155);await delay(350);
  let ep=await seek('Edit points','points',dock);await at(ep);await delay(500);
  let a=world(390,190),b=world(400,165);await input({action:'drag',from:a,to:b,hold:300});await delay(600);

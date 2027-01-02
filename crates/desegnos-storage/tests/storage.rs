@@ -1,5 +1,5 @@
 use desegnos_core::{
-    Appearance, BoundaryKind, Command, ElementKind, PageCode, PageSize, Project, Rect, Session,
+    Appearance, BoundaryKind, Command, ElementKind, PageCode, Project, Rect, Session,
     Viewport, digest, empty_element,
 };
 use desegnos_storage::ProjectDatabase;
@@ -314,7 +314,6 @@ fn warm_autosave_tracks_the_edited_layout_root_and_exact_code() {
         .unwrap()
         .css
         .push_str("\r\n/* 你好 */  \r\n");
-    // This script is also the byte representation of the empty identity part.
     changed_again.pages[0].sizes[1].code_mut().unwrap().js = "null".into();
     db.autosave(&changed_again, 3).unwrap();
     let recovered = db.autosave_work().unwrap().unwrap().project;
@@ -1044,7 +1043,6 @@ fn explicit_document_migration_retains_history_and_exact_code_bytes() {
     drop(db);
 
     let t0 = now_millis() + 10_000;
-    // Opening a legacy project is non-destructive: file stays untouched until explicit Save.
     let original_bytes = fs::read(&path).unwrap();
     let db = ProjectDatabase::open_preserving_checkpoint(&path).unwrap();
     let loaded = db.load().unwrap();
@@ -1062,7 +1060,6 @@ fn explicit_document_migration_retains_history_and_exact_code_bytes() {
     assert!(!initial_code.html.is_empty());
     assert!(!initial_code.css.is_empty());
 
-    // Re-opening after explicit save preserves exact code bytes.
     drop(db);
     let db = ProjectDatabase::open(&path).unwrap();
     let reopened = db.load().unwrap().project;
@@ -1071,7 +1068,6 @@ fn explicit_document_migration_retains_history_and_exact_code_bytes() {
         Some(&initial_code)
     );
 
-    // Edit CSS with custom @keyframes + JS, verify autosave, crash recovery, save, and history.
     let mut edited = reopened.clone();
     let custom_css = format!(
         "{}\n@keyframes bounce {{\n  0%, 100% {{ transform: translateY(0); }}\n  50% {{ transform: translateY(-6px); }}\n}}\n",
@@ -1134,7 +1130,6 @@ fn restore_and_compact_fold_wal_and_leave_single_file() {
     project.revision += 1;
     db.save(&project, &[], Some("Second"), 1_000_000).unwrap();
 
-    // Activate WAL via CheckpointQueue, flush it, then drop the writer before restore/compact.
     let queue = desegnos_storage::CheckpointQueue::start(&db, |_| {}).unwrap();
     project.name = "Autosaved".into();
     project.revision += 1;
@@ -1145,13 +1140,11 @@ fn restore_and_compact_fold_wal_and_leave_single_file() {
     let wal = path.with_file_name("single-file.desegnos-wal");
     let shm = path.with_file_name("single-file.desegnos-shm");
 
-    // Restore folds WAL back to DELETE and removes sidecars.
     let restored = db.restore(v1, 2_000_000).unwrap();
     assert_eq!(restored.name, "Storage");
     assert!(!wal.exists(), "restore must remove -wal sidecar");
     assert!(!shm.exists(), "restore must remove -shm sidecar");
 
-    // Subsequent autosave can reopen WAL cleanly, and compact folds it back to a single file.
     let queue2 = desegnos_storage::CheckpointQueue::start(&db, |_| {}).unwrap();
     let mut edited = restored.clone();
     edited.name = "After restore".into();
@@ -1195,10 +1188,6 @@ fn canonical_projection_preflight_never_rewrites_v14_or_v15_database() {
             if let Some(old_source) = size.code()
                 && projection.code.html == old_source.html
             {
-                // Author source can now remain exactly as written when
-                // the only compiled differences are asset linker scaffolding.
-                // Recompile that source with no old artwork tree and prove
-                // the original browser markup is still produced byte-for-byte.
                 let mut render_only = project.clone();
                 let layout = render_only.pages[0].sizes.iter_mut().find(|layout| layout.id==size.id).unwrap();
                 layout.replace_legacy_elements(Default::default());
@@ -1208,8 +1197,6 @@ fn canonical_projection_preflight_never_rewrites_v14_or_v15_database() {
             } else {
                 assert_eq!(projection.code.html, reference.html);
             }
-            // A fallback for a project token must stay live, not become a
-            // frozen authored override inside the persisted source.
             assert_eq!(painted_candidate.css, reference.css);
             assert_eq!(projection.assets, reference.assets);
             assert!(!projection.code.layer_index().unwrap().roots().is_empty());
@@ -1327,8 +1314,6 @@ fn document_only_layout_commands_persist_no_model_and_recover_exact_source() {
     assert_eq!(session.project().pages[0].sizes[0].code(), Some(&initial));
     session.redo().unwrap();
     assert_eq!(&session.project().pages, &updated.pages);
-    // The editor stores pending work outside the user's saved file. A direct
-    // ProjectDatabase::autosave writes its target, so exercise recovery on a copy.
     let work_path = tmp.path("Pending.desegnos");
     fs::copy(&path, &work_path).unwrap();
     let original_digest = digest(&fs::read(&path).unwrap());

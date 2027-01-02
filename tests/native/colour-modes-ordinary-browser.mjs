@@ -1,5 +1,3 @@
-// Actual export snapshots from the core variant lifecycle; verify no local
-// selector or earlier author layer suppresses the ordinary project default.
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {mkdir,writeFile,readFile} from 'node:fs/promises';
@@ -25,8 +23,6 @@ for(const snapshot of ['initial','removed','removal-undone']){
    assert.ok(s.gradient.includes(s.surface),JSON.stringify(s));all[snapshot+'-'+width+'-'+mode]=s;
    const image=await call('Page.captureScreenshot',{format:'png',fromSurface:true});await writeFile(join(folder,snapshot+'-'+width+'-'+mode+'.png'),Buffer.from(image.data,'base64'));
   }
-  // The earlier authored-head layer must still win on :root, not merely
-  // override an inherited value on a separate child.
   await evaluate(`(()=>{const f=[...document.querySelectorAll('iframe.desegnos-layout')].find(x=>x.offsetWidth),d=f?f.contentDocument:document;const style=[...d.querySelectorAll('style')].find(x=>x.textContent.includes('authored-head'));style.textContent+='@layer authored-head{:root{--colour-${pin}:#aa4488}}';return true})()`);
   assert.equal((await read()).surface,'rgb(170, 68, 136)','earlier authored root layer wins');
  });

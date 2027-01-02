@@ -1,6 +1,6 @@
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ElementOperation, GenerationCandidate,
-    GenerationCapabilities, PageSize, PendingRequest, PlayAction, Pointer, PointerSource,
+    GenerationCapabilities, PendingRequest, PlayAction, Pointer, PointerSource,
     PointerTarget, Project, Rect, ReferenceItem, ReferenceKind, RequestTarget, Session,
     ValidationEventKind, Viewport, apply_generation_output, empty_element,
 };
@@ -1094,9 +1094,6 @@ fn a_boundary_behaviour_from_a_generation_reply_is_planned_for_export() {
     assert_eq!(plan.pointers[0].id, pointer.id);
     assert_eq!(plan.pointers[0].comment, behaviour);
 
-    // Treat this generated page as an existing project on the next Open.
-    // It exercises adjacent interaction hooks, nested authored sections and
-    // pending generated-behaviour ownership together rather than as toy layers.
     let canonical=desegnos_core::prepare_document_open(&applied).unwrap_or_else(|| panic!(
         "generated website is not losslessly convertible: {:?}",
         desegnos_core::prepare_document_projects(&applied).err(),

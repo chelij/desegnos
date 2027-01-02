@@ -155,7 +155,7 @@ pub fn website_assets(html: &str) -> WebsiteAssets {
     assets
 }
 
-pub fn css_urls(css: &str) -> Vec<String> {
+pub(crate) fn raw_css_urls(css: &str) -> Vec<String> {
     fn string_end(bytes: &[u8], start: usize) -> usize {
         let mut end = start + 1;
         while end < bytes.len() {
@@ -224,7 +224,6 @@ pub fn css_urls(css: &str) -> Vec<String> {
     for reference in references {
         let reference = reference.trim();
         if !reference.is_empty()
-            && !reference.starts_with("data:")
             && !reference.starts_with('#')
             && !urls.iter().any(|value| value == reference)
         {
@@ -232,6 +231,13 @@ pub fn css_urls(css: &str) -> Vec<String> {
         }
     }
     urls
+}
+
+pub fn css_urls(css: &str) -> Vec<String> {
+    raw_css_urls(css)
+        .into_iter()
+        .filter(|reference| !reference.to_ascii_lowercase().starts_with("data:"))
+        .collect()
 }
 
 #[cfg(test)]

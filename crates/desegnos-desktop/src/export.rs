@@ -109,6 +109,7 @@ struct ExportJob {
     connection: Option<Connection>,
     mode: GenerationMode,
     pdf_mode: String,
+    include_presenter_notes: bool,
     cancellation: CancellationToken,
 }
 
@@ -161,7 +162,6 @@ impl ExportSource {
         let project = workspace
             .project()
             .map_err(|_| ExportFailure::Stale(STALE_EXPORT))?;
-        // Alternatives can share the same project ID, revision, and (on Create) session.
         if project.id != self.project_id || workspace.working_version()? != self.working_version {
             return Err(ExportFailure::Stale(STALE_EXPORT));
         }
@@ -323,8 +323,6 @@ impl ExportService {
             .retain(|id, _| record.behaviours.contains_key(id));
         record.behaviours.extend(bundle.behaviours.clone());
         record.pointers.extend(bundle.pointers.clone());
-        // Only live projects are cached in memory. Merge with the persisted
-        // records so evicting a closed project never erases its stored code.
         let mut persisted = read_accepted(&self.directory);
         persisted.insert(project.id, record.clone());
         fs::create_dir_all(&self.directory).map_err(message)?;
@@ -387,11 +385,16 @@ fn create_default_destination(app: &AppHandle, path: &str) -> NativeResult<()> {
     Ok(())
 }
 
-fn trusted_destination(path: String) -> NativeResult<PathBuf> {
-    let path = PathBuf::from(path);
-    if !path.is_absolute() {
-        return Err("Choose an absolute destination folder.".into());
+fn host_native_export_path(raw: &str, err_msg: &str) -> NativeResult<PathBuf> {
+    let path = PathBuf::from(raw);
+    if !desegnos_core::is_safe_host_absolute_dir(&path) {
+        return Err(err_msg.into());
     }
+    Ok(path)
+}
+
+fn trusted_destination(path: String) -> NativeResult<PathBuf> {
+    let path = host_native_export_path(&path, "Choose an absolute destination folder.")?;
     let metadata = fs::symlink_metadata(&path)
         .map_err(|_| "Choose an existing destination folder.".to_string())?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -472,9 +475,11 @@ pub async fn prepare_export(
     build_behaviours: Option<bool>,
     background: Option<bool>,
     pdf_mode: Option<String>,
+    include_presenter_notes: Option<bool>,
 ) -> Result<ExportJobView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command
         .run_async(async {
+            let include_presenter_notes = include_presenter_notes.unwrap_or(true);
             let (project, source) = {
                 let workspace = workspace.locked();
                 let project = workspace.project()?;
@@ -580,11 +585,13 @@ pub async fn prepare_export(
                     estimate_export(&ai, &plan, &snapshot, project.generation_mode)?;
                 Some(connection)
             } else {
-                let (rendered, warnings) = render_static(&app, &project, &plan, preview, &pdf_mode);
+                let (rendered, warnings) =
+                    render_static(&app, &project, &plan, preview, &pdf_mode)?;
                 let mut bundle =
                     desegnos_core::direct_export_bundle_with_rendered(&project, &plan, rendered)
                         .map_err(message)?;
                 bundle.warnings.extend(warnings);
+                attach_presenter_notes_pdf(&project, &plan, preview, include_presenter_notes, &mut bundle);
                 let written = commit(
                     &workspace,
                     &site,
@@ -628,6 +635,7 @@ pub async fn prepare_export(
                     connection,
                     mode: project.generation_mode,
                     pdf_mode,
+                    include_presenter_notes,
                     cancellation: CancellationToken::new(),
                 },
             );
@@ -691,33 +699,127 @@ fn normalize_pdf_mode(raw: Option<&str>) -> String {
     }
 }
 
+fn has_canonical_document_slides(project: &Project, plan: &ExportPlan) -> bool {
+    plan.pages
+        .iter()
+        .filter(|page| page.output == desegnos_core::OutputType::Slide)
+        .any(|page| {
+            project
+                .page(page.page_id)
+                .ok()
+                .and_then(|source| source.base_size().code())
+                .is_some()
+        })
+}
+
+fn missing_canonical_document_images<'a>(
+    project: &Project,
+    plan: &'a ExportPlan,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Vec<&'a str> {
+    plan.pages
+        .iter()
+        .filter(|page| page.output == desegnos_core::OutputType::Image)
+        .filter(|page| !files.contains_key(&page.file))
+        .filter(|page| {
+            project
+                .page(page.page_id)
+                .ok()
+                .and_then(|source| source.base_size().code())
+                .is_some()
+        })
+        .map(|page| page.file.as_str())
+        .collect()
+}
+
+fn capture_failure_detail(warnings: &[String], file: &str) -> String {
+    let prefix = format!("{file} used the built-in renderer");
+    warnings
+        .iter()
+        .rev()
+        .find(|warning| warning.starts_with(&prefix))
+        .and_then(|warning| warning.strip_prefix(&prefix))
+        .map(|tail| tail.trim_start_matches(['.', ':', ' ']).trim())
+        .filter(|tail| !tail.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Browser rendering did not return output.".to_owned())
+}
+
+fn attach_presenter_notes_pdf(
+    project: &Project,
+    plan: &ExportPlan,
+    preview: bool,
+    include_presenter_notes: bool,
+    bundle: &mut ExportBundle,
+) {
+    if preview || !include_presenter_notes {
+        return;
+    }
+    match crate::browser_capture::render_presenter_notes_pdf(project, plan) {
+        Ok(Some(bytes)) => {
+            bundle.files.insert("slides-notes.pdf".into(), bytes);
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            bundle.warnings.push(format!(
+                "Presenter notes PDF could not be exported: {reason}"
+            ));
+        }
+    }
+}
+
 fn render_static(
     app: &AppHandle,
     project: &Project,
     plan: &ExportPlan,
     preview: bool,
     pdf_mode: &str,
-) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
+) -> Result<(BTreeMap<String, Vec<u8>>, Vec<String>), String> {
     if preview {
-        return (BTreeMap::new(), Vec::new());
+        return Ok((BTreeMap::new(), Vec::new()));
     }
-    match pdf_mode {
-        // Printing CSS cross-fade and blend as vectors silently changes
-        // the artwork. The mixed CEF route retains vector pages and uses
-        // screen snapshots only for the affected slides, with disclosure.
-        "vector" | "text" if crate::canvas_capture::deck_needs_layered_print(project,plan) =>
-            crate::canvas_capture::render(app, project, plan, true),
-        "vector" | "text" => {
-            let (mut files, mut warnings) =
-                crate::canvas_capture::render(app, project, plan, false);
-            let (pdf_files, pdf_warnings) =
-                crate::browser_capture::render_static(project, plan, true, false);
+    let (mut files, mut warnings) = crate::canvas_capture::render(app, project, plan, true);
+
+    let slide_file = plan
+        .pages
+        .iter()
+        .find(|page| page.output == desegnos_core::OutputType::Slide)
+        .map(|page| page.file.clone());
+
+    if let Some(ref file) = slide_file
+        && !files.contains_key(file)
+        && matches!(pdf_mode, "vector" | "text")
+        && !crate::canvas_capture::deck_needs_layered_print(project, plan)
+        && crate::browser_capture::find_headless_browser().is_some()
+    {
+        let (pdf_files, pdf_warnings) =
+            crate::browser_capture::render_static(project, plan, true, false);
+        if pdf_files.contains_key(file) {
+            let prefix = format!("{file} used the built-in renderer");
+            warnings.retain(|warning| !warning.starts_with(&prefix));
             files.extend(pdf_files);
             warnings.extend(pdf_warnings);
-            (files, warnings)
         }
-        _ => crate::canvas_capture::render(app, project, plan, true),
     }
+
+    if let Some(ref file) = slide_file
+        && !files.contains_key(file)
+        && has_canonical_document_slides(project, plan)
+    {
+        let detail = capture_failure_detail(&warnings, file);
+        return Err(format!(
+            "Could not export {file}: browser PDF rendering failed ({detail})."
+        ));
+    }
+    let missing_images = missing_canonical_document_images(project, plan, &files);
+    if let Some(file) = missing_images.first() {
+        let detail = capture_failure_detail(&warnings, file);
+        return Err(format!(
+            "Could not export {file}: browser image rendering failed ({detail})."
+        ));
+    }
+
+    Ok((files, warnings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -733,8 +835,6 @@ fn commit(
     preview_page: Option<&str>,
     background: bool,
 ) -> Result<ExportResultView, ExportFailure> {
-    // Hold ownership until the output and record are both published. A branch switch
-    // must not occur between checking the source, writing files, and recording export.
     let mut workspace = workspace.locked();
     source.check(&workspace)?;
     if preview && !bundle.behaviours.is_empty() {
@@ -752,8 +852,6 @@ fn commit(
     }
     let mut preview_file = String::new();
     let (path, file_count) = if preview {
-        // Preview writes to an ephemeral temporary folder and does not mutate workspace
-        // state after recording behaviours above; release the lock before disk I/O and serve.
         drop(workspace);
         let folder = preview_folder.ok_or("A preview needs its temporary folder.")?;
         let mut export = take_export_website(bundle);
@@ -873,7 +971,6 @@ pub async fn start_export(
             };
             let mut provider_error = None;
             let result: Result<_, ExportFailure> = async {
-                // A stale prepared job must not even begin provider authentication.
                 source.check(&workspace.locked())?;
                 let access = resolve(&ai, &chatgpt, &connection, &cancellation)
                     .await
@@ -931,7 +1028,7 @@ fn finish(
     result: Result<ProviderResponse, ExportFailure>,
 ) -> NativeResult<ExportJobView> {
     let job_id = plan.job_id;
-    let (destination, preview, background, preview_folder, pdf_mode, cancellation) = {
+    let (destination, preview, background, preview_folder, pdf_mode, include_presenter_notes, cancellation) = {
         let guard = service.locked();
         let job = guard
             .jobs
@@ -943,6 +1040,7 @@ fn finish(
             job.background,
             job.preview_folder.clone(),
             job.pdf_mode.clone(),
+            job.include_presenter_notes,
             job.cancellation.clone(),
         )
     };
@@ -974,12 +1072,19 @@ fn finish(
                         let reply = desegnos_core::parse_export_reply(plan, &response.text)
                             .map_err(message)?;
                         let (rendered, warnings) =
-                            render_static(app, &project, plan, preview, &pdf_mode);
+                            render_static(app, &project, plan, preview, &pdf_mode)?;
                         let mut bundle = desegnos_core::ai_export_bundle_with_rendered(
                             &project, plan, &reply, rendered,
                         )
                         .map_err(message)?;
                         bundle.warnings.extend(warnings);
+                        attach_presenter_notes_pdf(
+                            &project,
+                            plan,
+                            preview,
+                            include_presenter_notes,
+                            &mut bundle,
+                        );
                         if cancellation.is_cancelled() {
                             return record_cancelled(service, job_id).map_err(ExportFailure::from);
                         }
@@ -1075,7 +1180,10 @@ fn apply_comment(
         .as_ref()
         .filter(|record| !record.destination.is_empty())
         .ok_or("Export once before rewriting a pointer comment.")?;
-    let path = PathBuf::from(&record.destination);
+    let path = host_native_export_path(
+        &record.destination,
+        "The previous export destination belongs to another operating system. Export to a local folder on this device first.",
+    )?;
     let files = read_export_folder(&path, MAX_CHECK_BYTES).map_err(message)?;
     let fingerprint = pointer_fingerprints(&files)
         .get(&pointer_id)
@@ -1165,7 +1273,13 @@ pub fn recheck_export(
                 readable: false,
             });
         }
-        let path = PathBuf::from(&record.destination);
+        let Ok(path) = host_native_export_path(&record.destination, "") else {
+            return Ok(ExportCheck {
+                states: project.pointer_states(),
+                last_export: Some(record),
+                readable: false,
+            });
+        };
         match read_export_folder(&path, MAX_CHECK_BYTES) {
             Ok(files) => Ok(ExportCheck {
                 states: project.pointer_states_with_fingerprints(&pointer_fingerprints(&files)),
@@ -1205,7 +1319,11 @@ pub async fn keep_pointer_code(
                 .clone()
                 .filter(|record| !record.destination.is_empty())
                 .ok_or("Export once before rewriting a pointer comment.")?;
-            let files = read_export_folder(&PathBuf::from(&record.destination), MAX_CHECK_BYTES)
+            let dest_path = host_native_export_path(
+                &record.destination,
+                "The previous export destination belongs to another operating system. Export to a local folder on this device first.",
+            )?;
+            let files = read_export_folder(&dest_path, MAX_CHECK_BYTES)
                 .map_err(message)?;
             let marked = marked_pointer_code(&files, pointer_id);
             if marked.trim().is_empty() {
@@ -1257,6 +1375,7 @@ pub async fn keep_pointer_code(
                     connection: Some(connection),
                     mode: project.generation_mode,
                     pdf_mode: normalize_pdf_mode(None),
+                    include_presenter_notes: true,
                     cancellation: CancellationToken::new(),
                 },
             );
@@ -1297,7 +1416,10 @@ pub fn open_export_folder(
         if record.destination != path {
             return Err("That folder is not this project's last export.".into());
         }
-        let folder = PathBuf::from(&path);
+        let folder = host_native_export_path(
+            &path,
+            "The last export folder belongs to another operating system. Export to a local folder on this device first.",
+        )?;
         if !folder.is_dir() {
             return Err("The last export folder is no longer there. Export again.".into());
         }
@@ -1321,7 +1443,10 @@ pub fn open_in_browser(
             .clone()
             .filter(|record| !record.destination.is_empty())
             .ok_or("Export once before opening the result in a browser.")?;
-        let path = PathBuf::from(&record.destination);
+        let path = host_native_export_path(
+            &record.destination,
+            "The last export folder belongs to another operating system. Export to a local folder on this device first.",
+        )?;
         if !path.is_dir() {
             return Err("The last export folder is no longer there. Export again.".into());
         }
@@ -1444,6 +1569,7 @@ mod tests {
                     connection: None,
                     mode: project.generation_mode,
                     pdf_mode: normalize_pdf_mode(None),
+                    include_presenter_notes: false,
                     cancellation: CancellationToken::new(),
                 },
             );
@@ -1570,6 +1696,113 @@ mod tests {
                 .unwrap()
                 .request_count,
             0
+        );
+    }
+
+    #[test]
+    fn host_native_export_path_rejects_foreign_os_and_device_namespaces() {
+        for bad in [
+            "",
+            "relative/path",
+            r"\\.\C:\",
+            r"\\./C:\fixture",
+            r"\\./pipe\fixture",
+            r"\\?/GLOBALROOT\fixture",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"\\.\pipe\docker_engine",
+        ] {
+            assert!(
+                super::host_native_export_path(bad, "invalid").is_err(),
+                "must reject device/invalid path: {bad}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                super::host_native_export_path("/Users/alice/site", "foreign").is_err(),
+                "POSIX path must not be accepted as host-native on Windows"
+            );
+            for ok in [
+                r"C:\Users\alice\site",
+                "C:/Users/alice/My Site",
+                r"\\?\C:\Users\alice\site",
+                r"\\?\UNC\fictional-desegnos-fixture\share",
+                r"\\?\UNC\fictional-desegnos-fixture\share\",
+                r"\\?\UNC\fictional-desegnos-fixture\share\nested",
+                r"\\fictional-desegnos-fixture\share",
+                r"\\fictional-desegnos-fixture\share\",
+                r"\\fictional-desegnos-fixture\share\nested",
+            ] {
+                assert!(
+                    super::host_native_export_path(ok, "ok").is_ok(),
+                    "expected valid Windows host-native export path: {ok}"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                super::host_native_export_path(r"C:\Users\alice\site", "foreign").is_err(),
+                "Windows path must not be accepted as host-native on Unix"
+            );
+            assert!(
+                super::host_native_export_path("/home/alice/site", "ok").is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn des336_canonical_slide_and_image_fail_truthfully_when_browser_unavailable() {
+        let deck = Project::untitled_document(
+            "DES336 Failure Guard".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SlideDeck,
+        )
+        .unwrap();
+        let page_ids: Vec<Uuid> = deck.pages.iter().map(|p| p.id).collect();
+        let plan = desegnos_core::plan_export(&deck, &page_ids, Uuid::new_v4()).unwrap();
+        assert!(super::has_canonical_document_slides(&deck, &plan));
+
+        let social = Project::untitled_document(
+            "DES336 Image Guard".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SocialImage,
+        )
+        .unwrap();
+        let social_ids: Vec<Uuid> = social.pages.iter().map(|p| p.id).collect();
+        let social_plan = desegnos_core::plan_export(&social, &social_ids, Uuid::new_v4()).unwrap();
+        assert_eq!(
+            super::missing_canonical_document_images(&social, &social_plan, &BTreeMap::new()).len(),
+            1
+        );
+
+        let legacy_deck = Project::untitled(
+            "Legacy Deck".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SlideDeck,
+        )
+        .unwrap();
+        let legacy_ids: Vec<Uuid> = legacy_deck.pages.iter().map(|p| p.id).collect();
+        let legacy_plan =
+            desegnos_core::plan_export(&legacy_deck, &legacy_ids, Uuid::new_v4()).unwrap();
+        assert!(!super::has_canonical_document_slides(&legacy_deck, &legacy_plan));
+
+        let legacy_social = Project::untitled(
+            "Legacy Social".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SocialImage,
+        )
+        .unwrap();
+        let legacy_social_ids: Vec<Uuid> = legacy_social.pages.iter().map(|p| p.id).collect();
+        let legacy_social_plan =
+            desegnos_core::plan_export(&legacy_social, &legacy_social_ids, Uuid::new_v4()).unwrap();
+        assert!(
+            super::missing_canonical_document_images(
+                &legacy_social,
+                &legacy_social_plan,
+                &BTreeMap::new()
+            )
+            .is_empty()
         );
     }
 }

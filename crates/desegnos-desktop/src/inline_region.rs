@@ -5,9 +5,6 @@ use serde_json::{Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 use uuid::Uuid;
 
-/// For a new page-root layer, a wholly separate box is usually a mistaken
-/// origin. Keep partial overlaps (badges, glows, etc.) and leave existing
-/// layers and explicitly page-wide placements alone.
 pub(super) fn anchor_new_root(mut rect: Rect, area: Rect) -> Rect {
     if !overlaps(rect, area) {
         rect.x = area.x;
@@ -52,8 +49,6 @@ fn new_authored_outside(before: &Authored, after: &Authored, area: Rect) -> Outs
                 unmatched.push(rect);
             }
         }
-        // Same-signature existing artwork can reflow elsewhere on the page.
-        // Count net new outside instances after matching unchanged boxes.
         issues.extend(unmatched.into_iter().skip(prior.len()).map(|rect| (key.clone(), rect)));
     }
     issues
@@ -188,7 +183,6 @@ pub(super) fn target_region_context_in_layout(
 }
 
 fn selected_targets(project: &Project, ids: &[Uuid], selected_layout: Option<super::Layout>, measured: Option<&super::MeasuredLayout>) -> (Vec<Value>, Vec<Value>) {
-    // Resolve each owning artboard once; its bounds are in page-local pixels.
     let mut pages = BTreeMap::<(Uuid, Uuid), Vec<Uuid>>::new();
     let mut remaining: BTreeSet<_> = ids.iter().copied().collect();
     let mut source = Vec::new();
@@ -275,8 +269,6 @@ fn find_target<'a>(
     bounds: &BTreeMap<Uuid, Rect>,
 ) -> Option<(&'a Element, Rect)> {
     elements.iter().find_map(|element| {
-        // The renderer omits nonpainted layers. Their authored frame is still an
-        // anchor if selected from Layers, and is relative to the parent.
         let rect = bounds.get(&element.id).copied().unwrap_or(Rect {
             x: origin[0] + element.rect.x,
             y: origin[1] + element.rect.y,

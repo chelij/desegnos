@@ -407,8 +407,6 @@ mod tests {
         assert!(state.room_for(&project, base));
         push_pending(&mut state, project.clone());
 
-        // Cloned snapshots share the same Arc<[u8]> payload, so 3 queued
-        // snapshots only count the 15 MiB payload once and fit within 32 MiB.
         assert!(state.room_for(&project, base));
         push_pending(&mut state, project.clone());
         assert!(state.room_for(&project, base));
@@ -444,8 +442,6 @@ mod tests {
         assert!(state.room_for(&first, estimated_base_bytes(&first)));
         push_pending(&mut state, first);
 
-        // Second snapshot carries a distinct 20 MiB Arc<[u8]> payload; combined
-        // 40 MiB exceeds the 32 MiB budget until the first snapshot drains.
         let second_base = estimated_base_bytes(&second);
         assert!(
             !state.room_for(&second, second_base),
@@ -477,7 +473,6 @@ mod tests {
         let before = state.queued_bytes_with(Some((&first, base)));
         assert_eq!(first_pic.retained_data_uri_len(), 0);
 
-        // Encoding a Base64 data URI on demand must not permanently retain it in RAM.
         let data_uri_len = first_pic.data_uri().len();
         assert!(data_uri_len > 0);
         assert_eq!(first_pic.retained_data_uri_len(), 0);
@@ -485,8 +480,6 @@ mod tests {
         let after = state.queued_bytes_with(Some((&first, base)));
         assert_eq!(after, before);
 
-        // A second distinct 12 MiB picture stays at 24 MiB total (fitting within the
-        // 32 MiB budget) even after encoding its data URI on demand.
         let mut second = first.clone();
         second.pictures.clear();
         let second_pic = gif_picture(12 * 1024 * 1024, 4);

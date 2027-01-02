@@ -19,8 +19,6 @@ use uuid::Uuid;
 const DESCRIPTION: &str = "request history record";
 const OWNERS: &str = "request owners";
 
-/// Requests are attached to a local working file and alternative, not just its
-/// embedded project ID. A backup can contain identical project and layer IDs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OwnerKey {
     path: Option<PathBuf>,
@@ -76,8 +74,6 @@ pub(crate) fn owner(data: &Path, project: Uuid, key: OwnerKey) -> NativeResult<U
     })
 }
 
-/// A first save or an alternative rename keeps the original owner. A new
-/// alternative gets a new ID even if it reuses a previously deleted name.
 pub(crate) fn move_owner(
     data: &Path,
     project: Uuid,
@@ -113,8 +109,14 @@ pub struct RequestDetail {
     pub(crate) status: String,
     pub(crate) summary: Option<String>,
     pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) conflicts: Vec<crate::doc_ops::Conflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) proposed_layouts: Vec<crate::inline_edit::ProposedLayoutCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) variation_count: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) variation_finish_reasons: Vec<Option<String>>,
     pub(crate) page_id: Option<Uuid>,
@@ -161,7 +163,10 @@ impl RequestDetail {
             status: view.status.clone(),
             summary: view.summary.clone(),
             error: view.error.clone(),
+            conflicts: view.conflicts.to_vec(),
+            proposed_layouts: view.proposed_layouts.clone(),
             finish_reason: view.finish_reason.clone(),
+            variation_count: Some(view.variation_count),
             variation_finish_reasons: view
                 .variations
                 .iter()
@@ -178,11 +183,18 @@ impl RequestDetail {
         }
     }
 
-    pub(crate) fn reconcile(&mut self, active: Option<Uuid>) {
+    pub(crate) fn reconcile(&mut self, active: Option<Uuid>) -> bool {
         if self.status == "working" && active != Some(self.request_id) {
             self.status = "interrupted".into();
             self.error = Some("Desegnos closed before this request finished.".into());
+            return true;
         }
+        if self.status == "variations" && active != Some(self.request_id) {
+            self.status = "cancelled".into();
+            self.summary = Some("Variations ended when the session closed.".into());
+            return true;
+        }
+        false
     }
 }
 
@@ -219,8 +231,21 @@ fn read(path: &Path, project: Uuid, id: Uuid) -> NativeResult<RequestDetail> {
 
 pub(crate) fn get(data: &Path, project: Uuid, id: Uuid) -> NativeResult<RequestDetail> {
     let dir = directory(data, project);
+    if !dir.exists() {
+        return Err(
+            "This request record could not be found in Request History. Return to the list to refresh."
+                .into(),
+        );
+    }
     regular_directory(&dir, DESCRIPTION)?;
-    read(&dir.join(format!("{id}.json")), project, id)
+    let path = dir.join(format!("{id}.json"));
+    if !path.exists() {
+        return Err(
+            "This request record could not be found in Request History. Return to the list to refresh."
+                .into(),
+        );
+    }
+    read(&path, project, id)
 }
 
 pub(crate) fn find_thread(

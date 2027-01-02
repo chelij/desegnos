@@ -181,9 +181,6 @@ impl VectorPath {
         Ok(())
     }
 
-    /// Returns `true` when this path is a closed, simple contour with no duplicate
-    /// vertices, backtracking bridges, or self-intersecting chords (used to guard
-    /// Website SVG anti-aliasing seam strokes so hole bridges are never stroked).
     pub fn is_simple_closed_contour(&self) -> bool {
         let n = self.nodes.len();
         if !self.closed || n < 3 {
@@ -259,7 +256,6 @@ impl VectorPath {
         true
     }
 
-    /// Builds a tight `Rect` and normalized `VectorPath` (`0.0..=1.0`) from canvas-space nodes.
     pub fn from_world_nodes(world_nodes: &[PathNode], closed: bool) -> Option<(Rect, Self)> {
         if world_nodes.len() < 2 {
             return None;
@@ -346,7 +342,6 @@ impl VectorPath {
         ))
     }
 
-    /// Converts canvas-space nodes into coordinates normalized to an existing `rect` (for clips).
     pub fn normalized_to_rect(world_nodes: &[PathNode], rect: Rect, closed: bool) -> Option<Self> {
         if world_nodes.len() < 2 || rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
@@ -369,11 +364,6 @@ impl VectorPath {
         Some(Self { nodes, closed })
     }
 
-    /// Returns a copy of this path with sharp corners rounded by `radii` in `width × height` space.
-    ///
-    /// Curved vertices (those with incoming or outgoing Bézier handles) and open-path endpoints
-    /// are preserved unchanged. Fillet distances are clamped to half of each adjacent segment so
-    /// adjacent corners never overlap.
     pub fn rounded(&self, width: f64, height: f64, radii: CornerRadii) -> Self {
         let n = self.nodes.len();
         if n < 3 || width <= 0.0 || height <= 0.0 || radii.max_radius() <= 0.01 {
@@ -489,7 +479,6 @@ impl VectorPath {
         }
     }
 
-    /// Maps normalized `0.0..=1.0` nodes back into canvas world coordinates for `rect`.
     pub fn to_world_nodes(&self, rect: Rect) -> Vec<PathNode> {
         let map = |x: f64, y: f64| -> [f64; 2] {
             [rect.x + x * rect.width, rect.y + y * rect.height]
@@ -508,8 +497,6 @@ impl VectorPath {
             .collect()
     }
 
-    /// Formats SVG `<path d="...">` data scaled to `(width, height)` with optional `(offset_x, offset_y)`.
-    /// Pass `(1.0, 1.0, 0.0, 0.0)` for `clipPathUnits="objectBoundingBox"`.
     pub fn to_svg_path_data(&self, width: f64, height: f64, offset_x: f64, offset_y: f64) -> String {
         use std::fmt::Write as _;
         if self.nodes.is_empty() {
@@ -949,8 +936,6 @@ pub struct CssGradient {
     pub angle: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner: Option<GradientCorner>,
-    /// CSS radial ending shape/extent and position, independent of stops.
-    /// None retains the editor's default centred circle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radial_prelude: Option<String>,
     pub stops: Vec<GradientStop>,
@@ -1074,8 +1059,6 @@ impl CssGradient {
                 (GradientKind::Linear, angle, corner, None, linear.items)
             }
             Gradient::Radial(radial) if radial.vendor_prefix == VendorPrefix::None => {
-                // The typed ending shape and position are meaningful CSS,
-                // not a display-only label. Keep both through stop edits.
                 let mut prelude = radial.shape.to_css_string(PrinterOptions::default()).ok()?;
                 if !radial.position.is_center() {
                     prelude.push_str(" at ");
@@ -1115,14 +1098,14 @@ impl CssGradient {
                     }
                     Some(pct)
                 }
+                Some(DimensionPercentage::Dimension(
+                    lightningcss::values::length::LengthValue::Px(px),
+                )) if px.abs() < 1e-6 => Some(0.0),
                 Some(_) => return None,
             };
             positions.push(position);
             stops.push(GradientStop { color, position: 0.0 });
         }
-        // CSS stop fixup: unspecified first/last are 0/100; explicit
-        // positions may not go backwards; distribute omitted stops within
-        // their nearest explicitly positioned neighbours.
         positions[0] = Some(positions[0].unwrap_or(0.0));
         positions[count - 1] = Some(positions[count - 1].unwrap_or(100.0));
         let mut prev = 0usize;
@@ -1142,8 +1125,6 @@ impl CssGradient {
 
     pub fn to_css(&self) -> String {
         fn fmt_num(v: f64) -> String {
-            // Avoid rounding away meaningful CSS angle/stop precision on
-            // every inspector edit; trim float parser noise.
             let rounded = (v * 100_000.0).round() / 100_000.0;
             if (rounded - rounded.round()).abs() < 1e-6 {
                 format!("{}", rounded.round() as i64)
@@ -1252,8 +1233,6 @@ pub struct ElementSizing {
     pub width: SizingMode,
     #[serde(default)]
     pub height: SizingMode,
-    // Older text boxes marked Fixed could still follow the browser's natural
-    // dimensions. Record when a size edit explicitly fixes a text axis.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_text_width: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1417,7 +1396,6 @@ impl ColorFilter {
         )
     }
 
-    /// 4×5 RGBA color matrix interpolated linearly between identity (`0.0`) and full effect (`1.0`).
     pub fn matrix(&self) -> [f64; 20] {
         let mut s = self.strength.clamp(0.0, 1.0);
         let full: [f64; 20] = match self.kind {
@@ -1452,7 +1430,6 @@ impl ColorFilter {
                 0.0, 0.0, 0.0, 1.0, 0.0,
             ],
             ColorFilterKind::Tint([r, g, b, a]) => {
-                // Tint blends RGB without filling transparent pixels or changing their alpha.
                 s *= f64::from(a) / 255.0;
                 [
                     0.0, 0.0, 0.0, 0.0, f64::from(r) / 255.0,
@@ -1766,16 +1743,24 @@ impl ComponentOverrides {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxBorderLineStyle {
+    Uniform(StrokeStyle),
+    Mixed,
+    Authored(String),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementMeta {
-    /// Derived only from a canonical document SVG hook; never serialized.
     #[serde(skip)]
     pub document_icon:bool,
     #[serde(skip)]
     pub document_compound:bool,
     #[serde(skip)]
     pub document_parametric:Option<crate::ParametricShape>,
+    #[serde(skip)]
+    pub border_line_style: Option<BoxBorderLineStyle>,
     pub requests: Vec<RequestRecord>,
     pub context: Vec<RequestAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1788,6 +1773,12 @@ pub struct ElementMeta {
     pub alt_text: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_new_tab: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aspect_ratio_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_source: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported_css: BTreeMap<String, String>,
 }
 
 impl ElementMeta {
@@ -2038,86 +2029,139 @@ impl ElementStyle {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure(
-            self.artwork_transform.is_none_or(crate::ArtworkTransform::is_valid),
-            "A layer transform must be finite, invertible, and within its size limits.",
-        )?;
-        self.sizing.validate()?;
-        if let Some(padding) = &self.padding {
+        self.validate_changed_inner(None)
+    }
+
+    pub(crate) fn validate_changed(&self, before: &Self) -> Result<()> {
+        self.validate_changed_inner(Some(before))
+    }
+
+    fn validate_changed_inner(&self, before: Option<&Self>) -> Result<()> {
+        let changed = |f: fn(&Self) -> bool, eq: bool| before.is_none() || !eq || f(self);
+        let _ = changed;
+        if before.is_none_or(|b| b.artwork_transform != self.artwork_transform) {
+            ensure(
+                self.artwork_transform.is_none_or(crate::ArtworkTransform::is_valid),
+                "A layer transform must be finite, invertible, and within its size limits.",
+            )?;
+        }
+        if before.is_none_or(|b| b.sizing != self.sizing) {
+            self.sizing.validate()?;
+        }
+        if before.is_none_or(|b| b.padding != self.padding)
+            && let Some(padding) = &self.padding
+        {
             padding.validate()?;
         }
-        if let Some(fill) = &self.fill {
+        if before.is_none_or(|b| b.fill != self.fill)
+            && let Some(fill) = &self.fill
+        {
             validate_paint(fill, "Fill")?;
         }
-        if let Some(colour) = &self.stroke.color {
+        if before.is_none_or(|b| b.stroke.color != self.stroke.color)
+            && let Some(colour) = &self.stroke.color
+        {
             validate_colour(colour, "Stroke")?;
         }
-        ensure(
-            self.stroke.width.is_finite() && (0.0..=MAX_STROKE_WIDTH).contains(&self.stroke.width),
-            "A stroke width must be between 0 and 256 pixels.",
-        )?;
-        ensure(
-            self.radius.is_finite() && (0.0..=MAX_RADIUS).contains(&self.radius),
-            "A corner radius must not be negative.",
-        )?;
-        if let Some(radii) = &self.corner_radii {
+        if before.is_none_or(|b| b.stroke.width != self.stroke.width) {
+            ensure(
+                self.stroke.width.is_finite() && (0.0..=MAX_STROKE_WIDTH).contains(&self.stroke.width),
+                "A stroke width must be between 0 and 256 pixels.",
+            )?;
+        }
+        if before.is_none_or(|b| b.radius != self.radius) {
+            ensure(
+                self.radius.is_finite() && (0.0..=MAX_RADIUS).contains(&self.radius),
+                "A corner radius must not be negative.",
+            )?;
+        }
+        if before.is_none_or(|b| b.corner_radii != self.corner_radii)
+            && let Some(radii) = &self.corner_radii
+        {
             radii.validate()?;
         }
-        ensure(
-            self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity),
-            "Layer opacity must be between 0 and 1.",
-        )?;
-        if let Some(filter) = &self.color_filter {
+        if before.is_none_or(|b| b.opacity != self.opacity) {
+            ensure(
+                self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity),
+                "Layer opacity must be between 0 and 1.",
+            )?;
+        }
+        if before.is_none_or(|b| b.color_filter != self.color_filter)
+            && let Some(filter) = &self.color_filter
+        {
             filter.validate()?;
         }
-        if let Some(clip) = &self.clip_path {
+        if before.is_none_or(|b| b.clip_path != self.clip_path)
+            && let Some(clip) = &self.clip_path
+        {
             clip.validate()?;
         }
-        self.shadow.validate()?;
-        ensure(
-            self.shadows.len() <= 16,
-            "A layer supports at most 16 extra shadows.",
-        )?;
-        for shadow in &self.shadows {
-            shadow.validate()?;
+        if before.is_none_or(|b| b.shadow != self.shadow) {
+            self.shadow.validate()?;
         }
-        ensure(
-            self.layer_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.layer_blur),
-            "Layer blur must be between 0 and 4,096 pixels.",
-        )?;
-        ensure(
-            self.backdrop_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.backdrop_blur),
-            "Backdrop blur must be between 0 and 4,096 pixels.",
-        )?;
+        if before.is_none_or(|b| b.shadows != self.shadows) {
+            ensure(
+                self.shadows.len() <= 16,
+                "A layer supports at most 16 extra shadows.",
+            )?;
+            for shadow in &self.shadows {
+                shadow.validate()?;
+            }
+        }
+        if before.is_none_or(|b| b.layer_blur != self.layer_blur) {
+            ensure(
+                self.layer_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.layer_blur),
+                "Layer blur must be between 0 and 4,096 pixels.",
+            )?;
+        }
+        if before.is_none_or(|b| b.backdrop_blur != self.backdrop_blur) {
+            ensure(
+                self.backdrop_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.backdrop_blur),
+                "Backdrop blur must be between 0 and 4,096 pixels.",
+            )?;
+        }
         let text = &self.text_style;
-        validate_text(
-            &text.font_family,
-            "Font family",
-            MAX_FONT_FAMILY_CHARS,
-            false,
-        )?;
-        ensure_lazy(
-            text.size.is_finite() && (TEXT_SIZE_RANGE.0..=TEXT_SIZE_RANGE.1).contains(&text.size),
-            || format!(
-                "Text size must be between {} and {} pixels.",
-                TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1
-            ),
-        )?;
-        ensure_lazy(
-            (1..=MAX_FONT_WEIGHT).contains(&text.weight),
-            || format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
-        )?;
-        ensure_lazy(
-            text.line_height.is_finite() && (0.0..=LINE_HEIGHT_MAX).contains(&text.line_height),
-            || format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
-        )?;
-        ensure_lazy(
-            text.letter_spacing.is_finite() && text.letter_spacing.abs() <= MAX_LETTER_SPACING,
-            || format!(
-                "Letter spacing must be between -{MAX_LETTER_SPACING} and {MAX_LETTER_SPACING} pixels."
-            ),
-        )?;
-        validate_paint(&text.color, "Text colour")?;
+        let prev_text = before.map(|b| &b.text_style);
+        if prev_text.is_none_or(|b| b.font_family != text.font_family) {
+            validate_text(
+                &text.font_family,
+                "Font family",
+                MAX_FONT_FAMILY_CHARS,
+                false,
+            )?;
+        }
+        if prev_text.is_none_or(|b| b.size != text.size) {
+            ensure_lazy(
+                text.size.is_finite() && (TEXT_SIZE_RANGE.0..=TEXT_SIZE_RANGE.1).contains(&text.size),
+                || format!(
+                    "Text size must be between {} and {} pixels.",
+                    TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1
+                ),
+            )?;
+        }
+        if prev_text.is_none_or(|b| b.weight != text.weight) {
+            ensure_lazy(
+                (1..=MAX_FONT_WEIGHT).contains(&text.weight),
+                || format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
+            )?;
+        }
+        if prev_text.is_none_or(|b| b.line_height != text.line_height) {
+            ensure_lazy(
+                text.line_height.is_finite() && (0.0..=LINE_HEIGHT_MAX).contains(&text.line_height),
+                || format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
+            )?;
+        }
+        if prev_text.is_none_or(|b| b.letter_spacing != text.letter_spacing) {
+            ensure_lazy(
+                text.letter_spacing.is_finite() && text.letter_spacing.abs() <= MAX_LETTER_SPACING,
+                || format!(
+                    "Letter spacing must be between -{MAX_LETTER_SPACING} and {MAX_LETTER_SPACING} pixels."
+                ),
+            )?;
+        }
+        if prev_text.is_none_or(|b| b.color != text.color) {
+            validate_paint(&text.color, "Text colour")?;
+        }
         Ok(())
     }
 }
@@ -2151,19 +2195,597 @@ pub(crate) fn validate_embed_url(url: &str) -> Result<()> {
     }
 }
 
+pub(crate) fn is_valid_authored_css_paint(value: &str) -> bool {
+    use lightningcss::{
+        properties::{Property, PropertyId},
+        stylesheet::ParserOptions,
+        traits::Parse as _,
+        values::color::CssColor,
+    };
+    let trimmed = crate::css_ast::strip_css_important(value).trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    if crate::limits::is_hex_colour(trimmed)
+        || trimmed.eq_ignore_ascii_case("transparent")
+        || trimmed.eq_ignore_ascii_case("currentcolor")
+        || CssGradient::parse(trimmed).is_some()
+        || CssColor::parse_string(trimmed).is_ok()
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gradient(") || lower.contains("var(") || lower.contains("color-mix(") {
+        return Property::parse_string(
+            PropertyId::from("background-image"),
+            trimmed,
+            ParserOptions::default(),
+        )
+        .is_ok()
+            || Property::parse_string(
+                PropertyId::from("background-color"),
+                trimmed,
+                ParserOptions::default(),
+            )
+            .is_ok();
+    }
+    false
+}
+
+fn is_transparent_css_color(color: &lightningcss::values::color::CssColor) -> bool {
+    use lightningcss::values::color::CssColor;
+    if matches!(color, CssColor::RGBA(rgba) if rgba.alpha == 0) {
+        return true;
+    }
+    let color_str = lightningcss::traits::ToCss::to_css_string(
+        color,
+        lightningcss::stylesheet::PrinterOptions::default(),
+    )
+    .unwrap_or_default();
+    color_str.eq_ignore_ascii_case("transparent")
+        || color_str.eq_ignore_ascii_case("#0000")
+        || color_str.ends_with(", 0)")
+        || color_str.ends_with("/ 0)")
+}
+
+fn is_dot_grid_radial_gradient(grad: &lightningcss::values::gradient::Gradient) -> bool {
+    use lightningcss::values::gradient::{Gradient, GradientItem};
+    let Gradient::Radial(radial) = grad else {
+        return false;
+    };
+    let stops: Vec<_> = radial
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            GradientItem::ColorStop(stop) => Some(stop),
+            _ => None,
+        })
+        .collect();
+    if stops.len() < 2 {
+        return false;
+    }
+    let first_has_concrete_len = stops[0].position.as_ref().is_some_and(|pos| {
+        let pos_str = lightningcss::traits::ToCss::to_css_string(
+            pos,
+            lightningcss::stylesheet::PrinterOptions::default(),
+        )
+        .unwrap_or_default();
+        pos_str.ends_with("px") || pos_str.ends_with("rem") || pos_str.ends_with("em")
+    });
+    let later_has_transparent = stops[1..]
+        .iter()
+        .any(|stop| is_transparent_css_color(&stop.color));
+    first_has_concrete_len && later_has_transparent
+}
+
+fn format_dot_stop_color(color: &lightningcss::values::color::CssColor) -> Option<String> {
+    use lightningcss::stylesheet::PrinterOptions;
+    use lightningcss::traits::ToCss as _;
+    use lightningcss::values::color::RGBA;
+    if let Ok(rgba) = RGBA::try_from(color) {
+        return Some(if rgba.alpha == 255 {
+            format!("#{:02x}{:02x}{:02x}", rgba.red, rgba.green, rgba.blue)
+        } else {
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                rgba.red, rgba.green, rgba.blue, rgba.alpha
+            )
+        });
+    }
+    let color_str = color.to_css_string(PrinterOptions::default()).ok()?;
+    if color_str.eq_ignore_ascii_case("transparent") {
+        return Some("#00000000".to_owned());
+    }
+    if let Some(Some(hex)) = crate::authored_geometry::parse_css_color(&color_str) {
+        return Some(hex);
+    }
+    None
+}
+
+fn is_fill_overlay_raw_layer(raw_layer: &str) -> bool {
+    raw_layer
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("var(--desegnos-fill-overlay-")
+}
+
+fn unwrap_fill_base_marker(raw_layer: &str) -> Option<(String, String)> {
+    let trimmed = raw_layer.trim();
+    let inner = trimmed.strip_prefix("var(")?.strip_suffix(')')?;
+    let arms = crate::css_ast::split_top_level_commas(inner);
+    let [name, paint] = arms.as_slice() else {
+        return None;
+    };
+    let name = name.trim();
+    if name.starts_with("--desegnos-fill-base-colour-")
+        || name.starts_with("--desegnos-fill-base-gradient-")
+    {
+        Some((name.to_owned(), paint.trim().to_owned()))
+    } else {
+        None
+    }
+}
+
+pub fn extract_css_dot_pattern_color_indexed(
+    raw_background_image: Option<&str>,
+    resolved_background_image: &str,
+) -> Option<(usize, String)> {
+    use lightningcss::{
+        traits::Parse as _,
+        values::gradient::{Gradient, GradientItem},
+    };
+    let resolved_layers = crate::css_ast::split_top_level_commas(resolved_background_image);
+    let raw_layers = raw_background_image.map(crate::css_ast::split_top_level_commas);
+    let aligned_raw = raw_layers
+        .as_ref()
+        .filter(|raw| raw.len() == resolved_layers.len());
+    for (idx, layer) in resolved_layers.iter().enumerate() {
+        if let Some(raw) = aligned_raw
+            && is_fill_overlay_raw_layer(raw[idx])
+        {
+            continue;
+        }
+        let trimmed = layer.trim();
+        let Ok(grad) = Gradient::parse_string(trimmed) else {
+            continue;
+        };
+        if !is_dot_grid_radial_gradient(&grad) {
+            continue;
+        }
+        if let Gradient::Radial(r) = &grad {
+            for item in &r.items {
+                if let GradientItem::ColorStop(stop) = item {
+                    if let Some(hex) = format_dot_stop_color(&stop.color) {
+                        return Some((idx, hex));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_css_dot_pattern_color(background_image: &str) -> Option<String> {
+    extract_css_dot_pattern_color_indexed(None, background_image).map(|(_, hex)| hex)
+}
+
+pub fn extract_css_dot_pattern_color_for_background(
+    raw_background_image: &str,
+    resolved_background_image: &str,
+) -> Option<String> {
+    extract_css_dot_pattern_color_indexed(Some(raw_background_image), resolved_background_image)
+        .map(|(_, hex)| hex)
+}
+
+pub fn is_css_dot_pattern(value: &str) -> bool {
+    extract_css_dot_pattern_color(value).is_some()
+}
+
+fn replace_var_dot_gradient_color(layer: &str, new_color: &str) -> Option<String> {
+    let open = layer.find('(')?;
+    let prefix = layer[..open].trim();
+    if !prefix.eq_ignore_ascii_case("radial-gradient")
+        && !prefix.eq_ignore_ascii_case("repeating-radial-gradient")
+    {
+        return None;
+    }
+    let close = layer.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &layer[open + 1..close];
+    let mut args: Vec<String> = crate::css_ast::split_top_level_commas(inner)
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .collect();
+    if args.len() < 2 {
+        return None;
+    }
+    let first_stop_idx = {
+        let lower0 = args[0].trim().to_ascii_lowercase();
+        if lower0.starts_with("circle")
+            || lower0.starts_with("ellipse")
+            || lower0.starts_with("at ")
+            || lower0.starts_with("closest-")
+            || lower0.starts_with("farthest-")
+        {
+            1
+        } else {
+            0
+        }
+    };
+    if args.len() <= first_stop_idx + 1 {
+        return None;
+    }
+    let has_later_transparent = args[first_stop_idx + 1..].iter().any(|arg| {
+        let lower = arg.trim().to_ascii_lowercase();
+        lower.starts_with("transparent")
+            || lower.contains(" 0)")
+            || lower.contains("/ 0)")
+            || lower.contains(", 0)")
+            || lower.contains(",0)")
+            || lower.starts_with("#0000 ")
+            || lower == "#0000"
+    });
+    if !has_later_transparent {
+        return None;
+    }
+    let arg = &mut args[first_stop_idx];
+    let trimmed = arg.trim();
+    let mut depth = 0usize;
+    let mut split_at = trimmed.len();
+    for (byte_idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                split_at = byte_idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let rest = &trimmed[split_at..];
+    let rest_lower = rest.trim().to_ascii_lowercase();
+    let has_length = rest_lower.contains("px")
+        || rest_lower.contains("rem")
+        || rest_lower.contains("em")
+        || rest_lower.contains("calc(")
+        || rest_lower.contains("var(")
+        || rest_lower.contains("cqw")
+        || rest_lower.contains("cqh")
+        || rest_lower.contains("vw")
+        || rest_lower.contains("vh")
+        || rest_lower.contains("ch")
+        || rest_lower.contains("vmin")
+        || rest_lower.contains("vmax");
+    if !has_length {
+        return None;
+    }
+    *arg = format!("{}{rest}", new_color.trim());
+    Some(format!("{prefix}({})", args.join(", ")))
+}
+
+fn replace_single_dot_layer_color(layer: &str, new_color: &str) -> Option<String> {
+    use lightningcss::{
+        stylesheet::PrinterOptions,
+        traits::{Parse as _, ToCss as _},
+        values::{
+            color::CssColor,
+            gradient::{Gradient, GradientItem},
+        },
+    };
+    let trimmed = layer.trim();
+    let trimmed_new = new_color.trim();
+    if trimmed_new.is_empty() {
+        return None;
+    }
+    let new_parsed = CssColor::parse_string(trimmed_new).ok();
+    let is_var_new = trimmed_new.starts_with("var(") && trimmed_new.ends_with(')');
+    if new_parsed.is_none() && !is_var_new {
+        return None;
+    }
+    if let Some(ref parsed_color) = new_parsed
+        && let Ok(mut grad) = Gradient::parse_string(trimmed)
+        && is_dot_grid_radial_gradient(&grad)
+    {
+        let mut changed = false;
+        if let Gradient::Radial(r) = &mut grad {
+            for item in &mut r.items {
+                if let GradientItem::ColorStop(stop) = item {
+                    stop.color = parsed_color.clone();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed && let Ok(serialized) = grad.to_css_string(PrinterOptions::default()) {
+            return Some(serialized.replace("#0000", "transparent"));
+        }
+    }
+    replace_var_dot_gradient_color(trimmed, trimmed_new)
+}
+
+pub fn replace_css_pattern_color(background_image: &str, new_color: &str) -> Option<String> {
+    let trimmed_new = new_color.trim();
+    if trimmed_new.is_empty() {
+        return None;
+    }
+    let layers = crate::css_ast::split_top_level_commas(background_image);
+    if layers.is_empty() {
+        return None;
+    }
+    let dot_idx = layers.iter().position(|layer| {
+        let t = layer.trim();
+        !is_fill_overlay_raw_layer(t) && replace_single_dot_layer_color(t, trimmed_new).is_some()
+    })?;
+    let mut updated_layers = Vec::with_capacity(layers.len());
+    for (idx, layer) in layers.into_iter().enumerate() {
+        let trimmed = layer.trim();
+        if idx == dot_idx {
+            updated_layers.push(replace_single_dot_layer_color(trimmed, trimmed_new)?);
+        } else {
+            updated_layers.push(trimmed.to_owned());
+        }
+    }
+    Some(updated_layers.join(", "))
+}
+
+fn single_css_custom_property_ref(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim();
+    let inner = trimmed
+        .strip_prefix("var(")
+        .or_else(|| trimmed.strip_prefix("VAR("))?
+        .strip_suffix(')')?
+        .trim();
+    if inner.contains(',') || inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    if inner.starts_with("--")
+        && inner.len() > 2
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+fn css_text_references_var(text: &str, var_name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = var_name.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(var_name) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let next_ok = bytes
+            .get(end)
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'));
+        if next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn descendant_uses_css_var(code: &crate::SharedPageCode, id: Uuid, var_name: &str) -> bool {
+    if code.html.trim().is_empty() {
+        return false;
+    }
+    code.with_dom(|doc| {
+    let sel = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
+    let matched = doc.select(&sel);
+    let Some(target) = matched.nodes().first() else {
+        return false;
+    };
+    let descendant_ids: std::collections::HashSet<_> = target
+        .descendants_it()
+        .filter(|n| n.is_element() && n.id != target.id)
+        .map(|n| n.id)
+        .collect();
+    if descendant_ids.is_empty() {
+        return false;
+    }
+    for node in target.descendants_it().filter(|n| n.is_element() && n.id != target.id) {
+        if let Some(style_attr) = node.attr("style")
+            && css_text_references_var(&style_attr, var_name)
+        {
+            return true;
+        }
+    }
+    let mut combined_css = code.css.clone();
+    if let Some(inline_css) = crate::authored_geometry::inline_style_css(&code.html) {
+        combined_css.push('\n');
+        combined_css.push_str(&inline_css);
+    }
+    let combined_shared = crate::SharedPageCode::new(crate::PageCode {
+        html: code.html.clone(),
+        css: combined_css,
+        js: String::new(),
+    });
+    let mut tainted_vars = std::collections::BTreeSet::from([var_name.to_owned()]);
+    loop {
+        let before = tainted_vars.len();
+        for rule in &combined_shared.css_ast().rules {
+            for decl in &rule.declarations {
+                if decl.property.starts_with("--")
+                    && tainted_vars
+                        .iter()
+                        .any(|v| css_text_references_var(&decl.value, v))
+                {
+                    tainted_vars.insert(decl.property.clone());
+                }
+            }
+        }
+        if tainted_vars.len() == before {
+            break;
+        }
+    }
+    for rule in &combined_shared.css_ast().rules {
+        let uses_tainted = rule.declarations.iter().any(|d| {
+            tainted_vars
+                .iter()
+                .any(|v| css_text_references_var(&d.value, v))
+        });
+        if !uses_tainted {
+            continue;
+        }
+        for arm in &rule.selectors {
+            if let Ok(matcher) = dom_query::Matcher::new(&arm.base_selector) {
+                if doc
+                    .select_matcher(&matcher)
+                    .nodes()
+                    .iter()
+                    .any(|n| descendant_ids.contains(&n.id))
+                {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+    })
+}
+
+fn plan_css_dot_pattern_edit_inner(
+    code_and_id: Option<(&crate::SharedPageCode, Uuid)>,
+    raw_background_image: &str,
+    resolved_background_image: &str,
+    new_color: &str,
+) -> Option<(String, String)> {
+    let (dot_idx, _) =
+        extract_css_dot_pattern_color_indexed(Some(raw_background_image), resolved_background_image)?;
+    let raw_layers = crate::css_ast::split_top_level_commas(raw_background_image);
+    let resolved_layers = crate::css_ast::split_top_level_commas(resolved_background_image);
+    if raw_layers.is_empty() || resolved_layers.is_empty() {
+        return None;
+    }
+
+    let check_descendant_uses = |var_name: &str| {
+        code_and_id.is_some_and(|(code, id)| descendant_uses_css_var(code, id, var_name))
+    };
+
+    if raw_layers.len() == resolved_layers.len() {
+        let raw_target = raw_layers[dot_idx].trim();
+        let (base_wrapper, inner_raw) = match unwrap_fill_base_marker(raw_target) {
+            Some((name, inner)) => (Some(name), inner),
+            None => (None, raw_target.to_owned()),
+        };
+        let rewrap = |updated_inner: String| match &base_wrapper {
+            Some(name) => format!("var({name},{updated_inner})"),
+            None => updated_inner,
+        };
+        if let Some(updated_inner) = replace_single_dot_layer_color(&inner_raw, new_color) {
+            let mut next_layers: Vec<String> =
+                raw_layers.iter().map(|s| s.trim().to_owned()).collect();
+            next_layers[dot_idx] = rewrap(updated_inner);
+            return Some(("background-image".to_owned(), next_layers.join(", ")));
+        }
+        if let Some(var_name) = single_css_custom_property_ref(&inner_raw) {
+            let updated_layer =
+                replace_single_dot_layer_color(resolved_layers[dot_idx], new_color)?;
+            if !check_descendant_uses(var_name) {
+                return Some((var_name.to_owned(), updated_layer));
+            }
+            let mut next_layers: Vec<String> =
+                raw_layers.iter().map(|s| s.trim().to_owned()).collect();
+            next_layers[dot_idx] = rewrap(updated_layer);
+            return Some(("background-image".to_owned(), next_layers.join(", ")));
+        }
+        return None;
+    }
+
+    let overlay_count = raw_layers
+        .iter()
+        .take_while(|l| is_fill_overlay_raw_layer(l))
+        .count();
+    let non_overlay_raw = &raw_layers[overlay_count..];
+    if non_overlay_raw.len() == 1 && dot_idx >= overlay_count {
+        let raw_target = non_overlay_raw[0].trim();
+        let (base_wrapper, inner_raw) = match unwrap_fill_base_marker(raw_target) {
+            Some((name, inner)) => (Some(name), inner),
+            None => (None, raw_target.to_owned()),
+        };
+        if let Some(var_name) = single_css_custom_property_ref(&inner_raw) {
+            let resolved_non_overlay = &resolved_layers[overlay_count..];
+            let local_dot_idx = dot_idx - overlay_count;
+            let mut next_resolved: Vec<String> = resolved_non_overlay
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .collect();
+            next_resolved[local_dot_idx] =
+                replace_single_dot_layer_color(resolved_non_overlay[local_dot_idx], new_color)?;
+            let updated_stack = next_resolved.join(", ");
+            if !check_descendant_uses(var_name) {
+                return Some((var_name.to_owned(), updated_stack));
+            }
+            let mut out_layers: Vec<String> = raw_layers[..overlay_count]
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .collect();
+            if let Some(name) = base_wrapper {
+                let last_idx = next_resolved.len() - 1;
+                for (i, layer) in next_resolved.into_iter().enumerate() {
+                    if i == last_idx {
+                        out_layers.push(format!("var({name},{layer})"));
+                    } else {
+                        out_layers.push(layer);
+                    }
+                }
+            } else {
+                out_layers.extend(next_resolved);
+            }
+            return Some(("background-image".to_owned(), out_layers.join(", ")));
+        }
+    }
+    None
+}
+
+pub fn plan_css_dot_pattern_edit_for_element(
+    code: &crate::SharedPageCode,
+    id: Uuid,
+    raw_background_image: &str,
+    resolved_background_image: &str,
+    new_color: &str,
+) -> Option<(String, String)> {
+    plan_css_dot_pattern_edit_inner(
+        Some((code, id)),
+        raw_background_image,
+        resolved_background_image,
+        new_color,
+    )
+}
+
+pub fn plan_css_dot_pattern_edit(
+    raw_background_image: &str,
+    resolved_background_image: &str,
+    new_color: &str,
+) -> Option<(String, String)> {
+    plan_css_dot_pattern_edit_inner(None, raw_background_image, resolved_background_image, new_color)
+}
+
 pub(crate) fn validate_colour(value: &str, label: &str) -> Result<()> {
     ensure_lazy(
         crate::limits::is_hex_colour(value) || value.eq_ignore_ascii_case("transparent"),
-        || format!("{label} must be a #rgb, #rrggbb or #rrggbbaa colour."),
+        || format!("{label} must be a #rgb, #rrggbb, #rrggbbaa colour or transparent."),
     )
 }
 
 pub(crate) fn validate_paint(value: &str, label: &str) -> Result<()> {
     ensure_lazy(
-        crate::limits::is_hex_colour(value)
-            || value.eq_ignore_ascii_case("transparent")
-            || CssGradient::parse(value).is_some(),
-        || format!("{label} must be a #rgb, #rrggbb, #rrggbbaa colour, or a CSS linear/radial gradient."),
+        is_valid_authored_css_paint(value),
+        || format!("{label} must be a valid CSS colour or gradient."),
     )
 }
 
@@ -2377,8 +2999,6 @@ pub(crate) fn project_layout(project: &Project, elements: &mut [Element]) {
         }
         project.styles.resolve(&mut element.style);
         let sizing = &element.style.sizing;
-        // Older builds saved zero for a hugged image, which has no child
-        // layers to measure. Recover its visible size without changing the file.
         if crate::text_layout::hugs_picture(element)
             && (sizing.width == SizingMode::Fit && element.rect.width == 0.0 && sizing.max_width != Some(0.0)
                 || sizing.height == SizingMode::Fit && element.rect.height == 0.0 && sizing.max_height != Some(0.0))
@@ -2519,8 +3139,6 @@ pub struct LinkLocation {
     pub path: Vec<usize>,
 }
 
-/// Resolve the selected layer (including a component slot) in its owning
-/// layout. A responsive sibling may intentionally reuse the same hook UUID.
 pub fn link_location_in_layout(project:&Project,page_id:Uuid,size_id:Uuid,id:Uuid)->Option<LinkLocation>{
     let size=project.page(page_id).ok()?.size(size_id)?;
     if size.document_source().is_some(){
@@ -2837,7 +3455,6 @@ mod projection_tests {
             )
             .unwrap();
 
-        // Master width edit propagates while overrides remain intact.
         project.linked.get_mut(&def_id).unwrap().master.rect.width = 220.0;
         let resolved = super::resolve_layout_elements(&project, &project.pages[0], size_id);
         assert_eq!(resolved.len(), 1);
@@ -2847,7 +3464,6 @@ mod projection_tests {
         assert_eq!(resolved[0].style.text_style.color, "#f8fafc");
         assert_eq!(resolved[0].style.stroke.color.as_deref(), Some("#0369a1"));
 
-        // Reset restores master values and omits componentOverrides from JSON.
         project = project
             .apply(
                 project.revision,
@@ -2966,7 +3582,6 @@ mod projection_tests {
             )
             .unwrap();
 
-        // Reorder children in master and update master radius; child slot overrides must survive.
         let master = &mut project.linked.get_mut(&def_id).unwrap().master;
         master.style.radius = 16.0;
         master.children.reverse();
@@ -2974,7 +3589,6 @@ mod projection_tests {
         let resolved = super::resolve_layout_elements(&project, &project.pages[0], size_id);
         assert_eq!(resolved[0].style.radius, 16.0);
         assert_eq!(resolved[0].children.len(), 2);
-        // Reversed order: CTA is now index 0, Title is index 1.
         assert_eq!(resolved[0].children[0].text, "Upgrade");
         assert_eq!(resolved[0].children[0].url.as_deref(), Some("/pricing"));
         assert!(!resolved[0].children[0].visible);
@@ -3018,11 +3632,9 @@ mod projection_tests {
         let root_id = box_el.id;
         project.pages[0].sizes[0].legacy_elements_mut().push(box_el);
 
-        // Empty `linked` map short-circuits immediately.
         assert!(super::link_location(&project, root_id).is_none());
         assert!(super::link_location_index(&project).is_empty());
 
-        // Link the box and verify index matches `link_location` for root and nested child.
         project = project
             .apply(
                 project.revision,

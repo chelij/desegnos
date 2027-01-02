@@ -1,16 +1,15 @@
 use super::*;
 use desegnos_core::InputType;
 
-const INSERT_POPOVER_LEFT: f32 = 78.;
-
 fn insert_popover_origin(
+    show_rulers: bool,
     scroll_offset_y: f32,
     popover_height: f32,
     viewport_height: f32,
 ) -> (f32, f32) {
-    let base_top = TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34. * 8.;
+    let base_top = TOP as f32 + super::tool_strip_inset(show_rulers) + crate::theme::SPACE_2 + 34. * 8.;
     (
-        LEFT as f32 + INSERT_POPOVER_LEFT,
+        LEFT as f32 + super::tool_flyout_left(show_rulers),
         super::tool_flyout_top(base_top, scroll_offset_y, popover_height, viewport_height),
     )
 }
@@ -42,25 +41,48 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let insert_tabs = [("elements", "Elements"), ("blocks", "Blocks")];
+        let active_insert_idx = insert_tabs.iter().position(|(k, _)| tab == *k).unwrap_or(0);
+        let (insert_handles, insert_disabled) = self.roving_handles(
+            "insert-tabs",
+            &["elements", "blocks"],
+            active_insert_idx,
+            &[false, false],
+            cx,
+        );
         let mut tab_bar = crate::ui::segmented_track(cx).w_full();
-        for (key, label) in [("elements", "Elements"), ("blocks", "Blocks")] {
-            tab_bar = tab_bar.child(
-                crate::ui::segmented_button(
-                    format!("insert-tab-{key}"),
-                    label,
-                    tab == key,
-                    crate::theme::CONTROL_SM,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache.insert("insert-tab".into(), json!(key));
+        for (idx, (key, label)) in insert_tabs.into_iter().enumerate() {
+            let btn = crate::ui::segmented_button(
+                format!("insert-tab-{key}"),
+                label,
+                tab == key,
+                crate::theme::CONTROL_SM,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache.insert("insert-tab".into(), json!(key));
+                s.cache.remove("insert-sub");
+                if key == "blocks" {
+                    s.cache.remove("insert-kind");
+                }
+                cx.notify();
+            }));
+            tab_bar = tab_bar.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                insert_handles.clone(),
+                insert_disabled.clone(),
+                move |s, target, _, cx| {
+                    let next_key = insert_tabs[target].0;
+                    s.cache.insert("insert-tab".into(), json!(next_key));
                     s.cache.remove("insert-sub");
-                    if key == "blocks" {
+                    if next_key == "blocks" {
                         s.cache.remove("insert-kind");
                     }
                     cx.notify();
-                })),
-            );
+                },
+                cx,
+            ));
         }
         let mut content = div()
             .w_full()
@@ -104,6 +126,9 @@ impl AppView {
                     .border_1()
                     .border_color(t.border_soft)
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(move |d| d.border_color(t.accent))
                     .hover(move |d| d.bg(t.surface_muted))
                     .child(
                         div()
@@ -135,6 +160,8 @@ impl AppView {
                 .h(px(26.))
                 .px(px(crate::theme::SPACE_2))
                 .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(rgba(0x00000000))
                 .flex()
                 .items_center()
                 .gap(px(crate::theme::SPACE_2))
@@ -142,6 +169,9 @@ impl AppView {
                 .font_weight(crate::theme::WEIGHT_MEDIUM)
                 .text_color(t.muted)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |d| d.border_color(t.accent))
                 .hover(move |d| d.bg(t.surface_muted))
                 .child(icon("chevron-left", 10., t.muted))
                 .child("Shape")
@@ -176,6 +206,9 @@ impl AppView {
                     .border_1()
                     .border_color(t.border_soft)
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(move |d| d.border_color(t.accent))
                     .hover(move |d| d.bg(t.surface_muted))
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -231,11 +264,11 @@ impl AppView {
                 .border_1()
                 .border_color(if active { t.accent } else { t.border_soft })
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |d| d.border_color(t.accent))
                 .hover(move |d| d.bg(t.surface_muted))
                 .child(label);
-            if kind == "logos" {
-                item = item.focusable().tab_stop(true).focus(move|d|d.border_color(t.accent));
-            }
             if kind == "shape" {
                 item = item.child(icon("chevron-right", 10., t.muted));
             }
@@ -326,7 +359,7 @@ impl AppView {
         let popover_height = if tab == "blocks" { 260. } else { 360. };
         let viewport_height = f32::from(window.viewport_size().height);
         let scroll_offset_y = f32::from(self.tool_strip_scroll.offset().y);
-        let (left, top) = insert_popover_origin(scroll_offset_y, popover_height, viewport_height);
+        let (left, top) = insert_popover_origin(self.show_rulers, scroll_offset_y, popover_height, viewport_height);
         let max_height =
             (viewport_height - TOP as f32 - crate::theme::STATUS_BAR_HEIGHT - 16.).max(120.);
         let frame = div()
@@ -340,11 +373,12 @@ impl AppView {
             .p(px(crate::theme::POPUP_PADDING))
             .child(content);
         super::canvas_edit::popup_surface(frame, crate::theme::RADIUS_LG, cx)
-            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|s, _, window, cx| {
                 if s.panel == Some("insert") {
                     s.panel = None;
                     s.cache.remove("insert-kind");
                     s.cache.remove("insert-sub");
+                    window.focus(&s.focus);
                     cx.notify();
                 }
             }))
@@ -402,7 +436,6 @@ impl AppView {
             let intent=super::transform::parametric_draw_intent(kind,rect,drag,click);
             let fill=self.shape_fill(project.page(page).ok().map_or("",|p|p.background.as_str())).unwrap_or_else(||"none".into());
             let fallback="#d9d9d9";
-            // SVG paint uses real colors/pins, never an invalid CSS background gradient.
             let fill=if desegnos_core::CssGradient::parse(&fill).is_some(){fallback.into()}else{fill};
             let id=Uuid::new_v4();let size_id=size.id;
             match desegnos_core::insert_document_parametric_shape(source,id,rect,intent,&fill){
@@ -558,17 +591,23 @@ mod tests {
 
     #[test]
     fn insert_popover_clears_tool_strip_and_top_ruler() {
-        let (left, top) = insert_popover_origin(0., 320., 900.);
+        let (left, top) = insert_popover_origin(true, 0., 320., 900.);
         let tool_strip_right = 20. + crate::theme::SPACE_4 + 44.;
         let ruler_bottom = TOP as f32 + 20.;
         assert_eq!(left, 78.);
         assert!(left > tool_strip_right);
         assert!(top >= ruler_bottom);
 
-        let (_, scrolled_top) = insert_popover_origin(-80., 320., 900.);
+        let (hidden_left, hidden_top) = insert_popover_origin(false, 0., 320., 900.);
+        assert_eq!(hidden_left, left - 20.);
+        assert_eq!(hidden_top, top - 20.);
+        assert_eq!(hidden_left, super::super::tool_flyout_left(false));
+        assert!(hidden_left > crate::theme::SPACE_4 + 44.);
+
+        let (_, scrolled_top) = insert_popover_origin(true, -80., 320., 900.);
         assert_eq!(scrolled_top, top - 80.);
 
-        let (_, clamped_short) = insert_popover_origin(0., 320., 420.);
+        let (_, clamped_short) = insert_popover_origin(true, 0., 320., 420.);
         let min_top = TOP as f32 + 8.;
         let max_top = (420. - 320. - crate::theme::STATUS_BAR_HEIGHT - 8.).max(min_top);
         assert_eq!(clamped_short, max_top);

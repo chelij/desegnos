@@ -1,8 +1,8 @@
 use super::*;
 use super::property_fields::{FieldRule, LabeledText, NumberFieldPrefix};
 use desegnos_core::{
-    ElementLayout, ElementPadding, ElementPatch, ElementSizing, ElementStyle, ElementTextStyle,
-    InputType, SharedPageCode, SizingMode, TextAlign, apply_base_css_override,
+    BoxBorderLineStyle, ElementLayout, ElementPadding, ElementPatch, ElementSizing, ElementStyle,
+    ElementTextStyle, InputType, SharedPageCode, SizingMode, TextAlign, apply_base_css_override,
     format_animation_declaration, format_state_transform, format_transition_declaration,
     is_neutralized_css_value, limits, neutral_value_for_state_prop, parse_animation_fields,
     parse_outline_colour, parse_state_transform, parse_transition_custom_easing,
@@ -22,12 +22,17 @@ const CSS_CORNER_RADIUS: [&str; 4] = [
     "border-bottom-right-radius", "border-bottom-left-radius",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InlineCommitOutcome {
+    QueuedEdit,
+    UnchangedNoop,
+    Refused,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct CssRadiusAxis {
     value: f64,
     unit: &'static str,
-    // Keep an authored/resolved responsive expression for the untouched axis
-    // rather than replacing it with a measured pixel approximation.
     css: String,
 }
 
@@ -141,10 +146,19 @@ struct AuthoredLayoutCacheEntry {
     resolved_styles: std::collections::HashMap<Uuid, (ElementStyle, ElementStyle)>,
     resolved_layouts: std::collections::HashMap<Uuid, (ElementLayout, ElementLayout)>,
     editable_text: std::collections::HashMap<(Uuid, bool), desegnos_core::AuthoredTextStatus>,
+    #[cfg(test)]
     hover_effects: std::collections::HashMap<Uuid, &'static str>,
     animation_specs: std::collections::HashMap<Uuid, (&'static str, f64, f64, bool)>,
     filter_previews: std::collections::HashMap<Uuid, (AuthoredSessionScope, Option<desegnos_core::BrowserLayerContainers>, desegnos_core::DocumentFilterPreview)>,
     photo_chains: std::collections::HashMap<Uuid,(AuthoredSessionScope,Option<desegnos_core::BrowserLayerContainers>,std::result::Result<desegnos_core::PhotoFilterChain,String>)>,
+    control_caps: std::collections::HashMap<Uuid, desegnos_core::ControlStateCapabilities>,
+    pseudo_decorations: std::collections::HashMap<Uuid, Vec<desegnos_core::PseudoDecoration>>,
+    state_effects: std::collections::HashMap<(Uuid, String, u32), (Option<desegnos_core::BrowserLayerContainers>, BTreeMap<String, String>)>,
+    icon_ownership: std::collections::HashMap<Uuid, Option<desegnos_core::DocumentIconOwnership>>,
+    dot_patterns: std::collections::HashMap<(Uuid, u32), (Option<desegnos_core::BrowserLayerContainers>, Option<(String, bool)>)>,
+    appear_on_scroll: std::collections::HashMap<Uuid, std::result::Result<Option<desegnos_core::AppearOnScroll>, String>>,
+    authored_css_fills: std::collections::HashMap<(Uuid, u32), (Option<desegnos_core::BrowserLayerContainers>, String, Option<&'static str>)>,
+    managed_css: std::collections::HashMap<(Uuid, u32), (Option<desegnos_core::BrowserLayerContainers>, BTreeMap<String, String>)>,
 }
 
 #[derive(Default)]
@@ -209,10 +223,19 @@ impl AuthoredPropsCache {
                     resolved_styles: std::collections::HashMap::new(),
                     resolved_layouts: std::collections::HashMap::new(),
                     editable_text: std::collections::HashMap::new(),
+                    #[cfg(test)]
                     hover_effects: std::collections::HashMap::new(),
                     animation_specs: std::collections::HashMap::new(),
                 filter_previews: std::collections::HashMap::new(),
                     photo_chains: std::collections::HashMap::new(),
+                    control_caps: std::collections::HashMap::new(),
+                    pseudo_decorations: std::collections::HashMap::new(),
+                    state_effects: std::collections::HashMap::new(),
+                    icon_ownership: std::collections::HashMap::new(),
+                    dot_patterns: std::collections::HashMap::new(),
+                    appear_on_scroll: std::collections::HashMap::new(),
+                    authored_css_fills: std::collections::HashMap::new(),
+                    managed_css: std::collections::HashMap::new(),
                 },
             );
             return &mut self.entries[0];
@@ -259,10 +282,19 @@ impl AuthoredPropsCache {
                 resolved_styles: std::collections::HashMap::new(),
                 resolved_layouts: std::collections::HashMap::new(),
                 editable_text: std::collections::HashMap::new(),
+                #[cfg(test)]
                 hover_effects: std::collections::HashMap::new(),
                 animation_specs: std::collections::HashMap::new(),
                 filter_previews: std::collections::HashMap::new(),
                     photo_chains: std::collections::HashMap::new(),
+                    control_caps: std::collections::HashMap::new(),
+                    pseudo_decorations: std::collections::HashMap::new(),
+                    state_effects: std::collections::HashMap::new(),
+                    icon_ownership: std::collections::HashMap::new(),
+                    dot_patterns: std::collections::HashMap::new(),
+                    appear_on_scroll: std::collections::HashMap::new(),
+                    authored_css_fills: std::collections::HashMap::new(),
+                    managed_css: std::collections::HashMap::new(),
             },
         );
         &mut self.entries[0]
@@ -284,13 +316,15 @@ fn cached_resolve_element_style(
     id: Uuid,
     base: &ElementStyle,
 ) -> ElementStyle {
-    cached_resolve_element_style_for_width(scope, page_id, size_id, None, html, css, id, base, 1280.0)
+    cached_resolve_element_style_for_width(scope, page_id, size_id, None, None, html, css, id, base, 1280.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cached_resolve_element_style_for_width(
     scope: Option<AuthoredSessionScope>,
     page_id: Uuid,
     size_id: Uuid,
+    styles: Option<&desegnos_core::ProjectStyles>,
     code: Option<&SharedPageCode>,
     html: &str,
     css: &str,
@@ -306,12 +340,14 @@ fn cached_resolve_element_style_for_width(
         {
             return resolved.clone();
         }
-        let resolved = match code {
-            Some(shared) => desegnos_core::CascadeLens::from_shared(shared, width)
-                .element_style(id, base),
-            None => desegnos_core::CascadeLens::new(html, css, width)
-                .element_style(id, base),
+        let mut lens = match code {
+            Some(shared) => desegnos_core::CascadeLens::from_shared(shared, width),
+            None => desegnos_core::CascadeLens::new(html, css, width),
         };
+        if let Some(styles) = styles {
+            lens = lens.with_project_styles(styles);
+        }
+        let resolved = lens.element_style(id, base);
         entry
             .resolved_styles
             .insert(id, (base.clone(), resolved.clone()));
@@ -414,6 +450,7 @@ fn cached_hover_effect(
     cached_hover_effect_for_width(scope, page_id, size_id, None, html, css, id, 1280.0)
 }
 
+#[cfg(test)]
 fn cached_hover_effect_for_width(
     scope: Option<AuthoredSessionScope>,
     page_id: Uuid,
@@ -517,7 +554,15 @@ pub(super) fn kind_label(element: &Element) -> String {
     if let Some(shape)=element.meta.document_parametric{return shape.kind.label().into();}
     match &element.kind {
         ElementKind::Box => "Rectangle".into(),
-        ElementKind::Input { input_type } => format!("{} input", input_type.html_keyword()),
+        ElementKind::Input { input_type } => {
+            let kw = input_type.html_keyword();
+            let mut chars = kw.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => "Text".into(),
+            };
+            format!("{title} input")
+        }
         kind => kind.label().to_owned(),
     }
 }
@@ -597,7 +642,6 @@ fn with_layout_padding(layout: &ElementLayout, value: f64) -> ElementLayout {
     }
 }
 
-/// The inspector's reference point on the layer's untransformed layout box.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct PositionAnchor {
     row: usize,
@@ -672,8 +716,6 @@ fn inspector_position_rect(app: &AppView, hit: &Hit) -> Rect {
 }
 
 fn inspector_rect_relative_to_parent(app: &AppView, hit: &Hit, live: Rect) -> Rect {
-    // Coordinates still use the actual parent's DOM box, not the extent
-    // of its children when that parent also happens to be a free group.
     let origin = hit
         .parent
         .and_then(|pid| app.hit_for_target((hit.page, pid, hit.size)))
@@ -763,8 +805,6 @@ fn resized_at_anchor(
     let max_side = f64::from(limits::MAX_VIEWPORT_SIDE);
     let has_ratio = locked && measured.width > 0. && measured.height > 0.;
     let [u, v] = anchor.offset();
-    // A typed number sets an explicit dimension. Keep any automatic sizing
-    // on the untouched axis unless the user has coupled both with the lock.
     if width {
         rect.width = value;
         if has_ratio {
@@ -898,10 +938,6 @@ impl AppView {
         }
     }
 
-    // Filter gestures do not change layout geometry. During a synthetic CSS
-    // preview the worker's document revision is temporarily not the committed
-    // revision. Reuse only the last committed measurement for this exact
-    // document/target, never a measurement from a different project/layout.
     pub(super) fn photo_filter_geometry(&self,hit:&Hit)
         ->std::result::Result<Option<desegnos_core::BrowserLayerContainers>,String>{
         let project=self.session.project();
@@ -947,12 +983,52 @@ impl AppView {
         })
     }
 
-    fn execute_patches(
+    pub(super) fn execute_patches(
         &mut self,
         patches: BTreeMap<Uuid, Vec<ElementPatch>>,
         cx: &mut Context<Self>,
     ) {
-        for command in patch_commands(patches) {
+        let mut by_layout: BTreeMap<(Uuid, Uuid), Vec<desegnos_core::DocumentPlacement>> =
+            BTreeMap::new();
+        for (&page_id, page_patches) in &patches {
+            for patch in page_patches {
+                if let (Some(size_id), Some(before), Some(after)) =
+                    (patch.size_id, patch.document_before, patch.rect)
+                {
+                    by_layout
+                        .entry((page_id, size_id))
+                        .or_default()
+                        .push(desegnos_core::DocumentPlacement {
+                            id: patch.id,
+                            before,
+                            after,
+                        });
+                }
+            }
+        }
+        let commands = patch_commands(patches);
+        if commands.len() == 1 && !by_layout.is_empty() {
+            let project = self.session.project().clone();
+            let mut projected = false;
+            for ((page_id, size_id), placements) in by_layout {
+                if let Some(index) = project
+                    .page(page_id)
+                    .ok()
+                    .and_then(|page| page.size(size_id))
+                    .and_then(|layout| layout.document_source())
+                    .and_then(|code| code.layer_index().ok())
+                {
+                    self.cef_canvas
+                        .project_document_placements((page_id, size_id), &index, &placements);
+                    projected = true;
+                }
+            }
+            if projected {
+                self.cef_canvas
+                    .mark_projected_revision(project.id, project.revision.saturating_add(1));
+            }
+        }
+        for command in commands {
             self.execute(command, cx);
         }
     }
@@ -968,22 +1044,198 @@ impl AppView {
             patch.size_id = Some(hit.size);
             if let Some(rect) = patch.rect
                 && self.is_document_hit(hit)
-                && let Some(quad) = self.cef_canvas.live_quad((hit.page, hit.size), hit.element.id)
-                && let Some((x, y)) = quad.parent_delta_for_world((
-                    rect.x - hit.element.rect.x, rect.y - hit.element.rect.y,
-                ))
             {
-                let before = Rect { x: 0., y: 0., width: quad.local_size.0, height: quad.local_size.1 };
-                patch.document_before = Some(before);
-                patch.rect = Some(Rect {
-                    x, y,
-                    width: if rect.width != hit.element.rect.width { rect.width } else { before.width },
-                    height: if rect.height != hit.element.rect.height { rect.height } else { before.height },
-                });
+                if let Some(quad) = self.cef_canvas.live_quad((hit.page, hit.size), hit.element.id) {
+                    if let Some((x, y)) = quad.parent_delta_for_world((
+                        rect.x - hit.element.rect.x, rect.y - hit.element.rect.y,
+                    )) {
+                        let before = Rect { x: 0., y: 0., width: quad.local_size.0, height: quad.local_size.1 };
+                        patch.document_before = Some(before);
+                        patch.rect = Some(Rect {
+                            x, y,
+                            width: if rect.width != hit.element.rect.width { rect.width } else { before.width },
+                            height: if rect.height != hit.element.rect.height { rect.height } else { before.height },
+                        });
+                    }
+                } else if patch.style.is_none()
+                    && patch.rotation.is_none()
+                    && (rect.width - hit.element.rect.width).abs() < 1e-6
+                    && (rect.height - hit.element.rect.height).abs() < 1e-6
+                {
+                    let dx = rect.x - hit.element.rect.x;
+                    let dy = rect.y - hit.element.rect.y;
+                    if let Some(members) = self.document_motion_origins(std::slice::from_ref(hit))
+                        && !members.is_empty()
+                    {
+                        for member in members.iter() {
+                            if let Some(quad) = self.cef_canvas.live_quad((member.page, member.size), member.element.id)
+                                && let Some((x, y)) = quad.parent_delta_for_world((dx, dy))
+                            {
+                                let before = Rect { x: 0., y: 0., width: quad.local_size.0, height: quad.local_size.1 };
+                                groups.entry(member.page).or_default().push(ElementPatch {
+                                    id: member.element.id,
+                                    size_id: Some(member.size),
+                                    document_before: Some(before),
+                                    rect: Some(Rect { x, y, width: before.width, height: before.height }),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
             groups.entry(hit.page).or_default().push(patch);
         }
         groups
+    }
+
+    pub(super) fn commit_inspector_layout_code(
+        &mut self,
+        page_id: Uuid,
+        size_id: Uuid,
+        code: desegnos_core::PageCode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection_has_locked() {
+            self.set_notice("Unlock the layer before editing its properties.", false, cx);
+            return;
+        }
+        self.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+    }
+
+    pub(super) fn selection_has_locked(&self) -> bool {
+        let sel = self.selection();
+        !sel.is_empty() && sel.iter().any(|hit| !hit.editable)
+    }
+
+    pub(super) fn refuse_locked_hits(&mut self, targets: &[Hit], cx: &mut Context<Self>) -> bool {
+        if targets
+            .iter()
+            .any(|hit| !hit.editable || self.request_locks_layer(hit.page, hit.size, hit.element.id))
+        {
+            self.set_notice("Unlock the layer before editing its properties.", false, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn read_hit_managed_css(&self, hit: &Hit) -> BTreeMap<String, String> {
+        let project = self.session.project();
+        let Some(size) = project.page(hit.page).ok().and_then(|page| page.size(hit.size)) else {
+            return BTreeMap::new();
+        };
+        let Some(code) = size.code() else {
+            return BTreeMap::new();
+        };
+        let containers = if code.has_container_queries() {
+            self.inspector_containers((hit.page, hit.size), hit.element.id).cloned()
+        } else {
+            None
+        };
+        let scope = self.authored_scope(hit.page, hit.size, &code.html, &code.css);
+        let key = (hit.element.id, size.width);
+        let cached = AUTHORED_PROPS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.entry_for(
+                Some(scope),
+                hit.page,
+                hit.size,
+                Some(code),
+                &code.html,
+                &code.css,
+            );
+            entry
+                .managed_css
+                .get(&key)
+                .and_then(|(g, map)| (g == &containers).then(|| map.clone()))
+        });
+        if let Some(decls) = cached {
+            return decls;
+        }
+        let mut lens = desegnos_core::CascadeLens::for_project(project, code, f64::from(size.width));
+        if let Some(ref geometry) = containers {
+            lens = lens.with_container_geometry(geometry);
+        }
+        let mut decls: BTreeMap<String, String> = lens
+            .inspector_declarations(hit.element.id, desegnos_core::CascadeState::Default)
+            .into_iter()
+            .map(|(k, v)| (k, v.resolved_value))
+            .collect();
+        for (k, v) in desegnos_core::read_managed_css(&code.css, &hit.element.id.to_string(), None) {
+            decls.entry(k).or_insert(v);
+        }
+        AUTHORED_PROPS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.entry_for(
+                Some(scope),
+                hit.page,
+                hit.size,
+                Some(code),
+                &code.html,
+                &code.css,
+            );
+            entry.managed_css.insert(key, (containers, decls.clone()));
+        });
+        decls
+    }
+
+    pub(super) fn patch_managed_css_per_target(
+        &mut self,
+        targets: &[Hit],
+        cx: &mut Context<Self>,
+        mut patch_for: impl FnMut(&Self, &Hit, &BTreeMap<String, String>) -> BTreeMap<String, Option<String>>,
+    ) {
+        if self.refuse_locked_hits(targets, cx) {
+            return;
+        }
+        let mut by_layout: BTreeMap<(Uuid, Uuid), Vec<&Hit>> = BTreeMap::new();
+        for hit in targets {
+            by_layout.entry((hit.page, hit.size)).or_default().push(hit);
+        }
+        let mut commands = Vec::new();
+        for ((page_id, size_id), layout_hits) in by_layout {
+            let layout_width = self
+                .session
+                .project()
+                .page(page_id)
+                .ok()
+                .and_then(|p| p.size(size_id))
+                .map_or(1440.0, |s| f64::from(s.width));
+            let mut code = self.code_for_layout(page_id, size_id);
+            let before = code.css.clone();
+            for hit in layout_hits {
+                let decls = self.read_hit_managed_css(hit);
+                let patch = patch_for(self, hit, &decls);
+                if !patch.is_empty() {
+                    let geometry = self.inspector_containers((page_id, size_id), hit.element.id);
+                    if desegnos_core::CascadeWriter::apply_inspector_declarations_with_geometry(
+                        &mut code,
+                        hit.element.id,
+                        layout_width,
+                        patch.clone(),
+                        geometry,
+                    )
+                    .is_err()
+                    {
+                        code.css = desegnos_core::patch_managed_css(
+                            &code.css,
+                            &hit.element.id.to_string(),
+                            None,
+                            &patch,
+                        );
+                    }
+                }
+            }
+            if code.css != before {
+                commands.push(Command::SetLayoutCode { page_id, size_id, code });
+            }
+        }
+        match commands.len() {
+            0 => {}
+            1 => self.execute(commands.pop().expect("one command"), cx),
+            _ => self.execute(Command::EditBatch { commands, nudge: false }, cx),
+        }
     }
 
     pub(super) fn patch_targets(
@@ -992,6 +1244,9 @@ impl AppView {
         cx: &mut Context<Self>,
         patch: impl Fn(&Hit) -> ElementPatch,
     ) {
+        if self.refuse_locked_hits(targets, cx) {
+            return;
+        }
         self.execute_patches(self.target_patches(targets, patch), cx);
     }
 
@@ -1045,9 +1300,6 @@ impl AppView {
         any
     }
 
-    /// A dismissed inline menu no longer has a rendered focus target.
-    /// Restore canvas focus only if the disappearing menu owns it; do not
-    /// steal focus from a newly clicked input or another control.
     pub(super) fn close_modifier_menu(&mut self, window: &mut Window) -> bool {
         let removed = self.dismiss_modifier_menus();
         if removed && self.behaviour_menu_focus.is_focused(window) {
@@ -1092,7 +1344,7 @@ impl AppView {
             {
                 let base = live_style.unwrap_or(&hit.element.style);
                 let underlying=desegnos_core::document_box_stroke_base(code,hit.element.id);
-                let mut measured = desegnos_core::CascadeLens::from_shared(underlying.as_ref().unwrap_or(code), width)
+                let mut measured = desegnos_core::CascadeLens::for_project(project, underlying.as_ref().unwrap_or(code), width)
                     .with_container_geometry(geometry).element_style(hit.element.id, base);
                 if hit.element.meta.document_icon || matches!(hit.element.kind,ElementKind::Path{..}|ElementKind::Line){measured.stroke=base.stroke.clone();measured.references.stroke=base.references.stroke;}
                 if hit.element.meta.document_icon { measured.fill=base.fill.clone(); measured.references.fill=base.references.fill; }
@@ -1131,6 +1383,9 @@ impl AppView {
         mut value_for: impl FnMut(&Self, &Hit) -> String,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_locked_hits(targets, cx) {
+            return;
+        }
         let mut by_layout: BTreeMap<(Uuid, Uuid), Vec<(Uuid, String)>> = BTreeMap::new();
         for hit in targets {
             let authored = self
@@ -1194,15 +1449,160 @@ impl AppView {
         }
     }
 
-    fn authored_property_css(
+    fn dot_pattern_colour_codes(
+        &self,
+        targets: &[Hit],
+        next_colour: &str,
+    ) -> std::result::Result<BTreeMap<(Uuid, Uuid), desegnos_core::PageCode>, String> {
+        let mut by_layout: BTreeMap<(Uuid, Uuid), Vec<(Uuid, String, String)>> = BTreeMap::new();
+        for hit in targets {
+            let project = self.session.project();
+            let Some(size) = project.page(hit.page).ok().and_then(|p| p.size(hit.size)) else {
+                continue;
+            };
+            let Some(code) = size.code().filter(|c| !c.html.trim().is_empty()) else {
+                continue;
+            };
+            let lens = desegnos_core::CascadeLens::for_project(project, code, f64::from(size.width));
+            let lens = if let Some(g) = self.inspector_containers((hit.page, hit.size), hit.element.id) {
+                lens.with_container_geometry(g)
+            } else {
+                lens
+            };
+            let Some(decl) = lens.get(
+                hit.element.id,
+                desegnos_core::CascadeState::Default,
+                "background-image",
+            ) else {
+                return Err("This layer's pattern is controlled in Code.".into());
+            };
+            let Some((css_prop, next_val)) = desegnos_core::plan_css_dot_pattern_edit_for_element(
+                code,
+                hit.element.id,
+                &decl.raw_value,
+                &decl.resolved_value,
+                next_colour,
+            ) else {
+                return Err(
+                    "This pattern uses a complex CSS variable expression. Edit it in Code.".into(),
+                );
+            };
+            by_layout
+                .entry((hit.page, hit.size))
+                .or_default()
+                .push((hit.element.id, css_prop, next_val));
+        }
+        let mut changed = BTreeMap::new();
+        for ((page_id, size_id), items) in by_layout {
+            let mut code = self.code_for_layout(page_id, size_id);
+            let layout_width = self
+                .session
+                .project()
+                .page(page_id)
+                .ok()
+                .and_then(|p| p.size(size_id))
+                .map(|sz| f64::from(sz.width))
+                .unwrap_or(1440.0);
+            let before = code.css.clone();
+            for (id, css_prop, value) in items {
+                let geometry = self.cef_canvas.inspected_containers(
+                    (page_id, size_id),
+                    id,
+                    self.session.project().revision,
+                );
+                if css_prop == "background-image" {
+                    let mut candidate = code.clone();
+                    if desegnos_core::CascadeWriter::apply_inspector_declarations_with_geometry(
+                        &mut candidate,
+                        id,
+                        layout_width,
+                        BTreeMap::from([(css_prop.clone(), Some(value.clone()))]),
+                        geometry,
+                    )
+                    .is_ok()
+                    {
+                        code = candidate;
+                        continue;
+                    }
+                }
+                if let Some(css) =
+                    self.authored_property_css((page_id, size_id), id, layout_width, &code, &css_prop, &value)
+                {
+                    code.css = css;
+                } else {
+                    return Err(format!(
+                        "Could not override {css_prop}: a stronger rule wins."
+                    ));
+                }
+            }
+            if code.css != before {
+                changed.insert((page_id, size_id), code);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn preview_dot_pattern_colour(
+        &self,
+        targets: &[Hit],
+        next_colour: &str,
+    ) -> Option<Project> {
+        if targets.iter().any(|h| !h.editable || self.request_locks_layer(h.page, h.size, h.element.id)) {
+            return None;
+        }
+        let codes = self.dot_pattern_colour_codes(targets, next_colour).ok()?;
+        if codes.is_empty() {
+            return None;
+        }
+        let mut project = self.session.project().clone();
+        for ((page_id, size_id), code) in codes {
+            let layout = project
+                .pages
+                .iter_mut()
+                .find(|p| p.id == page_id)?
+                .sizes
+                .iter_mut()
+                .find(|s| s.id == size_id)?;
+            *layout = layout.with_preview_code(code.into()).ok()?;
+        }
+        Some(project)
+    }
+
+    pub(super) fn patch_dot_pattern_colour(
+        &mut self,
+        targets: &[Hit],
+        next_colour: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_locked_hits(targets, cx) {
+            return;
+        }
+        let codes = match self.dot_pattern_colour_codes(targets, next_colour) {
+            Ok(codes) => codes,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let mut commands: Vec<Command> = codes
+            .into_iter()
+            .map(|((page_id, size_id), code)| Command::SetLayoutCode { page_id, size_id, code })
+            .collect();
+        match commands.len() {
+            0 => {}
+            1 => self.execute(commands.pop().expect("one command"), cx),
+            _ => self.execute(Command::EditBatch { commands, nudge: false }, cx),
+        }
+    }
+
+    pub(super) fn authored_property_css(
         &self, layout: (Uuid,Uuid), id: Uuid, width: f64, code: &desegnos_core::PageCode,
         property: &str, value: &str,
     ) -> Option<String> {
         let state = desegnos_core::CascadeState::Default;
         let geometry = self.cef_canvas.inspected_containers(layout, id, self.session.project().revision);
         let mut css = code.css.clone();
-        // An explicit uniform Round edit resets the selected element's old
-        // per-corner overrides, never its authored/shared corner declarations.
         if property == "border-radius" {
             for corner in CSS_CORNER_RADIUS {
                 css = desegnos_core::CascadeWriter::remove_scoped_property(&css,id,state,corner);
@@ -1213,8 +1613,6 @@ impl AppView {
         if !result.verified { return None; }
         css = result.css;
         if property == "border-radius" {
-            // An authored, stronger longhand can defeat a verified shorthand.
-            // Verify all four actual corners and only escalate those necessary.
             let compact = |s: &str| s.chars().filter(|ch| !ch.is_ascii_whitespace()).collect::<String>();
             for corner in CSS_CORNER_RADIUS {
                 let snapshot = SharedPageCode::new(desegnos_core::PageCode {
@@ -1236,21 +1634,30 @@ impl AppView {
     }
 
     fn document_corners_for_hit(&self, hit: &Hit) -> Option<[CssCornerRadius; 4]> {
+        self.document_corners_read(hit, false)
+    }
+
+    fn document_corners_read(&self, hit: &Hit, inspector: bool) -> Option<[CssCornerRadius; 4]> {
         let project = self.session.project();
         let size = project.page(hit.page).ok()?.size(hit.size)?;
         let code = size.document_source()?;
-        let lens = desegnos_core::CascadeLens::from_shared(code, f64::from(size.width));
-        let lens = if let Some(geometry) = self.cef_canvas.inspected_containers(
-            (hit.page, hit.size), hit.element.id, project.revision,
-        ) { lens.with_container_geometry(geometry) } else { lens };
-        let computed = self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id);
+        let lens = desegnos_core::CascadeLens::for_project(project, code, f64::from(size.width));
+        let geometry = if inspector {
+            self.inspector_containers((hit.page, hit.size), hit.element.id)
+        } else {
+            self.cef_canvas.inspected_containers((hit.page, hit.size), hit.element.id, project.revision)
+        };
+        let lens = if let Some(geometry) = geometry { lens.with_container_geometry(geometry) } else { lens };
+        let computed = if inspector {
+            self.inspector_style((hit.page, hit.size), hit.element.id)
+        } else {
+            self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id)
+        };
         CSS_CORNER_RADIUS.into_iter().map(|property| {
             let authored = desegnos_core::StyleBinding::resolved(property, desegnos_core::CascadeState::Default)
                 .read(&lens, hit.element.id);
             let computed = computed.and_then(|map| map.get(property)).map(String::as_str);
             if authored.is_none() && computed.is_none() {
-                // CSS's initial radius is zero; do not invent a nonzero value
-                // from the legacy projection while waiting for live inspection.
                 css_corner_radius(Some("0px"), None)
             } else {
                 css_corner_radius(authored.as_deref(), computed)
@@ -1260,9 +1667,6 @@ impl AppView {
 
     pub(super) fn document_corner_handles_safe(&self, hit: &Hit) -> bool {
         if !self.is_document_hit(hit) { return true; }
-        // Canvas corner dots currently manipulate a circular pixel radius.
-        // Do not present a destructive drag for elliptical or percentage CSS;
-        // their exact axes remain editable in Properties.
         self.document_corners_for_hit(hit).is_some_and(|corners| {
             corners.iter().zip(hit.element.style.effective_radii().as_array()).all(|(corner, pixel)| {
                 corner.x.unit == "px" && corner.y.unit == "px"
@@ -1316,7 +1720,6 @@ impl AppView {
         let alternative = self.workspace["activeAlternative"].clone();
         let revision = self.session.project().revision;
         let task = cx.spawn(async move |view, cx| {
-            // A quick sweep across the nine cells should perform no model work.
             Timer::after(Duration::from_millis(85)).await;
             let _ = view.update(cx, |s, cx| {
                 if s.home || s.properties_busy()
@@ -1439,30 +1842,34 @@ impl AppView {
         _original: &Value,
         text: &str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> InlineCommitOutcome {
         let Some(hit) = self.hit_for_target(target).cloned() else {
-            return;
+            return InlineCommitOutcome::Refused;
         };
+        if self.refuse_locked_hits(std::slice::from_ref(&hit), cx) {
+            return InlineCommitOutcome::Refused;
+        }
+        let before_edits = self.pending_edit_project_count();
         match path {
             "/text" => {
                 if hit.element.text == text {
-                    return;
+                    return InlineCommitOutcome::UnchangedNoop;
                 }
                 if self.linked_instance_overrides(&hit).is_some() {
                     let value = text.to_owned();
                     self.update_instance_overrides(&hit, |ov| ov.text = Some(value), cx);
-                    return;
+                } else {
+                    self.patch_targets(std::slice::from_ref(&hit), cx, |hit| ElementPatch {
+                        id: hit.element.id,
+                        text: Some(text.to_owned()),
+                        ..Default::default()
+                    });
                 }
-                self.patch_targets(std::slice::from_ref(&hit), cx, |hit| ElementPatch {
-                    id: hit.element.id,
-                    text: Some(text.to_owned()),
-                    ..Default::default()
-                });
             }
             "/url" => {
                 let next = (!text.trim().is_empty()).then(|| text.trim().to_owned());
                 if hit.element.url == next {
-                    return;
+                    return InlineCommitOutcome::UnchangedNoop;
                 }
                 self.patch_targets(std::slice::from_ref(&hit), cx, |hit| ElementPatch {
                     id: hit.element.id,
@@ -1470,19 +1877,28 @@ impl AppView {
                     ..Default::default()
                 });
             }
-            _ => {}
+            _ => return InlineCommitOutcome::UnchangedNoop,
+        }
+        if self.pending_edit_project_count() > before_edits {
+            InlineCommitOutcome::QueuedEdit
+        } else {
+            InlineCommitOutcome::Refused
         }
     }
 
     pub(super) fn flush_properties(&mut self, cx: &mut Context<Self>) {
         self.commit_text_draft(cx);
         self.commit_inline_text(cx);
+        let ownership_locked = self.properties_ownership_locked();
         let pending = self
             .fields
             .inputs
             .values_mut()
             .filter_map(|field| {
                 field.wheel_commit = None;
+                if ownership_locked || field.locked {
+                    return None;
+                }
                 let text = field.state.read(cx).value().to_string();
                 (text != field.initial).then(|| (text, field.commit.clone()))
             })
@@ -1493,6 +1909,17 @@ impl AppView {
     }
 
     pub(super) fn render_properties(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.fields.presenting_properties = true;
+        let body = self.render_properties_inner(window, cx);
+        self.fields.presenting_properties = false;
+        body
+    }
+
+    fn render_properties_inner(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1618,7 +2045,11 @@ impl AppView {
         if hits.iter().any(|hit| self.request_locks_layer(hit.page, hit.size, hit.element.id)) {
             return body.child(div().text_sm().child("AI is editing this layer. Wait for the request to finish or cancel it."));
         }
-        self.element_properties(body, hits, window, cx)
+        let locked = hits.iter().any(|hit| !hit.editable);
+        self.fields.presenting_element_locked = locked;
+        let out = self.element_properties(body, hits, window, cx);
+        self.fields.presenting_element_locked = false;
+        out
     }
 
     fn element_properties(
@@ -1629,70 +2060,173 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mut seen = BTreeSet::new();
-        let hits: Vec<Hit> = hits
+        let dedup_hits: Vec<Hit> = hits
             .into_iter()
             .filter(|hit| seen.insert((hit.page, hit.size, hit.element.id)))
-            .map(|mut hit| {
-                if let Some((size_width, code)) = self
-                    .session
-                    .project()
-                    .page(hit.page)
-                    .ok()
-                    .and_then(|page| page.size(hit.size))
-                    .and_then(|size| Some((f64::from(size.width), size.code()?)))
-                {
-                    let mut el = (*hit.element).clone();
-                    let fill_binding=el.meta.document_icon.then(||(el.style.fill.clone(),el.style.references.fill));
-                    let stroke_binding=(el.meta.document_icon || matches!(el.kind,ElementKind::Path{..}|ElementKind::Line)
-                        || desegnos_core::document_box_stroke_base(code,el.id).is_some())
-                        .then(||(el.style.stroke.clone(),el.style.references.stroke));
-                    let scope = self.authored_scope(hit.page, hit.size, &code.html, &code.css);
-                    let containers = if code.has_container_queries() {
-                        self.cef_canvas.inspected_containers((hit.page, hit.size), el.id, self.session.project().revision)
-                    } else {
-                        None
-                    };
-                    el.style = if let Some(containers) = containers {
-                        desegnos_core::CascadeLens::from_shared(code, size_width)
-                            .with_container_geometry(containers).element_style(el.id, &el.style)
-                    } else {
-                        cached_resolve_element_style_for_width(
-                            Some(scope), hit.page, hit.size, Some(code),
-                            &code.html, &code.css, el.id, &el.style, size_width,
-                        )
-                    };
-                    if let Some((stroke,pin))=stroke_binding{el.style.stroke=stroke;el.style.references.stroke=pin;}
-                    if let Some((fill,pin))=fill_binding{el.style.fill=fill;el.style.references.fill=pin;}
-                    let project=self.session.project();
-                    resolve_pinned_colour_styles(&mut el.style,&project.styles,self.palette_dark_for_page(hit.page,cx));
-                    for (pin,slot) in [(el.style.references.fill,&mut el.style.fill),
-                        (el.style.references.stroke,&mut el.style.stroke.color)]{
-                        if let Some(pin)=pin
-                            && let Some(value)=self.effective_pin_value(hit.page,hit.size,el.id,pin,cx){*slot=Some(value);}
-                    }
-                    if let Some(pin)=el.style.references.text_colour
-                        && let Some(value)=self.effective_pin_value(hit.page,hit.size,el.id,pin,cx){el.style.text_style.color=value;}
-                    if let Some(pin)=el.style.references.tint
-                        && let Some(filter)=el.style.color_filter.as_mut()
-                        && let Some(value)=self.effective_pin_value(hit.page,hit.size,el.id,pin,cx)
-                        && let Some(kind)=desegnos_core::ColorFilterKind::tint_from_hex(&value){filter.kind=kind;}
-                    el.layout = cached_resolve_element_layout_for_width(
-                        Some(scope),
-                        hit.page,
-                        hit.size,
-                        Some(code),
-                        &code.html,
-                        &code.css,
-                        el.id,
-                        &el.style,
-                        &el.layout,
-                        size_width,
-                    );
-                    hit.element = ElementHandle::owned(el);
-                }
-                hit
-            })
             .collect();
+        let snap_key = (self.display_project.is_none() && self.width_preview.is_none()).then(|| {
+            let project = self.session.project();
+            let dark = dedup_hits
+                .first()
+                .is_some_and(|h| self.palette_dark_for_page(h.page, cx));
+            super::property_fields::InspectorHitsKey {
+                project_id: project.id,
+                revision: project.revision,
+                dark,
+                inspected_version: self.cef_canvas.inspected_version(),
+                targets: dedup_hits
+                    .iter()
+                    .map(|h| (h.page, h.size, h.element.id))
+                    .collect(),
+            }
+        });
+        let hits: Vec<Hit> = if let Some(ref key) = snap_key
+            && let Some((cached_key, cached_hits)) = &self.fields.resolved_hits_cache
+            && cached_key == key
+        {
+            cached_hits.clone()
+        } else {
+            let resolved: Vec<Hit> = dedup_hits
+                .into_iter()
+                .map(|mut hit| {
+                    if let Some((size_width, code)) = self
+                        .session
+                        .project()
+                        .page(hit.page)
+                        .ok()
+                        .and_then(|page| page.size(hit.size))
+                        .and_then(|size| Some((f64::from(size.width), size.code()?)))
+                    {
+                        let orig = &*hit.element;
+                        let fill_binding = orig
+                            .meta
+                            .document_icon
+                            .then(|| (orig.style.fill.clone(), orig.style.references.fill));
+                        let stroke_binding = (orig.meta.document_icon
+                            || matches!(orig.kind, ElementKind::Path { .. } | ElementKind::Line)
+                            || desegnos_core::document_box_stroke_base(code, orig.id).is_some())
+                        .then(|| (orig.style.stroke.clone(), orig.style.references.stroke));
+                        let scope = self.authored_scope(hit.page, hit.size, &code.html, &code.css);
+                        let containers = if code.has_container_queries() {
+                            self.inspector_containers((hit.page, hit.size), orig.id)
+                        } else {
+                            None
+                        };
+                        let mut next_style = if let Some(containers) = containers {
+                            desegnos_core::CascadeLens::for_project(
+                                self.session.project(),
+                                code,
+                                size_width,
+                            )
+                            .with_container_geometry(containers)
+                            .element_style(orig.id, &orig.style)
+                        } else {
+                            cached_resolve_element_style_for_width(
+                                Some(scope),
+                                hit.page,
+                                hit.size,
+                                Some(&self.session.project().styles),
+                                Some(code),
+                                &code.html,
+                                &code.css,
+                                orig.id,
+                                &orig.style,
+                                size_width,
+                            )
+                        };
+                        if let Some((stroke, pin)) = stroke_binding {
+                            next_style.stroke = stroke;
+                            next_style.references.stroke = pin;
+                        }
+                        if let Some((fill, pin)) = fill_binding {
+                            next_style.fill = fill;
+                            next_style.references.fill = pin;
+                        }
+                        let project = self.session.project();
+                        resolve_pinned_colour_styles(
+                            &mut next_style,
+                            &project.styles,
+                            self.palette_dark_for_page(hit.page, cx),
+                        );
+                        for (pin, slot) in [
+                            (next_style.references.fill, &mut next_style.fill),
+                            (next_style.references.stroke, &mut next_style.stroke.color),
+                        ] {
+                            if let Some(pin) = pin
+                                && let Some(value) =
+                                    self.inspector_pin_value(hit.page, hit.size, orig.id, pin, cx)
+                            {
+                                *slot = Some(value);
+                            }
+                        }
+                        if let Some(pin) = next_style.references.text_colour
+                            && let Some(value) =
+                                self.inspector_pin_value(hit.page, hit.size, orig.id, pin, cx)
+                        {
+                            next_style.text_style.color = value;
+                        }
+                        if let Some(pin) = next_style.references.tint
+                            && let Some(filter) = next_style.color_filter.as_mut()
+                            && let Some(value) =
+                                self.inspector_pin_value(hit.page, hit.size, orig.id, pin, cx)
+                            && let Some(kind) =
+                                desegnos_core::ColorFilterKind::tint_from_hex(&value)
+                        {
+                            filter.kind = kind;
+                        }
+                        let next_layout = cached_resolve_element_layout_for_width(
+                            Some(scope),
+                            hit.page,
+                            hit.size,
+                            Some(code),
+                            &code.html,
+                            &code.css,
+                            orig.id,
+                            &next_style,
+                            &orig.layout,
+                            size_width,
+                        );
+                        if next_style != orig.style || next_layout != orig.layout {
+                            let shallow_children: Vec<Element> = orig
+                                .children
+                                .iter()
+                                .map(|child| {
+                                    let mut stub =
+                                        desegnos_core::empty_element(ElementKind::Box, child.rect);
+                                    stub.id = child.id;
+                                    stub.locked = child.locked;
+                                    stub.visible = child.visible;
+                                    stub
+                                })
+                                .collect();
+                            let el = Element {
+                                id: orig.id,
+                                name: orig.name.clone(),
+                                kind: orig.kind.clone(),
+                                rect: orig.rect,
+                                rotation: orig.rotation,
+                                text: orig.text.clone(),
+                                image: orig.image.clone(),
+                                url: orig.url.clone(),
+                                link: orig.link.clone(),
+                                locked: orig.locked,
+                                visible: orig.visible,
+                                layout: next_layout,
+                                style: next_style,
+                                children: shallow_children,
+                                meta: orig.meta.clone(),
+                            };
+                            hit.element = ElementHandle::owned(el);
+                        }
+                    }
+                    hit
+                })
+                .collect();
+            if let Some(key) = snap_key {
+                self.fields.resolved_hits_cache = Some((key, resolved.clone()));
+            }
+            resolved
+        };
         let single = (hits.len() == 1).then(|| hits[0].clone());
         let multi = hits.len() > 1;
         let same_kind = shared(&hits, |e| e.kind.clone());
@@ -1719,25 +2253,68 @@ impl AppView {
             .justify_between()
             .flex_wrap()
             .gap(px(crate::theme::SPACE_3));
+        let title_label = match &single {
+            Some(hit) => hit.element.label(),
+            None => format!("{} layers", hits.len()),
+        };
         title = title.child(
             div()
+                .id("property-element-title")
+                .flex_1()
                 .min_w(px(0.))
+                .truncate()
+                .tooltip(crate::ui::tip(title_label.clone()))
                 .text_size(px(crate::theme::TEXT_SM))
                 .font_weight(crate::theme::WEIGHT_BOLD)
-                .child(match &single {
-                    Some(hit) => hit.element.label(),
-                    None => format!("{} layers", hits.len()),
-                }),
+                .child(title_label),
         );
         if let Some(hit) = &single {
             title = title.child(
                 div()
+                    .flex_none()
                     .text_size(px(crate::theme::TEXT_XS))
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(kind_label(&hit.element)),
             );
         }
         body = body.child(title);
+        if hits.iter().any(|hit| !hit.editable) {
+            let t = crate::theme::tokens(cx);
+            let direct_lock = hits.iter().any(|hit| hit.element.locked);
+            let message = if direct_lock {
+                "Layer is locked."
+            } else {
+                "Locked by a parent layer."
+            };
+            let mut lock_banner = div()
+                .id("property-locked-banner")
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(crate::theme::SPACE_2))
+                .px(px(crate::theme::SPACE_3))
+                .py(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(t.border_soft)
+                .bg(t.surface_muted)
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .child(message);
+            if direct_lock {
+                lock_banner = lock_banner.child(
+                    crate::ui::dock_link_action("property-unlock-layer", "Unlock", cx)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |s| s.border_color(t.accent))
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            let _ = s.perform("toggleLocked", "", window, cx);
+                        })),
+                );
+            }
+            body = body.child(lock_banner);
+        }
 
         if let Some(hit) = &single {
             let target = hit.clone();
@@ -1800,8 +2377,6 @@ impl AppView {
                     let targets = targets.clone();
                     move |s: &AppView, text: &str| {
                         let value = text.to_owned();
-                        // Preview and commit must target the same layout.
-                        // A duplicated artboard may contain the same layer ID.
                         s.preview_targets_patch(&targets, move |hit| ElementPatch {
                             id: hit.element.id,
                             text: Some(value.clone()),
@@ -1932,8 +2507,6 @@ impl AppView {
     }
 
     pub(super) fn editable_text_value(&self, hit: &Hit) -> Option<String> {
-        // A wrapper's visible label is not its input value. Properties edits
-        // the owned control, while inline editing targets ordinary DOM text.
         if matches!(hit.element.kind,ElementKind::Input { .. } | ElementKind::Textarea | ElementKind::Select { .. })
             && self.session.project().page(hit.page).ok().and_then(|page|page.size(hit.size))
                 .and_then(|layout|layout.document_source()).and_then(|code|code.layer_index().ok())
@@ -1983,7 +2556,7 @@ impl AppView {
         }
     }
 
-    fn text_section(
+    pub(super) fn text_section(
         &mut self,
         hits: &[Hit],
         kind: Option<&ElementKind>,
@@ -2058,11 +2631,60 @@ impl AppView {
         {
             body = body.child(notice);
         }
+        let fluid_measured_size = {
+            let sizes: Vec<f64> = hits
+                .iter()
+                .map(|h| {
+                    let is_fluid = self
+                        .session
+                        .project()
+                        .page(h.page)
+                        .ok()
+                        .and_then(|p| p.size(h.size))
+                        .and_then(|sz| sz.code().map(|c| (f64::from(sz.width), c)))
+                        .is_some_and(|(w, code)| {
+                            let mut lens = desegnos_core::CascadeLens::for_project(
+                                self.session.project(),
+                                code,
+                                w,
+                            );
+                            if let Some(g) = self.inspector_containers((h.page, h.size), h.element.id) {
+                                lens = lens.with_container_geometry(g);
+                            }
+                            lens.get(h.element.id, desegnos_core::CascadeState::Default, "font-size")
+                                .is_some_and(|d| {
+                                    let low = d.resolved_value.to_ascii_lowercase();
+                                    low.contains("clamp(")
+                                        || low.contains("min(")
+                                        || low.contains("max(")
+                                        || low.contains("vw")
+                                        || low.contains("cqw")
+                                })
+                        });
+                    if is_fluid
+                        && let Some(measured_px) = self
+                            .inspector_style((h.page, h.size), h.element.id)
+                            .and_then(|m| m.get("font-size"))
+                            .and_then(|v| v.trim().strip_suffix("px"))
+                            .and_then(|n| n.parse::<f64>().ok())
+                            .filter(|n| n.is_finite() && *n > 0.0)
+                    {
+                        (measured_px * 10.0).round() / 10.0
+                    } else {
+                        h.element.style.text_style.size
+                    }
+                })
+                .collect();
+            sizes
+                .first()
+                .copied()
+                .filter(|first| sizes.iter().all(|v| (*v - *first).abs() < 0.05))
+        };
         body = body.child(self.field_number(
             "property-text-size",
             NumberFieldPrefix::Label("Size", None),
             Some("px"),
-            text_style.as_ref().map(|style| style.size),
+            fluid_measured_size.or_else(|| text_style.as_ref().map(|style| style.size)),
             "Mixed",
             {
                 let targets = targets.clone();
@@ -2138,7 +2760,7 @@ impl AppView {
                     s.patch_manual_typography(&targets, cx, move |style| style.line_height = height);
                 }
             },
-            FieldRule::number(Some(0.), Some(limits::LINE_HEIGHT_MAX)),
+            FieldRule::number(Some(0.), Some(limits::LINE_HEIGHT_MAX)).step(0.1),
             window,
             cx,
         ));
@@ -2153,11 +2775,77 @@ impl AppView {
                 .map(|project| (project, None))
             }
         });
+        let measured_letter_spacing: Option<f64> = {
+            let vals: Vec<f64> = hits
+                .iter()
+                .map(|h| {
+                    let needs_measured = self
+                        .session
+                        .project()
+                        .page(h.page)
+                        .ok()
+                        .and_then(|p| p.size(h.size))
+                        .and_then(|sz| sz.code().map(|c| (f64::from(sz.width), c)))
+                        .is_some_and(|(w, code)| {
+                            let mut lens = desegnos_core::CascadeLens::for_project(
+                                self.session.project(),
+                                code,
+                                w,
+                            );
+                            if let Some(g) = self.inspector_containers((h.page, h.size), h.element.id) {
+                                lens = lens.with_container_geometry(g);
+                            }
+                            let fluid_fs = lens
+                                .get(h.element.id, desegnos_core::CascadeState::Default, "font-size")
+                                .is_some_and(|d| {
+                                    let low = d.resolved_value.to_ascii_lowercase();
+                                    low.contains("clamp(")
+                                        || low.contains("min(")
+                                        || low.contains("max(")
+                                        || low.contains("vw")
+                                        || low.contains("cqw")
+                                });
+                            let relative_ls = lens
+                                .get(h.element.id, desegnos_core::CascadeState::Default, "letter-spacing")
+                                .is_some_and(|d| {
+                                    let low = d.resolved_value.to_ascii_lowercase();
+                                    low.ends_with("em")
+                                        || low.contains("clamp(")
+                                        || low.contains("calc(")
+                                        || low.contains("cqw")
+                                        || low.contains("vw")
+                                });
+                            fluid_fs || relative_ls
+                        });
+                    if needs_measured
+                        && let Some(raw_ls) = self
+                            .inspector_style((h.page, h.size), h.element.id)
+                            .and_then(|m| m.get("letter-spacing"))
+                    {
+                        let trimmed = raw_ls.trim();
+                        if trimmed.eq_ignore_ascii_case("normal") {
+                            return 0.0;
+                        }
+                        if let Some(n) = trimmed
+                            .strip_suffix("px")
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                        {
+                            return (n * 100.0).round() / 100.0;
+                        }
+                    }
+                    h.element.style.text_style.letter_spacing
+                })
+                .collect();
+            vals.first()
+                .copied()
+                .filter(|first| vals.iter().all(|v| (*v - *first).abs() < 0.02))
+        };
         body = body.child(self.field_number(
             "property-text-letter-spacing",
             NumberFieldPrefix::Label("Letter spacing", None),
             Some("px"),
-            text_style.as_ref().map(|style| style.letter_spacing),
+            measured_letter_spacing.or_else(|| text_style.as_ref().map(|style| style.letter_spacing)),
             "Mixed",
             {
                 let targets = targets.clone();
@@ -2175,7 +2863,8 @@ impl AppView {
             FieldRule::number(
                 Some(-limits::MAX_LETTER_SPACING),
                 Some(limits::MAX_LETTER_SPACING),
-            ),
+            )
+            .step(0.1),
             window,
             cx,
         ));
@@ -2620,20 +3309,24 @@ impl AppView {
     }
 
     pub(super) fn aspect_ratio_locked(&self) -> bool {
-        self.selected_css_ratio_driver().is_some() || self.temporary_ratio_locked()
+        self.selected_css_ratio_driver().is_some() || self.selected_ratio_locked()
     }
 
-    fn temporary_ratio_locked(&self)->bool {
-        self.cache.get("property-lock-ratio").and_then(Value::as_bool).unwrap_or(false)
+    pub(super) fn commit_layout_modifier(&mut self,page_id:Uuid,size_id:Uuid,code:desegnos_core::PageCode,cx:&mut Context<Self>) {
+        let _ = self.commit_layout_modifier_checked(page_id, size_id, code, cx);
     }
 
-    /// A completed Add/remove/preset action is a discrete editor edit, not
-    /// a five-second Code typing burst. Reuse the atomic history command.
-    pub(super) fn commit_layout_modifier(&mut self,page_id:Uuid,size_id:Uuid,code:desegnos_core::PageCode,cx:&mut Context<Self>){
+    pub(super) fn commit_layout_modifier_checked(&mut self,page_id:Uuid,size_id:Uuid,code:desegnos_core::PageCode,cx:&mut Context<Self>) -> bool {
+        if self.selection_has_locked() {
+            self.set_notice("Unlock the layer before editing its properties.", false, cx);
+            return false;
+        }
+        let before_edits = self.pending_edit_project_count();
         self.execute(Command::EditBatch{commands:vec![Command::SetLayoutCode{page_id,size_id,code}],nudge:false},cx);
+        self.pending_edit_project_count() > before_edits
     }
 
-    fn layout_section(
+    pub(super) fn layout_section(
         &mut self,
         hits: &[Hit],
         single: Option<&Hit>,
@@ -2653,6 +3346,9 @@ impl AppView {
                 let authored = project.page(hit.page).ok()?.size(hit.size)?.code()
                     .filter(|code| !code.html.trim().is_empty())
                     .is_some_and(|code| {
+                        if !code.html.contains("data-desegnos-model") {
+                            return true;
+                        }
                         desegnos_core::focused_page_html(&code.html, &[hit.element.id]).first().is_some_and(|node| {
                             let opening = node.opening_tag.to_ascii_lowercase();
                             !(opening.starts_with("<template") && opening.contains("data-desegnos-model"))
@@ -2688,12 +3384,14 @@ impl AppView {
             .items_center()
             .gap(px(crate::theme::PROPS_ROW));
         let label = |name| NumberFieldPrefix::Label(name, None);
-        let css_ratio=self.selected_css_ratio_driver();
-        let lock_ratio = self.temporary_ratio_locked();
+        let css_ratio = self.selected_css_ratio_driver();
+        let lock_ratio = !hits.is_empty() && hits.iter().all(|hit| hit.element.meta.aspect_ratio_locked);
+        let ownership_locked = self.properties_ownership_locked();
         let measured_group = single.is_some_and(|hit| {
             self.is_document_hit(hit) && self.is_auto_fit_group(hit)
         });
         let t = crate::theme::tokens(cx);
+        let lock_targets = targets.clone();
         let lock_button = div()
             .id("property-lock-ratio")
             .flex_none()
@@ -2710,22 +3408,31 @@ impl AppView {
             } else {
                 t.surface_raised
             })
-            .cursor_pointer()
+            .when(ownership_locked, |d| d.opacity(0.4).cursor_default())
+            .when(!ownership_locked, |d| d.cursor_pointer().hover(move |s| s.bg(t.surface_muted)))
+            .focusable()
+            .tab_stop(!ownership_locked)
+            .focus(move |s| s.border_color(t.accent))
             .tooltip(crate::ui::tip(if lock_ratio {
                 "Unlock aspect ratio"
             } else {
                 "Lock aspect ratio"
             }))
-            .hover(move |s| s.bg(t.surface_muted))
             .child(icon(
                 if lock_ratio { "lock" } else { "unlock" },
                 12.,
                 if lock_ratio { t.accent_ink } else { t.muted },
             ))
-            .on_click(cx.listener(|s, _, _, cx| {
-                let locked = s.temporary_ratio_locked() && s.selected_css_ratio_driver().is_none();
-                s.cache.insert("property-lock-ratio".into(), json!(!locked));
-                cx.notify();
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.properties_busy() || s.selected_css_ratio_driver().is_some() {
+                    return;
+                }
+                let next = !s.selected_ratio_locked();
+                s.patch_targets(&lock_targets, cx, move |hit| ElementPatch {
+                    id: hit.element.id,
+                    aspect_ratio_locked: Some(next),
+                    ..Default::default()
+                });
             }));
         let mut size_rows = column();
         for (width, prefix) in [(true, "Width"), (false, "Height")] {
@@ -2741,9 +3448,6 @@ impl AppView {
                 .filter(|value| hits.iter().all(|hit| measure(hit) == *value));
             let ratio_derived=css_ratio.is_some_and(|driver|driver.derived()==if width{"width"}else{"height"});
             if measured_group || ratio_derived {
-                // A proportion-controlled dimension follows its driver in
-                // Blink. Do not present a fixed-size field which cannot win.
-                // An auto-fit group's wrapper similarly follows its children.
                 let measured = value.map_or_else(|| "Mixed".into(), |value| {
                     let css_pixels = format!("{value:.2}");
                     format!("{} px", css_pixels.trim_end_matches('0').trim_end_matches('.'))
@@ -2787,7 +3491,7 @@ impl AppView {
                         else {
                             return;
                         };
-                        let locked = s.temporary_ratio_locked() && s.selected_css_ratio_driver().is_none();
+                        let css_ratio_free = s.selected_css_ratio_driver().is_none();
                         let measured_map: BTreeMap<Uuid, Rect> = targets
                             .iter()
                             .filter_map(|t| {
@@ -2795,7 +3499,27 @@ impl AppView {
                                 Some((hit.element.id, inspector_anchor_rect(s, hit)))
                             })
                             .collect();
+                        let container_map: BTreeMap<(Uuid, Uuid, Uuid), desegnos_core::BrowserLayerContainers> =
+                            targets
+                                .iter()
+                                .filter_map(|t| {
+                                    let project = s.session.project();
+                                    project
+                                        .page(t.page)
+                                        .ok()?
+                                        .size(t.size)?
+                                        .code()
+                                        .filter(|c| c.has_container_queries())?;
+                                    let geometry = s.cef_canvas.inspected_containers(
+                                        (t.page, t.size),
+                                        t.element.id,
+                                        project.revision,
+                                    )?;
+                                    Some(((t.page, t.size, t.element.id), geometry.clone()))
+                                })
+                                .collect();
                         s.patch_targets(&targets, cx, |hit| {
+                            let locked = hit.element.meta.aspect_ratio_locked && css_ratio_free;
                             let anchor = if flow_layers.contains(&hit.element.id) {
                                 PositionAnchor::default()
                             } else {
@@ -2823,10 +3547,16 @@ impl AppView {
                                 style.sizing = sizing;
                                 style
                             });
+                            let document_style_containers = style.as_ref().and_then(|_| {
+                                container_map
+                                    .get(&(hit.page, hit.size, hit.element.id))
+                                    .cloned()
+                            });
                             ElementPatch {
                                 id: hit.element.id,
                                 rect: Some(rect),
                                 style,
+                                document_style_containers,
                                 ..Default::default()
                             }
                         });
@@ -2841,7 +3571,7 @@ impl AppView {
                 let flow_layers = flow_layers.clone();
                 move |s, value| {
                     let value = value.clamp(minimum, f64::from(limits::MAX_VIEWPORT_SIDE));
-                    let locked = s.temporary_ratio_locked() && s.selected_css_ratio_driver().is_none();
+                    let css_ratio_free = s.selected_css_ratio_driver().is_none();
                     let measured_map: BTreeMap<Uuid, Rect> = targets
                         .iter()
                         .filter_map(|t| {
@@ -2850,6 +3580,7 @@ impl AppView {
                         })
                         .collect();
                     s.preview_targets_patch(&targets, |hit| {
+                        let locked = hit.element.meta.aspect_ratio_locked && css_ratio_free;
                         let anchor = if flow_layers.contains(&hit.element.id) {
                             PositionAnchor::default()
                         } else {
@@ -2887,8 +3618,13 @@ impl AppView {
                 }
             });
         }
-        body = body.child(layout_row().child(size_rows)
-            .when(!measured_group && css_ratio.is_none(), |row| row.child(rail().child(lock_button))));
+        body = body.child(
+            layout_row().child(size_rows).child(
+                rail().when(!measured_group && css_ratio.is_none(), |r| {
+                    r.child(lock_button)
+                }),
+            ),
+        );
         {
             let origin_label = coordinate_origin_label(self, hits);
             body = body.child(
@@ -3226,6 +3962,8 @@ impl AppView {
                     let mut menu = div()
                         .id("property-limit-add-menu")
                         .track_focus(&menu_focus)
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .w_full()
                         .flex()
                         .flex_col()
@@ -3363,7 +4101,7 @@ impl AppView {
         let mut row = div().flex().items_center().gap_1().w_full();
         row = row.child(div().flex_1().min_w(px(0.)).child(self.field_number(
             "property-padding",
-            "Padding:",
+            NumberFieldPrefix::Label("Padding", None),
             Some("px"),
             uniform,
             "Mixed",
@@ -3413,6 +4151,9 @@ impl AppView {
                 .border_color(t.border)
                 .bg(t.surface_raised)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(!self.properties_ownership_locked())
+                .focus(move |s| s.border_color(t.accent))
                 .tooltip(crate::ui::tip(if expanded {
                     "Hide individual padding values"
                 } else {
@@ -3482,6 +4223,22 @@ impl AppView {
                             let shared = uniform_padding(&next);
                             let mut style = hit.element.style.clone();
                             style.padding = if shared.is_none() { Some(next) } else { None };
+                            let document_style_containers = s
+                                .session
+                                .project()
+                                .page(hit.page)
+                                .ok()
+                                .and_then(|p| p.size(hit.size))
+                                .and_then(|sz| sz.code())
+                                .filter(|c| c.has_container_queries())
+                                .and_then(|_| {
+                                    s.cef_canvas.inspected_containers(
+                                        (hit.page, hit.size),
+                                        hit.element.id,
+                                        s.session.project().revision,
+                                    )
+                                })
+                                .cloned();
                             ElementPatch {
                                 id: hit.element.id,
                                 layout: Some(with_layout_padding(
@@ -3489,6 +4246,7 @@ impl AppView {
                                     shared.unwrap_or(next.top),
                                 )),
                                 style: Some(style),
+                                document_style_containers,
                                 ..Default::default()
                             }
                         })
@@ -3526,6 +4284,25 @@ impl AppView {
             }
             return;
         }
+        let container_map: BTreeMap<(Uuid, Uuid, Uuid), desegnos_core::BrowserLayerContainers> =
+            targets
+                .iter()
+                .filter_map(|hit| {
+                    let project = self.session.project();
+                    project
+                        .page(hit.page)
+                        .ok()?
+                        .size(hit.size)?
+                        .code()
+                        .filter(|c| c.has_container_queries())?;
+                    let geometry = self.cef_canvas.inspected_containers(
+                        (hit.page, hit.size),
+                        hit.element.id,
+                        project.revision,
+                    )?;
+                    Some(((hit.page, hit.size, hit.element.id), geometry.clone()))
+                })
+                .collect();
         self.patch_targets(targets, cx, move |hit| {
             if hit.element.layout.is_free() {
                 return ElementPatch {
@@ -3544,6 +4321,9 @@ impl AppView {
                     shared.unwrap_or(next.top),
                 )),
                 style: Some(style),
+                document_style_containers: container_map
+                    .get(&(hit.page, hit.size, hit.element.id))
+                    .cloned(),
                 ..Default::default()
             }
         });
@@ -3561,9 +4341,6 @@ impl AppView {
             let commit_rule=rule.clone();
             let initial=super::property_fields::shown_number(value);
             body=body.child(self.field_number(key,NumberFieldPrefix::Label(label,None),unit,Some(value),"Mixed",move|s,text,cx|{
-                // Save and scope changes also flush property drafts directly,
-                // without the InputEvent validation path. Apply the exact same
-                // rule before asking for geometry or constructing a command.
                 let Some(resolved)=commit_rule.resolve_commit(text,&initial)else{
                     s.show_constraint(key,commit_rule.constraint(),cx);return;
                 };
@@ -3588,8 +4365,6 @@ impl AppView {
 
     fn parametric_shape_command(&self,target:(Uuid,Uuid,Uuid),key:&str,value:f64)->desegnos_core::Result<(Project,Command)>{
         let error=|message:&str|desegnos_core::Error(message.into());
-        // Validate before looking up the browser's measured geometry; an invalid
-        // numeric draft is never a missing measurement or a Code problem.
         match key{
             "property-parametric-count" if value.is_finite()&&value.fract()==0.&&(3. ..=60.).contains(&value)=>{},
             "property-parametric-ratio" if value.is_finite()&&(5. ..=95.).contains(&value)=>{},
@@ -3620,7 +4395,53 @@ impl AppView {
         Ok(((*project).clone(),desegnos_core::document_vector_command(target.0,target.2,code,next)))
     }
 
-    fn appearance_section(
+    fn box_border_line_style(&self, hit: &Hit) -> BoxBorderLineStyle {
+        if !self.is_document_hit(hit) {
+            return BoxBorderLineStyle::Uniform(hit.element.style.stroke.style);
+        }
+        if self.display_project.is_none()
+            && let Some(map) = self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id)
+            && let Some(classified) = desegnos_core::classify_border_line_style_from_decls(map)
+        {
+            return classified;
+        }
+        let project = self
+            .display_project
+            .as_ref()
+            .unwrap_or_else(|| self.session.project());
+        if let Some(size) = project.page(hit.page).ok().and_then(|p| p.size(hit.size))
+            && let Some(code) = size.document_source()
+            && code.has_container_queries()
+            && let Some(geometry) = self.inspector_containers((hit.page, hit.size), hit.element.id)
+        {
+            let underlying = desegnos_core::document_box_stroke_base(code, hit.element.id);
+            let target_code = underlying.as_ref().unwrap_or(code);
+            let lens = desegnos_core::CascadeLens::for_project(project, target_code, f64::from(size.width))
+                .with_container_geometry(geometry);
+            let sides = desegnos_core::resolve_border_sides_from_cascade(&lens, hit.element.id);
+            if let Some(classified) = desegnos_core::classify_border_line_style(&sides) {
+                return classified;
+            }
+        }
+        hit.element
+            .meta
+            .border_line_style
+            .clone()
+            .unwrap_or(BoxBorderLineStyle::Uniform(hit.element.style.stroke.style))
+    }
+
+    pub(super) fn box_border_sides(&self, hit: &Hit) -> desegnos_core::StrokeSides {
+        if self.is_document_hit(hit)
+            && self.display_project.is_none()
+            && let Some(map) = self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id)
+            && let Some(measured) = desegnos_core::classify_border_sides_from_decls(map)
+        {
+            return measured;
+        }
+        hit.element.style.stroke.sides
+    }
+
+    pub(super) fn appearance_section(
         &mut self,
         hits: &[Hit],
         multi: bool,
@@ -3639,10 +4460,29 @@ impl AppView {
             body=body.child(self.parametric_shape_rows(&hits[0],shape,window,cx));
         }
         let has_icons=hits.iter().any(|h|h.element.meta.document_icon);
-        let icon_ownership=hits.iter().filter(|h|h.element.meta.document_icon).filter_map(|h|{
-            let code=self.session.project().page(h.page).ok()?.size(h.size)?.code()?;
-            desegnos_core::document_icon_ownership(code,h.element.id)
-        }).collect::<Vec<_>>();
+        let icon_ownership = hits
+            .iter()
+            .filter(|h| h.element.meta.document_icon)
+            .filter_map(|h| {
+                let code = self.session.project().page(h.page).ok()?.size(h.size)?.code()?;
+                let scope = self.authored_scope(h.page, h.size, &code.html, &code.css);
+                AUTHORED_PROPS_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    let entry = cache.entry_for(
+                        Some(scope),
+                        h.page,
+                        h.size,
+                        Some(code),
+                        &code.html,
+                        &code.css,
+                    );
+                    *entry
+                        .icon_ownership
+                        .entry(h.element.id)
+                        .or_insert_with(|| desegnos_core::document_icon_ownership(code, h.element.id))
+                })
+            })
+            .collect::<Vec<_>>();
         let icon_fill_owned=icon_ownership.iter().any(|o|o.fill);
         let icon_stroke_owned=icon_ownership.iter().any(|o|o.stroke);
         let icon_width_owned=icon_ownership.iter().any(|o|o.width);
@@ -3650,30 +4490,100 @@ impl AppView {
         let stroke_colour = shared(hits, |e| e.style.stroke.color.clone());
         let stroke_width = shared(hits, |e| e.style.stroke.width);
         let has_colour_styles = !self.session.project().styles.colours.is_empty();
-        // A gradient with authored variable stops cannot be represented by the
-        // current concrete-stop picker. Showing Solid or editing its rendered
-        // colour would silently discard the shared token dependencies.
-        let authored_variable_gradient = hits.iter().any(|h|{
-            let actual_gradient=self.cef_canvas.inspected_style((h.page,h.size),h.element.id)
-                .and_then(|s|s.get("background")).is_some_and(|v|v.to_ascii_lowercase().contains("gradient("));
-            if !actual_gradient&&!h.element.style.fill.as_deref().is_some_and(|v|v.to_ascii_lowercase().contains("gradient(")){return false}
-            let project=self.session.project();
-            let Some(size)=project.page(h.page).ok().and_then(|p|p.size(h.size)) else{return false};
-            let Some(code)=size.code()else{return false};
-            let lens=desegnos_core::CascadeLens::from_shared(code,f64::from(size.width));
-            let lens=if let Some(geometry)=self.cef_canvas.inspected_containers((h.page,h.size),h.element.id,project.revision){
+        let authored_css_fill: Option<&'static str> = hits.iter().find_map(|h| {
+            let actual_bg = self
+                .inspector_style((h.page, h.size), h.element.id)
+                .and_then(|s| s.get("background-image").or_else(|| s.get("background")))
+                .map(|v| v.to_ascii_lowercase())
+                .unwrap_or_default();
+            let project = self.session.project();
+            let size = project.page(h.page).ok().and_then(|p| p.size(h.size))?;
+            let code = size.code()?;
+            let scope = self.authored_scope(h.page, h.size, &code.html, &code.css);
+            let containers = if code.has_container_queries() {
+                self.inspector_containers((h.page, h.size), h.element.id).cloned()
+            } else {
+                None
+            };
+            let key = (h.element.id, size.width);
+            let cached = AUTHORED_PROPS_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.entry_for(
+                    Some(scope),
+                    h.page,
+                    h.size,
+                    Some(code),
+                    &code.html,
+                    &code.css,
+                );
+                entry
+                    .authored_css_fills
+                    .get(&key)
+                    .and_then(|(g, bg, val)| (g == &containers && bg == &actual_bg).then_some(*val))
+            });
+            if let Some(val) = cached {
+                return val;
+            }
+            let lens = desegnos_core::CascadeLens::for_project(project, code, f64::from(size.width));
+            let lens = if let Some(ref geometry) = containers {
                 lens.with_container_geometry(geometry)
-            }else{lens};
-            let declarations=lens.declarations(h.element.id,desegnos_core::CascadeState::Default);
-            ["background-image","background"].into_iter().any(|key|declarations.get(key).is_some_and(|d|{
-                let raw=d.raw_value.to_ascii_lowercase();
-                raw.contains("var(")&&(raw.contains("gradient(")
-                    ||d.resolved_value.to_ascii_lowercase().contains("gradient(")
-                    ||actual_gradient)
-            }))
+            } else {
+                lens
+            };
+            let declarations = lens.declarations(h.element.id, desegnos_core::CascadeState::Default);
+            let mut computed = None;
+            for prop_key in ["background-image", "background"] {
+                if let Some(d) = declarations.get(prop_key) {
+                    let raw = d.raw_value.to_ascii_lowercase();
+                    let resolved = d.resolved_value.to_ascii_lowercase();
+                    if raw.contains("var(")
+                        && resolved.contains("var(")
+                        && (raw.contains("gradient(")
+                            || resolved.contains("gradient(")
+                            || actual_bg.contains("gradient("))
+                    {
+                        computed = Some("Gradient");
+                        break;
+                    }
+                    if resolved.contains("conic-gradient(")
+                        || resolved.contains("repeating-linear-gradient(")
+                        || resolved.contains("repeating-radial-gradient(")
+                    {
+                        computed = Some("Gradient");
+                        break;
+                    }
+                    if resolved.contains("url(")
+                        && !resolved.contains("--desegnos-fill-")
+                        && h.element.image.is_none()
+                    {
+                        computed = Some("Image");
+                        break;
+                    }
+                }
+            }
+            AUTHORED_PROPS_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.entry_for(
+                    Some(scope),
+                    h.page,
+                    h.size,
+                    Some(code),
+                    &code.html,
+                    &code.css,
+                );
+                entry
+                    .authored_css_fills
+                    .insert(key, (containers, actual_bg, computed));
+            });
+            computed
         });
-        if authored_variable_gradient {
-            body=body.child(Self::authored_stroke_row("Fill","property-variable-gradient-authored",Some("Gradient".into()),cx));
+        if let Some(authored_label) = authored_css_fill {
+            body = body.child(Self::authored_stroke_row(
+                "Fill",
+                "property-variable-gradient-authored",
+                Some(authored_label.into()),
+                cx,
+            ));
         } else if icon_fill_owned {
             body=body.child(Self::authored_stroke_row("Fill","property-icon-fill-authored",None,cx));
         } else if kind != Some(&ElementKind::Line) {
@@ -3721,6 +4631,135 @@ impl AppView {
                     cx,
                 );
                 body = body.child(crate::ui::property_row("Fill style", None, style, px(124.), cx));
+            }
+            let dot_pattern_info: Vec<Option<(String, bool)>> = hits
+                .iter()
+                .map(|h| {
+                    let project = self.session.project();
+                    let size = project.page(h.page).ok()?.size(h.size)?;
+                    let code = size.code()?;
+                    let scope = self.authored_scope(h.page, h.size, &code.html, &code.css);
+                    let containers = if code.has_container_queries() {
+                        self.inspector_containers((h.page, h.size), h.element.id).cloned()
+                    } else {
+                        None
+                    };
+                    let key = (h.element.id, size.width);
+                    let cached = AUTHORED_PROPS_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        let entry = cache.entry_for(
+                            Some(scope),
+                            h.page,
+                            h.size,
+                            Some(code),
+                            &code.html,
+                            &code.css,
+                        );
+                        entry
+                            .dot_patterns
+                            .get(&key)
+                            .and_then(|(g, v)| (g == &containers).then(|| v.clone()))
+                    });
+                    if let Some(hit_val) = cached {
+                        return hit_val;
+                    }
+                    let lens = desegnos_core::CascadeLens::for_project(
+                        project,
+                        code,
+                        f64::from(size.width),
+                    );
+                    let lens = if let Some(ref g) = containers {
+                        lens.with_container_geometry(g)
+                    } else {
+                        lens
+                    };
+                    let computed = lens
+                        .get(
+                            h.element.id,
+                            desegnos_core::CascadeState::Default,
+                            "background-image",
+                        )
+                        .and_then(|decl| {
+                            let color =
+                                desegnos_core::extract_css_dot_pattern_color_for_background(
+                                    &decl.raw_value,
+                                    &decl.resolved_value,
+                                )?;
+                            let editable = desegnos_core::plan_css_dot_pattern_edit_for_element(
+                                code,
+                                h.element.id,
+                                &decl.raw_value,
+                                &decl.resolved_value,
+                                "#000000",
+                            )
+                            .is_some();
+                            Some((color, editable))
+                        });
+                    AUTHORED_PROPS_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        let entry = cache.entry_for(
+                            Some(scope),
+                            h.page,
+                            h.size,
+                            Some(code),
+                            &code.html,
+                            &code.css,
+                        );
+                        entry
+                            .dot_patterns
+                            .insert(key, (containers, computed.clone()));
+                    });
+                    computed
+                })
+                .collect();
+            if !has_icons && dot_pattern_info.iter().all(Option::is_some) && !dot_pattern_info.is_empty() {
+                let all_editable = dot_pattern_info
+                    .iter()
+                    .all(|info| info.as_ref().is_some_and(|(_, ed)| *ed));
+                if all_editable {
+                    let first_dot = dot_pattern_info[0].as_ref().map(|(c, _)| c.clone());
+                    let same_dot = dot_pattern_info
+                        .iter()
+                        .all(|info| info.as_ref().map(|(c, _)| c) == first_dot.as_ref());
+                    let dot_targets = targets.clone();
+                    let preview_targets = targets.clone();
+                    let dot_picker = self.colour_field_preview(
+                        "property-pattern-colour",
+                        "Pattern colour",
+                        same_dot.then_some(first_dot.as_deref()).flatten(),
+                        !same_dot,
+                        "#334155",
+                        false,
+                        "pattern",
+                        move |s: &mut AppView, value: Option<String>, pinned_id: Option<Uuid>, cx| {
+                            let Some(next_colour) = pinned_id
+                                .map(|id| format!("var(--colour-{id})"))
+                                .or(value)
+                            else {
+                                return;
+                            };
+                            s.patch_dot_pattern_colour(&dot_targets, &next_colour, cx);
+                        },
+                        move |s: &AppView, value: Option<String>| {
+                            let next_colour = value?;
+                            s.preview_dot_pattern_colour(&preview_targets, &next_colour)
+                        },
+                        window,
+                        cx,
+                    );
+                    body = body.child(dot_picker);
+                } else {
+                    body = body.child(crate::ui::property_row(
+                        "Pattern colour",
+                        None,
+                        crate::ui::dock_link_action("pattern-colour-edit-in-code", "Authored CSS", cx)
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.open_code_css_for_selection(window, cx);
+                            })),
+                        px(124.),
+                        cx,
+                    ));
+                }
             }
         }
         if !has_icons { body = body.child(self.fill_overlay_rows(hits,window,cx)); }
@@ -3815,7 +4854,7 @@ impl AppView {
             } else {
                 body = body.child(stroke_row);
             }
-            } // authored stroke colour has no remove or palette action
+            }
             let stroke_ref = shared(hits, |e| e.style.references.stroke).flatten();
             if !stroke_colour_owned && (has_colour_styles || stroke_ref.is_some()) {
                 let stroke_style = self.style_picker(
@@ -3863,40 +4902,82 @@ impl AppView {
             }
             let vector_stroke=hits.iter().all(|h|matches!(h.element.kind,ElementKind::Line|ElementKind::Path{..}));
             if !vector_stroke && !has_icons{
-            let stroke_line_style = shared(hits, |e| e.style.stroke.style);
-            body = body.child(self.field_select(
-                LabeledText {
-                    key: "property-stroke-line-style",
-                    label: "Line style",
-                    value: stroke_line_style.map(desegnos_core::StrokeStyle::as_str),
-                    placeholder: "Mixed",
-                },
-                &[
-                    ("solid", "Solid"),
-                    ("dashed", "Dashed"),
-                    ("dotted", "Dotted"),
-                ],
-                {
-                    let targets = targets.clone();
-                    move |s, value, cx| {
-                        let Some(next) = desegnos_core::StrokeStyle::parse(value) else {
-                            return;
-                        };
-                        s.patch_style(&targets, cx, move |style| {
-                            style.stroke.style = next;
-                        });
-                    }
-                },
-                window,
-                cx,
-            ));
+            let resolved_line_styles: Vec<BoxBorderLineStyle> = hits
+                .iter()
+                .map(|h| self.box_border_line_style(h))
+                .collect();
+            let authored_line_style = resolved_line_styles.iter().find_map(|s| match s {
+                BoxBorderLineStyle::Authored(raw) => Some(raw.clone()),
+                _ => None,
+            });
+            if let Some(raw_style) = authored_line_style {
+                body = body.child(Self::authored_stroke_row(
+                    "Line style",
+                    "property-stroke-line-style-authored",
+                    Some(raw_style),
+                    cx,
+                ));
+            } else {
+                let first_uniform = resolved_line_styles.first().and_then(|s| match s {
+                    BoxBorderLineStyle::Uniform(st) => Some(*st),
+                    _ => None,
+                });
+                let stroke_line_style = first_uniform.filter(|first| {
+                    resolved_line_styles
+                        .iter()
+                        .all(|s| matches!(s, BoxBorderLineStyle::Uniform(st) if st == first))
+                });
+                let has_mixed_per_side = resolved_line_styles
+                    .iter()
+                    .any(|s| matches!(s, BoxBorderLineStyle::Mixed));
+                body = body.child(self.field_select(
+                    LabeledText {
+                        key: "property-stroke-line-style",
+                        label: "Line style",
+                        value: stroke_line_style.map(desegnos_core::StrokeStyle::as_str),
+                        placeholder: "Mixed",
+                    },
+                    &[
+                        ("solid", "Solid"),
+                        ("dashed", "Dashed"),
+                        ("dotted", "Dotted"),
+                    ],
+                    {
+                        let targets = targets.clone();
+                        move |s, value, cx| {
+                            let Some(next) = desegnos_core::StrokeStyle::parse(value) else {
+                                return;
+                            };
+                            if has_mixed_per_side {
+                                s.patch_authored_css_property_per_target(
+                                    &targets,
+                                    "border-style",
+                                    |_, _| next.as_str().to_owned(),
+                                    cx,
+                                );
+                            } else {
+                                s.patch_style(&targets, cx, move |style| {
+                                    style.stroke.style = next;
+                                });
+                            }
+                        }
+                    },
+                    window,
+                    cx,
+                ));
+            }
             }
             if !has_icons {body=body.child(self.stroke_geometry_rows(hits,&stroke_geometry,window,cx));}
             if !has_icons && !matches!(
                 stroke_kind,
                 ElementKind::Line | ElementKind::Ellipse | ElementKind::Path { .. }
             ) {
-                let sides = shared(hits, |e| e.style.stroke.sides);
+                let resolved_sides: Vec<desegnos_core::StrokeSides> =
+                    hits.iter().map(|h| self.box_border_sides(h)).collect();
+                let sides = resolved_sides
+                    .first()
+                    .copied()
+                    .filter(|first| resolved_sides.iter().all(|s| s == first));
                 let mut side_bar = div()
                     .w_full()
                     .flex()
@@ -3992,7 +5073,7 @@ impl AppView {
             self.is_document_hit(hit) && !matches!(hit.element.kind, ElementKind::Ellipse)
         });
         let document_corners: Option<Vec<[CssCornerRadius; 4]>> = document_radius
-            .then(|| hits.iter().map(|hit| self.document_corners_for_hit(hit)).collect::<Option<Vec<_>>>())
+            .then(|| hits.iter().map(|hit| self.document_corners_read(hit, true)).collect::<Option<Vec<_>>>())
             .flatten();
         let all_pct_radius = document_corners.as_ref().is_some_and(|layers| {
             layers.iter().flatten().all(|corner| corner.x.unit == "%" && corner.y.unit == "%")
@@ -4739,8 +5820,6 @@ impl AppView {
             add_options.push(("blend", "Blend"));
         }
         if hits.iter().any(|h|h.element.kind==ElementKind::Group){
-            // Group itself has no paint inspector; mixed shape + group
-            // selection only exposes the masking operation.
             add_options.retain(|(id,_)|*id=="use-as-mask");
             body=div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         }
@@ -4954,7 +6033,13 @@ impl AppView {
                             }),
                     );
                 }
-                appearance_wrap = appearance_wrap.child(menu);
+                appearance_wrap = appearance_wrap.child(
+                    div()
+                        .w_full()
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(menu),
+                );
             }
             body = body.child(appearance_wrap);
         }
@@ -4988,8 +6073,6 @@ impl AppView {
         let ids=ids.to_vec();
         let commit=Rc::new(move|s:&mut AppView,change:Box<dyn Fn(AppearOnScroll)->AppearOnScroll>,cx:&mut Context<AppView>|{
             if s.session.project().id!=project{return}
-            // Read the exact layout again, never overwrite a newer field
-            // from another control's captured render.
             let Some(code)=s.session.project().page(page).ok().and_then(|p|p.size(size)).and_then(|l|l.document_source())else{return};
             let Some(current)=ids.first().and_then(|id|desegnos_core::read_appear_on_scroll(code,*id).ok().flatten())else{return};
             let changed=change(current);
@@ -5007,12 +6090,12 @@ impl AppView {
             Some("s"),Some(settings.duration),"0.6",
             {let commit=commit.clone();move|s,text,cx|{
                 if let Some(value)=bounded(text,0.,20.){commit(s,Box::new(move|mut v|{v.duration=value;v}),cx)}
-            }},FieldRule::number(Some(0.),Some(20.)),window,cx);
+            }},FieldRule::number(Some(0.),Some(20.)).step(0.1),window,cx);
         let delay=self.field_number("property-scroll-entrance-delay",NumberFieldPrefix::Label("Delay",None),
             Some("s"),Some(settings.delay),"0",
             {let commit=commit.clone();move|s,text,cx|{
                 if let Some(value)=bounded(text,0.,20.){commit(s,Box::new(move|mut v|{v.delay=value;v}),cx)}
-            }},FieldRule::number(Some(0.),Some(20.)),window,cx);
+            }},FieldRule::number(Some(0.),Some(20.)).step(0.1),window,cx);
         let mut rows=div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW))
             .pl(px(crate::theme::SPACE_3)).child(preset).child(duration).child(delay);
         if settings.preset!=EntrancePreset::FadeIn{
@@ -5040,7 +6123,7 @@ impl AppView {
                 .child("Shown in Play, Preview and website. Conflicting authored motion stays visible."))
     }
 
-    fn behaviour_section(
+    pub(super) fn behaviour_section(
         &mut self,
         hits: &[Hit],
         single: Option<&Hit>,
@@ -5091,17 +6174,42 @@ impl AppView {
 
         let supports_entrance=hits.len()==targets.len()&&targets.iter().all(|h|self.is_document_hit(h))
             &&self.session.project().page(page_id).is_ok_and(|p|p.output==desegnos_core::OutputType::Webpage);
-        // A locked selection can remain selected (including via Layers and
-        // mixed selections), so eligibility must follow the canonical
-        // ancestor lock, not just whether the inspector is busy.
         let layer_locked = current_code
             .and_then(|code| code.layer_index().ok())
             .is_some_and(|index| target_uuids.iter().any(|id| index.locked_by_ancestry(*id)));
         let entrance_locked = supports_entrance && layer_locked;
-        let entrance_values=if supports_entrance{
-            current_code.map(|code|targets.iter().map(|h|desegnos_core::read_appear_on_scroll(code,h.element.id)).collect::<Vec<_>>())
+        let entrance_values = if supports_entrance {
+            current_code
+                .map(|code| {
+                    AUTHORED_PROPS_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        let entry = cache.entry_for(
+                            Some(scope),
+                            page_id,
+                            size_id,
+                            Some(code),
+                            current_html,
+                            current_css,
+                        );
+                        targets
+                            .iter()
+                            .map(|h| {
+                                entry
+                                    .appear_on_scroll
+                                    .entry(h.element.id)
+                                    .or_insert_with(|| {
+                                        desegnos_core::read_appear_on_scroll(code, h.element.id)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                    .clone()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
                 .unwrap_or_default()
-        }else{vec![]};
+        } else {
+            vec![]
+        };
         let entrance_configured=entrance_values.iter().any(|v|match v{Ok(settings)=>settings.is_some(),Err(_)=>true});
         let entrance_shared=entrance_values.first().and_then(|v|v.as_ref().ok().copied().flatten())
             .filter(|settings|entrance_values.iter().all(|v|v.as_ref().ok().copied().flatten()==Some(*settings)));
@@ -5141,44 +6249,86 @@ impl AppView {
                 .is_some_and(|url| !url.trim().is_empty())
         });
 
+        let width_key = size_width.round() as u32;
         let read_state = |state: &str| -> BTreeMap<String, String> {
-            if let Some(cstate) = desegnos_core::InteractionState::from_str_name(state)
-                .map(desegnos_core::CascadeState::from_interaction)
+            let containers = if current_code.is_some_and(|code| code.has_container_queries()) {
+                self.inspector_containers((first.page, first.size), first.element.id).cloned()
+            } else {
+                None
+            };
+            let cache_key = (first.element.id, state.to_owned(), width_key);
+            let cached = AUTHORED_PROPS_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.entry_for(
+                    Some(scope),
+                    page_id,
+                    size_id,
+                    current_code,
+                    current_html,
+                    current_css,
+                );
+                entry.state_effects.get(&cache_key).and_then(|(g, map)| {
+                    (g == &containers).then(|| map.clone())
+                })
+            });
+            if let Some(hit) = cached {
+                return hit;
+            }
+            let computed: BTreeMap<String, String> = if let Some(cstate) =
+                desegnos_core::InteractionState::from_str_name(state)
+                    .map(desegnos_core::CascadeState::from_interaction)
             {
-                let lens = match current_code {
-                    Some(code) => desegnos_core::CascadeLens::from_shared(code, size_width),
-                    None => desegnos_core::CascadeLens::new(current_html, current_css, size_width),
+                let underlying = current_code.and_then(|code| {
+                    desegnos_core::document_box_stroke_base(code, first.element.id)
+                });
+                let lens = match underlying.as_ref().or(current_code) {
+                    Some(code) => desegnos_core::CascadeLens::for_project(
+                        self.session.project(),
+                        code,
+                        size_width,
+                    ),
+                    None => desegnos_core::CascadeLens::new(current_html, current_css, size_width)
+                        .with_project_styles(&self.session.project().styles),
                 };
-                let lens = if current_code.is_some_and(|code| code.has_container_queries())
-                    && let Some(containers) = self.cef_canvas.inspected_containers(
-                        (first.page, first.size), first.element.id, self.session.project().revision,
-                    )
-                {
-                    lens.with_container_geometry(containers)
+                let lens = if let Some(ref geometry) = containers {
+                    lens.with_container_geometry(geometry)
                 } else {
                     lens
                 };
-                return lens
-                    .state_effect_declarations(first.element.id, cstate, &first.element.style)
+                lens.state_effect_declarations(first.element.id, cstate, &first.element.style)
                     .into_iter()
                     .map(|(k, d)| (k, d.resolved_value))
-                    .collect();
-            }
-            match current_code {
-                Some(code) => desegnos_core::read_state_declarations_from_shared_code(
-                    code,
-                    first.element.id,
-                    state,
-                    size_width,
-                ),
-                None => desegnos_core::read_state_declarations_for_width(
+                    .collect()
+            } else {
+                match current_code {
+                    Some(code) => desegnos_core::read_state_declarations_from_shared_code(
+                        code,
+                        first.element.id,
+                        state,
+                        size_width,
+                    ),
+                    None => desegnos_core::read_state_declarations_for_width(
+                        current_html,
+                        current_css,
+                        first.element.id,
+                        state,
+                        size_width,
+                    ),
+                }
+            };
+            AUTHORED_PROPS_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.entry_for(
+                    Some(scope),
+                    page_id,
+                    size_id,
+                    current_code,
                     current_html,
                     current_css,
-                    first.element.id,
-                    state,
-                    size_width,
-                ),
-            }
+                );
+                entry.state_effects.insert(cache_key, (containers, computed.clone()));
+            });
+            computed
         };
         let hover_decls = read_state("hover");
         let focus_decls = read_state("focus");
@@ -5186,15 +6336,47 @@ impl AppView {
         let active_decls = read_state("active");
         let disabled_decls = read_state("disabled");
         let checked_decls = read_state("checked");
-        let mut control_caps =
-            desegnos_core::element_html_control_capabilities(current_html, first.element.id);
+        let mut control_caps = AUTHORED_PROPS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.entry_for(
+                Some(scope),
+                page_id,
+                size_id,
+                current_code,
+                current_html,
+                current_css,
+            );
+            *entry.control_caps.entry(first.element.id).or_insert_with(|| {
+                desegnos_core::element_html_control_capabilities(current_html, first.element.id)
+            })
+        });
         if hits.iter().any(|h| h.element.kind == ElementKind::Button) {
             control_caps.native_disabled = true;
         }
         let supports_disabled = control_caps.supports_disabled();
         let supports_checked = control_caps.supports_checked();
-        let pseudo_decorations =
-            desegnos_core::read_pseudo_decorations(current_html, current_css, first.element.id);
+        let pseudo_decorations = AUTHORED_PROPS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.entry_for(
+                Some(scope),
+                page_id,
+                size_id,
+                current_code,
+                current_html,
+                current_css,
+            );
+            entry
+                .pseudo_decorations
+                .entry(first.element.id)
+                .or_insert_with(|| {
+                    desegnos_core::read_pseudo_decorations(
+                        current_html,
+                        current_css,
+                        first.element.id,
+                    )
+                })
+                .clone()
+        });
         let read_prop = |prop: &str| match current_code {
             Some(code) => desegnos_core::resolve_element_css_property_from_shared_code_for_width(
                 code,
@@ -5375,9 +6557,6 @@ impl AppView {
             };
 
         if entrance_locked {
-            // Keep the current modifier status readable without presenting
-            // ineffective editable controls or a remove button. The command
-            // itself independently rechecks locks for any stale callback.
             if entrance_configured {
                 let summary=entrance_shared.map(|s|s.preset.label())
                     .unwrap_or(if entrance_invalid{"Invalid settings"}else{"Mixed"});
@@ -5683,7 +6862,12 @@ impl AppView {
                             (target.page, target.size), id, s.session.project().revision,
                         );
                         let shared = desegnos_core::SharedPageCode::new(code.clone());
-                        let lens = desegnos_core::CascadeLens::from_shared(&shared, layout_width);
+                        let underlying = desegnos_core::document_box_stroke_base(&shared, id);
+                        let lens = desegnos_core::CascadeLens::for_project(
+                            s.session.project(),
+                            underlying.as_ref().unwrap_or(&shared),
+                            layout_width,
+                        );
                         let lens = if let Some(geometry) = geometry {
                             lens.with_container_geometry(geometry)
                         } else { lens };
@@ -5707,7 +6891,7 @@ impl AppView {
                         s.web_preview_css = None;
                     }
                     if code != before_code {
-                        s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        s.commit_inspector_layout_code(page_id, size_id, code, cx);
                     } else {
                         cx.notify();
                     }
@@ -5795,6 +6979,10 @@ impl AppView {
                             && has_code
                             && let Some((selector_id, decl_val)) = single_patch
                         {
+                            if s.selection_has_locked() {
+                                s.set_notice("Unlock the layer before editing its properties.", false, cx);
+                                return;
+                            }
                             let mut declarations = BTreeMap::new();
                             declarations.insert("transition".into(), decl_val);
                             s.execute(
@@ -5808,7 +6996,7 @@ impl AppView {
                                 cx,
                             );
                         } else {
-                            s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                            s.commit_inspector_layout_code(page_id, size_id, code, cx);
                         }
                     },
                 )
@@ -5870,7 +7058,7 @@ impl AppView {
                             apply_transition(s, Some(next), cx);
                         }
                     },
-                    FieldRule::number(Some(0.05), Some(10.0)),
+                    FieldRule::number(Some(0.05), Some(10.0)).step(0.05),
                     window,
                     cx,
                 );
@@ -6028,7 +7216,7 @@ impl AppView {
                                 &decls,
                             );
                         }
-                        s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        s.commit_inspector_layout_code(page_id, size_id, code, cx);
                     },
                 )
             };
@@ -6172,7 +7360,7 @@ impl AppView {
                                 apply_anim(s, &preset, dur, anim_delay, anim_easing, anim_loop, cx);
                             }
                         },
-                        FieldRule::number(Some(0.1), Some(20.0)),
+                        FieldRule::number(Some(0.1), Some(20.0)).step(0.05),
                         window,
                         cx,
                     );
@@ -6192,7 +7380,7 @@ impl AppView {
                                 apply_anim(s, &preset, anim_dur, delay, anim_easing, anim_loop, cx);
                             }
                         },
-                        FieldRule::number(Some(0.0), Some(20.0)),
+                        FieldRule::number(Some(0.0), Some(20.0)).step(0.05),
                         window,
                         cx,
                     );
@@ -6651,14 +7839,15 @@ impl AppView {
                                         cx,
                                     );
                                 } else {
-                                    s.execute(
-                                        Command::SetLayoutCode { page_id, size_id, code },
-                                        cx,
-                                    );
+                                    s.commit_inspector_layout_code(page_id, size_id, code, cx);
                                 }
                             }
                             BehMenuAction::AddStateChange(state_id, change_id) => {
                                 s.close_modifier_menu(window);
+                                if s.selection_has_locked() {
+                                    s.set_notice("Unlock the layer before editing its properties.", false, cx);
+                                    return;
+                                }
                                 let code_now = s.code_for_layout(page_id, size_id);
                                 let layout_width = s
                                     .session
@@ -6678,7 +7867,7 @@ impl AppView {
                                             ),
                                         ) {
                                             let shared = desegnos_core::SharedPageCode::new(code_now.clone());
-                                            return desegnos_core::CascadeLens::from_shared(&shared, layout_width)
+                                            return desegnos_core::CascadeLens::for_project(s.session.project(), &shared, layout_width)
                                                 .with_container_geometry(geometry)
                                                 .declarations(*id, desegnos_core::CascadeState::from_interaction(state))
                                                 .into_iter().map(|(name, decl)| (name, decl.resolved_value)).collect();
@@ -6723,8 +7912,11 @@ impl AppView {
                                 let mut preview_code = code_now;
                                 for id in &target_uuids {
                                     if let (Some(cstate), Some(val)) = (cascade_state, raw_val.as_deref()) {
+                                        let shared_verify = desegnos_core::SharedPageCode::new(preview_code.clone());
+                                        let underlying = desegnos_core::document_box_stroke_base(&shared_verify, *id);
+                                        let verify_html = underlying.as_ref().map_or(preview_code.html.as_str(), |u| u.html.as_str());
                                         let res = desegnos_core::StyleBinding::raw(prop, cstate).write_with_geometry(
-                                            &preview_code.html, &preview_code.css, *id, layout_width,
+                                            verify_html, &preview_code.css, *id, layout_width,
                                             &val.to_owned(),
                                             s.cef_canvas.inspected_containers((page_id, size_id), *id, s.session.project().revision),
                                         );
@@ -6774,14 +7966,7 @@ impl AppView {
                                         state_id,
                                         layout_width,
                                     );
-                                s.execute(
-                                    Command::SetLayoutCode {
-                                        page_id,
-                                        size_id,
-                                        code: preview_code,
-                                    },
-                                    cx,
-                                );
+                                s.commit_inspector_layout_code(page_id, size_id, preview_code, cx);
                             }
                             BehMenuAction::CustomCss => {
                                 s.close_modifier_menu(window);
@@ -6981,8 +8166,11 @@ impl AppView {
                         if let Some(cstate) = cascade_state {
                             match value.as_deref() {
                                 Some(val) => {
+                                    let shared_verify = desegnos_core::SharedPageCode::new(code.clone());
+                                    let underlying = desegnos_core::document_box_stroke_base(&shared_verify, *id);
+                                    let verify_html = underlying.as_ref().map_or(code.html.as_str(), |u| u.html.as_str());
                                     let res = desegnos_core::StyleBinding::raw(prop, cstate).write_with_geometry(
-                                        &code.html, &code.css, *id, layout_width, &val.to_owned(),
+                                        verify_html, &code.css, *id, layout_width, &val.to_owned(),
                                         s.cef_canvas.inspected_containers((page_id, size_id), *id, s.session.project().revision),
                                     );
                                     if res.verified {
@@ -7067,7 +8255,7 @@ impl AppView {
                         state,
                         layout_width,
                     );
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                    s.commit_inspector_layout_code(page_id, size_id, code, cx);
                 },
             )
         };
@@ -7162,7 +8350,7 @@ impl AppView {
                         state,
                         layout_width,
                     );
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                    s.commit_inspector_layout_code(page_id, size_id, code, cx);
                 },
             )
         };
@@ -7632,7 +8820,7 @@ impl AppView {
                         !enabled,
                     );
                 }
-                s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                s.commit_inspector_layout_code(page_id, size_id, code, cx);
             }));
             group = group.child(crate::ui::property_row(
                 &label,
@@ -7769,6 +8957,8 @@ impl AppView {
                 let mut menu = div()
                     .id(SharedString::from(format!("property-state-{state}-add-menu")))
                     .track_focus(&menu_focus)
+                    .occlude()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .w_full()
                     .flex()
                     .flex_col()
@@ -8619,7 +9809,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let pages = self.session.project().pages.clone();
         let selected = pages
             .iter()
@@ -8631,7 +9821,7 @@ impl AppView {
             pages
                 .iter()
                 .map(|page| crate::widgets::ChoiceOption {
-                    label: format!("{} · {}", page.name, page.path),
+                    label: format!("{} ({})", page.name, page.path),
                     value: page.path.clone(),
                 })
                 .collect(),
@@ -8639,11 +9829,24 @@ impl AppView {
             window,
             cx,
         );
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, path, _, cx| {
+                choose(s, Some(path.to_owned()), cx);
+            }),
+        );
         if fresh {
-            let choose = Rc::new(choose);
-            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                if let gpui_component::select::SelectEvent::Confirm(Some(path)) = event {
-                    choose(s, Some(path.clone()), cx);
+            let owned_key = key.to_owned();
+            cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                if s.properties_busy() {
+                    cx.notify();
+                    return;
+                }
+                if let gpui_component::select::SelectEvent::Confirm(Some(path)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, path, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -8651,7 +9854,7 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let control = div()
             .w_full()
-            .when(busy, |control| control.opacity(0.4).cursor_default())
+            .when(locked, |control| control.opacity(0.4).cursor_default())
             .child(
                 crate::ui::select(&state, None)
                     .small()
@@ -8662,7 +9865,7 @@ impl AppView {
                     .bg(t.surface_raised)
                     .text_size(px(crate::theme::TEXT_SM))
                     .w_full()
-                    .disabled(busy),
+                    .disabled(locked),
             );
         crate::ui::property_row(label, None, control, px(124.), cx)
     }
@@ -8923,7 +10126,7 @@ impl AppView {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{:?}", child.kind));
+                    .unwrap_or_else(|| kind_label(child));
                 let slot_ov = overrides.children.get(&slot_id).cloned().unwrap_or_default();
                 let is_visible = slot_ov.visible.unwrap_or(child.visible);
                 let has_ov = !slot_ov.is_empty();
@@ -8931,9 +10134,11 @@ impl AppView {
                 let vis_btn = div()
                     .id(SharedString::from(format!("property-slot-vis-{slot_id}")))
                     .h(px(22.))
+                    .min_w(px(50.))
                     .px(px(crate::theme::SPACE_2))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .rounded(px(crate::theme::RADIUS_XS))
                     .border_1()
                     .border_color(t.border)
@@ -8941,6 +10146,9 @@ impl AppView {
                     .text_size(px(crate::theme::TEXT_XS))
                     .text_color(if is_visible { t.text } else { t.muted })
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(!self.properties_ownership_locked())
+                    .focus(move |s| s.border_color(t.accent))
                     .hover(move |s| s.bg(t.surface_muted))
                     .child(if is_visible { "Shown" } else { "Hidden" })
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -9136,7 +10344,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let page_id = hit.page;
         let size_id = hit.size;
         let element_id = hit.element.id;
@@ -9159,28 +10367,43 @@ impl AppView {
                 value: (*tag).to_owned(),
             });
         }
+        let key = "property-semantic-tag";
         let (state, fresh) = self.fields.labelled_choice(
-            "property-semantic-tag",
+            key,
             options,
             &selected,
             window,
             cx,
         );
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, tag, _, cx| {
+                let next = (!tag.is_empty()).then(|| tag.to_owned());
+                s.execute(
+                    Command::UpdateElementSemantics {
+                        page_id,
+                        size_id,
+                        element_id,
+                        html_tag: Some(next),
+                        alt_text: None,
+                        link_new_tab: None,
+                    },
+                    cx,
+                );
+            }),
+        );
         if fresh {
-            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                if let gpui_component::select::SelectEvent::Confirm(Some(tag)) = event {
-                    let next = (!tag.is_empty()).then(|| tag.clone());
-                    s.execute(
-                        Command::UpdateElementSemantics {
-                            page_id,
-                            size_id,
-                            element_id,
-                            html_tag: Some(next),
-                            alt_text: None,
-                            link_new_tab: None,
-                        },
-                        cx,
-                    );
+            let owned_key = key.to_owned();
+            cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                if s.properties_busy() {
+                    cx.notify();
+                    return;
+                }
+                if let gpui_component::select::SelectEvent::Confirm(Some(tag)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, tag, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -9188,7 +10411,7 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let control = div()
             .w_full()
-            .when(busy, |control| control.opacity(0.4).cursor_default())
+            .when(locked, |control| control.opacity(0.4).cursor_default())
             .child(
                 crate::ui::select(&state, None)
                     .small()
@@ -9199,7 +10422,7 @@ impl AppView {
                     .bg(t.surface_raised)
                     .text_size(px(crate::theme::TEXT_SM))
                     .w_full()
-                    .disabled(busy),
+                    .disabled(locked),
             );
         crate::ui::property_row("Tag", None, control, px(124.), cx)
     }
@@ -9388,7 +10611,7 @@ impl AppView {
                 div()
                     .text_size(px(crate::theme::TEXT_SM))
                     .text_color(crate::theme::tokens(cx).muted)
-                    .child(format!("Linked · {name}")),
+                    .child(format!("Linked: {name}")),
             );
             row = row.child(self.property_action(
                 crate::ui::dock_action("property-unlink", "Unlink", cx),
@@ -9471,6 +10694,7 @@ impl AppView {
     }
 }
 
+#[cfg(test)]
 fn size_limit_fields(sizing: &ElementSizing) -> [(&'static str, &'static str, Option<f64>); 4] {
     [
         ("minWidth", "Min W", sizing.min_width),
@@ -9489,7 +10713,7 @@ mod tests {
     };
     use desegnos_core::{
         Appearance, BoundaryKind, Command, ElementKind, ElementLayout, ElementPadding,
-        ElementPatch, ElementSizing, PageSize, Project, Rect, Session, SizingMode, StackAlign, StackDirection, StackJustify,
+        ElementPatch, ElementSizing, Project, Rect, Session, SizingMode, StackAlign, StackDirection, StackJustify,
         Viewport, empty_element,
     };
     use std::collections::BTreeMap;
@@ -9530,7 +10754,6 @@ mod tests {
         let measured = relative_anchor_rect(child_live, Some((parent_live.x, parent_live.y)), child_model);
         assert_eq!(measured, Rect { x: 24., y: 60., width: 80., height: 32. });
 
-        // Moving the parent by (+200, +150) keeps the child's parent-relative coordinates identical.
         let shifted_parent = Rect { x: 320., y: 350., ..parent_live };
         let shifted_child = Rect { x: 344., y: 410., ..child_live };
         assert_eq!(
@@ -9538,7 +10761,6 @@ mod tests {
             measured
         );
 
-        // Editing Y to 84 shifts the model rect by +24 regardless of whether it started at 0.
         let patched = shift_rect_to_anchor_coordinate(
             child_model,
             measured,
@@ -9863,7 +11085,6 @@ mod tests {
             })
         };
 
-        // First call populates cache and matches uncached core functions exactly.
         let s1 = cached_resolve_element_style(scope(1, &html, &css), page_id, size_id, &html, &css, id_a, &base_a);
         assert_eq!(s1, desegnos_core::resolve_element_style_from_code(&html, &css, id_a, &base_a));
         let t1 = cached_authored_editable_text(scope(1, &html, &css), page_id, size_id, &html, &css, id_a, true);
@@ -9882,7 +11103,6 @@ mod tests {
         };
         assert_eq!(misses(), (1, 1, 1, 1));
 
-        // Repeated calls on the same frame and across an unrelated revision bump hit the cache.
         for rev in [1, 2] {
             assert_eq!(
                 cached_resolve_element_style(scope(rev, &html, &css), page_id, size_id, &html, &css, id_a, &base_a),
@@ -9903,7 +11123,6 @@ mod tests {
         }
         assert_eq!(misses(), (1, 1, 1, 1));
 
-        // Second element on the same layout shares the layout entry and caches independently.
         let sb = cached_resolve_element_style(scope(2, &html, &css), page_id, size_id, &html, &css, id_b, &base_b);
         assert_eq!(sb, desegnos_core::resolve_element_style_from_code(&html, &css, id_b, &base_b));
         assert_eq!(
@@ -9912,7 +11131,6 @@ mod tests {
         );
         assert_eq!(misses(), (2, 1, 1, 1));
 
-        // Changing base style on the same element recomputes resolved style cleanly.
         let mut changed_base = base_a.clone();
         changed_base.opacity = 0.5;
         let s_changed_base = cached_resolve_element_style(
@@ -9930,7 +11148,6 @@ mod tests {
         );
         assert_eq!(misses(), (3, 1, 1, 1));
 
-        // Editing HTML/CSS invalidates the layout cache entry.
         let html2 = format!(
             "<button class=\"cta\" data-d=\"{id_a}\">Get started</button><p class=\"copy\" data-d=\"{id_b}\">Details</p>"
         );
@@ -9976,7 +11193,6 @@ mod tests {
             js: String::new(),
         }).into()));
 
-        // Simulate a stale display style carrying Main's 25% opacity into Properties.
         let mut stale_display_style = live_style.clone();
         stale_display_style.opacity = 0.25;
 
@@ -10128,7 +11344,6 @@ mod tests {
         assert_eq!(resolved[0].image, Some(override_pic));
         assert_eq!(resolved[1].image, Some(master_pic));
 
-        // Reset overrides restores the master image on instance 1.
         project = project
             .apply(
                 project.revision,
@@ -10206,7 +11421,6 @@ mod tests {
         assert!(preview_updated.contains("opacity: 0.85 !important;"));
         assert!(build_state_preview_css(&html, &updated_css, &[id], "default", 1440.0).is_none());
 
-        // Native button (no authored HTML, only managed :active CSS) also previews both properties.
         let native_id = Uuid::new_v4();
         let mut native_patch = BTreeMap::new();
         native_patch.insert("opacity".into(), Some(ensure_important("0.50")));
@@ -10223,7 +11437,6 @@ mod tests {
     fn removing_state_override_restores_native_and_preserves_shared_authored_css() {
         use super::{is_neutralized_css_value, remove_state_override_css, state_override_summary};
 
-        // 1. Native button: removing scale removes transform cleanly while keeping hover fill.
         let native_id = Uuid::new_v4();
         let mut native_patch = BTreeMap::new();
         native_patch.insert("transform".into(), Some("scale(1.05) !important".into()));
@@ -10246,7 +11459,6 @@ mod tests {
         );
         assert_eq!(state_override_summary(&native_decls), "Fill");
 
-        // 2. Shared authored CTA rule: removing scale on CTA A leaves `.cta:hover` intact for CTA B.
         let cta_a = Uuid::new_v4();
         let cta_b = Uuid::new_v4();
         let html = format!(
@@ -10275,8 +11487,6 @@ mod tests {
         );
         assert_eq!(state_override_summary(&decls_b), "Fill, Scale");
 
-        // 3. Explicit 100% Hover Scale override on authored CTA: visible, and removing just that
-        //    override reveals the underlying authored 105% scale while leaving CTA B untouched.
         let mut explicit_100 = BTreeMap::new();
         explicit_100.insert("transform".into(), Some("scale(1) !important".into()));
         let with_100 = desegnos_core::patch_managed_css(
@@ -10324,7 +11534,6 @@ mod tests {
         assert!(nb_caps.supports_disabled());
         assert_eq!(nb_caps.selector_suffix("disabled"), ":disabled");
 
-        // Writing Checked fill on ARIA switch emits [data-d="..."][aria-checked="true"] and reads back.
         let mut patch = BTreeMap::new();
         patch.insert("background-color".into(), Some("#1d4ed8 !important".into()));
         let sw_selector = format!("{switch_id}{}", sw_caps.selector_suffix("checked"));
@@ -10340,7 +11549,6 @@ mod tests {
             Some("#1d4ed8")
         );
 
-        // Removing the managed override cleans it back up.
         let cleaned = super::remove_state_override_css_with_suffix(
             &html,
             &css,
@@ -10371,17 +11579,14 @@ mod tests {
             None
         );
 
-        // Editing only Duration replaces 1.43s with 0.73s and preserves steps(2,end).
         assert_eq!(
             super::replace_transition_duration_in_raw("opacity 1.43s steps(2,end)", 0.73),
             "opacity 0.73s steps(2,end)"
         );
-        // Preserves delay (second time token) and spaces inside parens.
         assert_eq!(
             super::replace_transition_duration_in_raw("opacity 1.43s steps(2, end) 0.1s", 0.73),
             "opacity 0.73s steps(2, end) 0.1s"
         );
-        // Multi-entry transitions keep each entry's property and easing intact.
         assert_eq!(
             super::replace_transition_duration_in_raw(
                 "opacity 1.43s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.5s ease-out",
@@ -10389,7 +11594,6 @@ mod tests {
             ),
             "opacity 0.73s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.73s ease-out"
         );
-        // Explicit easing replacement swaps only the timing function.
         assert_eq!(
             super::replace_transition_easing_in_raw("opacity 0.73s steps(2,end)", "ease-out"),
             "opacity 0.73s ease-out"
@@ -10406,7 +11610,6 @@ mod tests {
         let authored_multi =
             ".download { transition: opacity 1.43s steps(2,end) 0.12s, transform 370ms cubic-bezier(.2,.1,.4,1) 50ms; }\n";
 
-        // 1. Removing authored multi-entry transition on CTA A neutralizes CTA A only.
         let (after_a, _, patch_a) = super::remove_base_css_override(
             &html,
             authored_multi,
@@ -10442,7 +11645,6 @@ mod tests {
             Some("opacity 1.43s steps(2, end) 0.12s, transform 0.37s cubic-bezier(0.2, 0.1, 0.4, 1) 50ms")
         );
 
-        // 2. Removing a transition added in Properties clears it cleanly without `none !important`.
         let native_id = Uuid::new_v4();
         let mut add_patch = BTreeMap::new();
         add_patch.insert("transition".into(), Some("all 0.2s ease".into()));
@@ -10458,8 +11660,6 @@ mod tests {
         assert_eq!(native_patch, None);
         assert!(!cleared_native.contains("transition"));
 
-        // 3. Removing a managed override on an authored transition reveals the authored rule first,
-        //    and a second remove neutralizes it for CTA A only.
         let mut override_patch = BTreeMap::new();
         override_patch.insert(
             "transition".into(),
@@ -10512,8 +11712,6 @@ mod tests {
             .is_none_or(super::is_neutralized_css_value)
         );
 
-        // 4. Higher-specificity authored `!important` rule (`main#hero a.download { ... !important }`):
-        //    both removal and duration-only override beat the cascade for CTA A while leaving CTA B intact.
         let hero_html = format!(
             r#"<main id="hero"><a class="download" data-d="{cta_a}">A</a><a class="download" data-d="{cta_b}">B</a></main>"#
         );
@@ -10553,7 +11751,6 @@ mod tests {
             Some("opacity 1.43s steps(2, end) 0.12s")
         );
 
-        // Duration-only edit on the same high-specificity `!important` rule wins for CTA A only.
         let edited_dur = super::replace_transition_duration_in_raw(
             "opacity 1.43s steps(2,end) 0.12s !important",
             0.73,
@@ -10583,7 +11780,6 @@ mod tests {
             .as_deref(),
             Some("opacity 0.73s steps(2, end) 0.12s")
         );
-        // Removing that override reveals the authored 1.43s transition cleanly.
         let (hero_revealed, _, hero_rev_val) = super::remove_base_css_override(
             &hero_html,
             &hero_edited,
@@ -10605,9 +11801,6 @@ mod tests {
             Some("opacity 1.43s steps(2, end) 0.12s")
         );
 
-        // 5. Layered authored `!important` rule (`@layer components { main#hero a.download { ... !important } }`):
-        //    emits `@layer desegnos-override;` before `@layer components` so CTA A beats the layered `!important`
-        //    cascade while CTA B and the shared layered rule remain intact.
         let layered_css =
             "@layer components {\n  main#hero a.download { transition: opacity 1.43s steps(2,end) 0.12s !important; }\n}\n";
         let (layered_removed, layered_rm_sel, layered_rm_val) = super::remove_base_css_override(
@@ -10649,7 +11842,6 @@ mod tests {
             Some("opacity 1.43s steps(2, end) 0.12s")
         );
 
-        // Duration-only edit on the layered `!important` rule also wins for CTA A only.
         let (layered_edited, _, _) = super::apply_base_css_override(
             &hero_html,
             layered_css,
@@ -10669,7 +11861,6 @@ mod tests {
             .as_deref(),
             Some("opacity 0.73s steps(2, end) 0.12s")
         );
-        // Removing that override cleans up the empty @layer desegnos-override block and reveals 1.43s.
         let (layered_revealed, _, _) = super::remove_base_css_override(
             &hero_html,
             &layered_edited,

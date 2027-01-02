@@ -146,6 +146,17 @@ fn current_layout(name: &str) -> bool {
     )
 }
 
+fn named_document_layers_in_size(source: &str, active_size: &PageSize) -> Vec<Uuid> {
+    let normalized = words(source.trim());
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if let Some(code) = active_size.document_source() {
+        return desegnos_core::find_named_document_layers(code, &normalized);
+    }
+    Vec::new()
+}
+
 fn selection_source(source: &str, active_size: &PageSize, selected: &[Uuid]) -> bool {
     let trimmed = source.trim();
     if matches!(
@@ -177,6 +188,12 @@ fn selection_source(source: &str, active_size: &PageSize, selected: &[Uuid]) -> 
     let normalized = words(trimmed);
     if normalized.is_empty() {
         return false;
+    }
+    if let Some(code) = active_size.document_source() {
+        let named = desegnos_core::find_named_document_layers(code, &normalized);
+        if selected.iter().any(|id| named.contains(id)) {
+            return true;
+        }
     }
     fn find_element_in<'a>(
         elements: &'a [desegnos_core::Element],
@@ -226,14 +243,14 @@ fn split_at_first<'a>(
     Some((&text[..at], separator, text[at + separator.len()..].trim()))
 }
 
-const CLAUSE_SEPARATORS: &[&str] = &[" and ", " or ", ",", ";", ":", "\n"];
+const CLAUSE_SEPARATORS: &[&str] = &[
+    ". ", "! ", "? ", ".\n", "!\n", "?\n", " and ", " or ", ",", ";", ":", "\n",
+];
 
 fn destination_head(text: &str) -> &str {
     split_at_first(text, CLAUSE_SEPARATORS).map_or(text, |(name, _, _)| name)
 }
 
-/// Accept one destination followed by instructions ("and tighten the gap"),
-/// not a list of two destinations ("and Tablet").
 fn destination_name<'a>(page: &Page, text: &'a str) -> Result<&'a str, String> {
     if layout_name(page, text) {
         return Ok(words(text));
@@ -290,8 +307,6 @@ fn other_layout_intent(page: &Page, active: Uuid, text: &str) -> bool {
         .any(|phrase| text.trim_end_matches(['.', '!', '?']).ends_with(phrase))
 }
 impl EditTarget {
-    // Write permission comes only from the latest user message, not history,
-    // pasted snippets, page code, or a model-supplied tool argument.
     #[cfg(test)]
     pub(super) fn for_prompt(
         project: &Project,
@@ -360,8 +375,6 @@ impl EditTarget {
         let adaptation = ["adapt ", "copy "]
             .into_iter()
             .find_map(|verb| text.strip_prefix(verb));
-        // These phrases indicate likely intent but do not authorize an entire
-        // layout copy: moving a selection or converting a layer is different.
         let suspected = [
             "move ",
             "convert ",
@@ -394,7 +407,17 @@ impl EditTarget {
         };
         let source = source.strip_prefix("from ").unwrap_or(source);
         let is_selection_source = selection_source(source, active_size, selected_element_ids);
+        let named_doc_selection = if !is_selection_source
+            && !source.is_empty()
+            && !current_layout(source)
+            && !layout_name(page, source)
+        {
+            named_document_layers_in_size(source, active_size)
+        } else {
+            Vec::new()
+        };
         if !is_selection_source
+            && named_doc_selection.is_empty()
             && !source.is_empty()
             && !layout_name(page, source)
             && !layout_name(page, destination_head(destination_text))
@@ -408,19 +431,21 @@ impl EditTarget {
             return Err(DESTINATION_HELP.into());
         }
         let destination = destination_name(page, destination_text)?;
-        let (source_id, carry_selection) = if is_selection_source {
+        let (source_id, resolved_selection): (Uuid, Vec<Uuid>) = if is_selection_source {
             if selected_element_ids.is_empty() {
                 return Err("Select a layer or section on the canvas first to adapt the selection.".into());
             }
-            (active.1, true)
+            (active.1, selected_element_ids.to_vec())
+        } else if !named_doc_selection.is_empty() {
+            (active.1, named_doc_selection)
         } else if source.is_empty() {
-            (active.1, !selected_element_ids.is_empty())
+            (active.1, selected_element_ids.to_vec())
         } else if current_layout(source) {
-            (active.1, false)
+            (active.1, vec![])
         } else {
             let id = unique_layout(page, words(source))?
                 .ok_or_else(|| format!("The source layout was not found. {DESTINATION_HELP}"))?;
-            (id, false)
+            (id, vec![])
         };
         if let Some((output, suffix, label, width, height)) = cross_output_preset(destination) {
             let source_size = page.size(source_id).expect("resolved source");
@@ -458,11 +483,7 @@ impl EditTarget {
                 source: (active.0, source_id),
                 new_layout: None,
                 new_page: Some(new_page),
-                selected_element_ids: if carry_selection {
-                    selected_element_ids.to_vec()
-                } else {
-                    vec![]
-                },
+                selected_element_ids: resolved_selection,
             });
             return Ok(target);
         }
@@ -508,7 +529,7 @@ impl EditTarget {
             source: (active.0, source_id),
             new_layout,
             new_page: None,
-            selected_element_ids: vec![],
+            selected_element_ids: resolved_selection,
         });
         Ok(target)
     }
@@ -532,8 +553,6 @@ impl EditTarget {
         Some(format!("{} · {}", page.name, size.label))
     }
 
-    // Do not seed the destination until the model asks to execute rather
-    // than simply asking the user a question or explaining its plan.
     pub(super) fn seed_command(&self) -> Option<Command> {
         let adaptation = self.adaptation.as_ref()?;
         if let Some(page) = &adaptation.new_page {
@@ -546,20 +565,21 @@ impl EditTarget {
         }
         let (page_id, size_id) = self.write;
         let source_size_id = adaptation.source.1;
-        Some(match &adaptation.new_layout {
-            Some(size) => Command::DuplicatePageSize {
+        match &adaptation.new_layout {
+            Some(size) => Some(Command::DuplicatePageSize {
                 page_id,
                 source_size_id,
                 size: size.clone(),
                 moves: vec![],
                 reference: vec![],
-            },
-            None => Command::AdaptLayout {
+            }),
+            None if adaptation.selected_element_ids.is_empty() => Some(Command::AdaptLayout {
                 page_id,
                 source_size_id,
                 size_id,
-            },
-        })
+            }),
+            None => None,
+        }
     }
 }
 
@@ -603,7 +623,7 @@ mod tests {
             "Adapt Desktop to Mobile and also edit Desktop",
         )
         .unwrap();
-        assert_ne!(target.write, active); // destination only
+        assert_ne!(target.write, active);
         assert_eq!(target.adaptation.unwrap().source, active);
     }
 
@@ -804,7 +824,6 @@ mod tests {
                 .css
                 .contains("var(--token-brand)")
         );
-        // Source remains untouched.
         assert_eq!(with_slide.pages[0].output, OutputType::Webpage);
         assert_eq!(with_slide.pages[0].sizes[0].width, 1440);
 
@@ -816,5 +835,119 @@ mod tests {
         assert_eq!(social.output, OutputType::Image);
         assert_eq!(social.sizes[0].width, 1080);
         assert_eq!(social.sizes[0].height, 1080);
+    }
+
+    #[test]
+    fn des384_named_document_section_adapts_hero_to_mobile_and_social_without_legacy_elements() {
+        let (mut project, active) = setup();
+        let hero_id = Uuid::from_u128(0x3840_0001);
+        let pricing_id = Uuid::from_u128(0x3840_0002);
+        project.pages[0].sizes[0].replace_legacy_elements(Vec::new().into());
+        project.pages[0].sizes[0].replace_file_code(Some(
+            desegnos_core::PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><section data-d="{hero_id}" data-d-name="Hero" class="hero-section"><h1>Launch</h1></section><section data-d="{pricing_id}" data-d-name="Pricing" class="pricing"><h2>$19</h2></section></main>"#
+                ),
+                css: ".hero-section { padding: 80px; }".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        assert!(project.pages[0].sizes[0].elements().is_empty());
+
+        // 1. Selected Hero + "Adapt Hero to Social" carries hero_id selection on pure PageCode
+        let selected_social = EditTarget::for_prompt_with_selection(
+            &project,
+            active,
+            &[hero_id],
+            "Adapt Hero to Social",
+        )
+        .expect("Adapt Hero to Social with selection");
+        assert_eq!(
+            selected_social
+                .adaptation
+                .as_ref()
+                .map(|a| a.selected_element_ids.as_slice()),
+            Some(&[hero_id][..])
+        );
+
+        // 2. Even without pre-selecting Hero, "Adapt Hero to Social" resolves Hero by PageCode name/class
+        let unselected_social =
+            EditTarget::for_prompt(&project, active, "Adapt Hero to Social")
+                .expect("Adapt Hero to Social by section name");
+        assert_eq!(
+            unselected_social
+                .adaptation
+                .as_ref()
+                .map(|a| a.selected_element_ids.as_slice()),
+            Some(&[hero_id][..])
+        );
+
+        // 3. "Adapt Hero to Mobile" creates Mobile layout cleanly instead of failing with "The source layout was not found"
+        let mobile_target = EditTarget::for_prompt_with_selection(
+            &project,
+            active,
+            &[hero_id],
+            "Adapt Hero to Mobile",
+        )
+        .expect("Adapt Hero to Mobile");
+        assert!(
+            mobile_target
+                .adaptation
+                .as_ref()
+                .and_then(|a| a.new_layout.as_ref())
+                .is_some_and(|l| l.width == 390)
+        );
+        assert_eq!(
+            mobile_target
+                .adaptation
+                .as_ref()
+                .map(|a| a.selected_element_ids.as_slice()),
+            Some(&[hero_id][..]),
+            "responsive section adaptation must retain selected_element_ids"
+        );
+
+        // 4. Multi-sentence prompt onto an existing Phone layout parses cleanly and keeps Phone snapshot intact (seed_command == None)
+        let phone_id = Uuid::from_u128(0x3840_0099);
+        let mut phone_size = desegnos_core::PageSize::new_document(
+            phone_id,
+            "Phone".into(),
+            390,
+            844,
+            BoundaryKind::Page,
+            1600.0,
+            0.0,
+        );
+        phone_size.replace_file_code(Some(
+            desegnos_core::PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><nav data-d="{}" class="nav">Nav</nav><section data-d="{hero_id}" data-d-name="Hero" class="hero-section"><h1>Old</h1></section></main>"#,
+                    Uuid::from_u128(0x3840_0098)
+                ),
+                css: ".nav { height: 56px; }\n.hero-section { padding: 24px; }".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        project.pages[0].sizes.push(phone_size);
+
+        let multi_sentence = EditTarget::for_prompt(
+            &project,
+            active,
+            "Adapt Hero to Mobile. Keep the other existing Phone layers and change only hero headline.",
+        )
+        .expect("multi-sentence Adapt Hero to Mobile must resolve existing Phone layout");
+        assert_eq!(multi_sentence.write, (active.0, phone_id));
+        assert_eq!(
+            multi_sentence
+                .adaptation
+                .as_ref()
+                .map(|a| a.selected_element_ids.as_slice()),
+            Some(&[hero_id][..])
+        );
+        assert!(
+            multi_sentence.seed_command().is_none(),
+            "section adaptation onto an existing Phone layout must not overwrite Phone via full AdaptLayout"
+        );
     }
 }

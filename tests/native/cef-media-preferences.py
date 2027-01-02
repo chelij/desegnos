@@ -1,5 +1,4 @@
 import os,json,tempfile,subprocess,threading,queue,time,pathlib,sys
-# Real bundled CEF, private headless profile; no desktop settings modified.
 base=os.environ.get("DESEGNOS_CEF_WORKER",str(pathlib.Path(__file__).resolve().parents[2]/"target/debug/cef/desegnos-cef-worker"))
 for initial in [True,False,None]:
  with tempfile.TemporaryDirectory(prefix='dm-',dir='/tmp') as root:
@@ -21,7 +20,6 @@ for initial in [True,False,None]:
   def send(d):w.stdin.write((json.dumps(d)+'\n').encode());w.stdin.flush()
   reports=[]
   def wait_value(expected,expected_dark=True):
-   # Both first author JS execution and actual CSS media paint readback.
    got={};end=time.monotonic()+12
    while time.monotonic()<end:
     h,b=q.get(timeout=max(.1,end-time.monotonic()))

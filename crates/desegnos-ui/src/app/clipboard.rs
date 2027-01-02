@@ -258,6 +258,39 @@ impl AppView {
             return;
         }
         let (page, size_id) = (target.page, target.size);
+        if let Some(marker) = data["authoredCopy"].as_str() {
+            let Some(snapshot) = self
+                .cache
+                .get("authored-copy")
+                .filter(|s| s["marker"].as_str() == Some(marker))
+                .cloned()
+            else {
+                self.error = Some("Copy this layer again before pasting a linked copy.".into());
+                cx.notify();
+                return;
+            };
+            let source_ids = desegnos_core::Project::authored_clipboard_selection(&snapshot["bundle"]);
+            let hits: Vec<_> = source_ids
+                .iter()
+                .filter_map(|&id| self.hit_for_target((page, id, size_id)))
+                .collect();
+            let Some(rects) = self.collect_document_link_rects(page, size_id, &hits) else {
+                self.set_notice("Link visible layers with untransformed bounds.", false, cx);
+                return;
+            };
+            let step = self.paste_offset();
+            self.execute(
+                Command::PasteDocumentLinked {
+                    page_id: page,
+                    size_id,
+                    source_ids,
+                    offset: [step, step],
+                    rects,
+                },
+                cx,
+            );
+            return;
+        }
         let Some(size) = self
             .session
             .project()
@@ -401,16 +434,8 @@ impl AppView {
                             .collect::<Vec<_>>()
                     });
                     let measure = || -> Option<[f64; 2]> {
-                        // The insertion plan uses clipboard roots; do not
-                        // discard their measured center because the raw
-                        // selection also contains a descendant of a root.
                         let roots = clipboard_roots(&hits).collect::<Vec<_>>();
                         let first = roots.first()?;
-                        // Use the same browser geometry for a real authored
-                        // hook even while its project still owns a legacy
-                        // mirror. Cutting the final model layer can leave
-                        // a source-only destination, so there may be no
-                        // stored rectangle to correct after paste.
                         if !roots.iter().all(|hit| (self.is_document_hit(hit)
                             || self.session.project().copy_has_authored_markup(hit.element.id))
                             && hit.parent.is_none() && (hit.page, hit.size) == (first.page, first.size))
@@ -633,8 +658,6 @@ impl AppView {
         let text = "Desegnos authored artwork";
         native["marker"] = json!(marker);
         native["plainText"] = json!(text);
-        // Leave only an opaque token on the system clipboard. The source code
-        // and model snapshot stay in this editor instance, not in another app.
         self.cache.insert("authored-copy".into(), json!({
             "marker":marker,"projectId":project,"bundle":bundle,"center":center,
             "sessionId":self.workspace["history"]["sessionId"],
@@ -672,37 +695,42 @@ impl AppView {
         let snapshot = self.cache.get("authored-copy").filter(|snapshot| {
             data["authoredCopy"].is_string()
                 && snapshot["marker"] == data["authoredCopy"]
-                && snapshot["projectId"] == json!(self.session.project().id)
-                && snapshot["sessionId"].is_string()
-                && snapshot["sessionId"] == self.workspace["history"]["sessionId"]
-                && snapshot["alternative"] == self.workspace["activeAlternative"]
-                && snapshot["path"] == self.workspace["path"]
         });
         let Some(mut snapshot) = snapshot.cloned() else {
-            self.error = Some("Paste this artwork in the original project and alternative, or copy it again.".into());
+            self.error = Some("Copy this artwork again before pasting.".into());
             cx.notify();
             return;
         };
+        let same_context = snapshot["projectId"] == json!(self.session.project().id)
+            && snapshot["sessionId"].is_string()
+            && snapshot["sessionId"] == self.workspace["history"]["sessionId"]
+            && snapshot["alternative"] == self.workspace["activeAlternative"];
         let Some(target) = target else {
             self.error = Some("Add a boundary before pasting artwork.".into());
             cx.notify();
             return;
         };
-        let offset = if duplicate {
+        let uses_flow_layout = self
+            .session
+            .project()
+            .authored_clipboard_uses_flow_layout(&snapshot["bundle"]);
+        let offset = if uses_flow_layout {
+            0.
+        } else if duplicate {
             16.
         } else if target.cursor_world.is_some() {
             0.
         } else {
             self.paste_offset()
         };
-        let offset_xy = if !duplicate && target.parent.is_none() {
+        let offset_xy = if !uses_flow_layout && !duplicate && target.parent.is_none() {
             let center = serde_json::from_value::<[f64; 2]>(snapshot["center"].clone()).ok();
             let layout = self.session.project().page(target.page).ok().and_then(|page| page.size(target.size));
             center.zip(layout).zip(target.cursor_world).map(|(([x, y], size), (wx, wy))|
                 [wx - size.x - x, wy - size.y - y]
             )
         } else { None };
-        if target.parent.is_none() && offset_xy.unwrap_or([offset,offset])!=[0.,0.] {
+        if same_context && target.parent.is_none() && offset_xy.unwrap_or([offset,offset])!=[0.,0.] {
             match self.session.project().authored_group_clipboard_motion_roots(
                 &snapshot["bundle"],target.page,target.size)
             {
@@ -719,9 +747,6 @@ impl AppView {
                             parent_bases.insert(context,[a,b,c,d]);
                         }
                     }
-                    // Prefer the hidden hook's own measured containing-block
-                    // basis. The old fallback is only safe for a sibling in
-                    // the exact same physical parent.
                     for (&id,&context) in &roots {
                         if let Some(basis)=self.cef_canvas.hidden_parent_basis((target.page,target.size),id)
                             .or_else(||parent_bases.get(&context).copied()) {
@@ -738,12 +763,10 @@ impl AppView {
                 Err(error)=>{self.error=Some(error.to_string());cx.notify();return;}
             }
         }
-        let pending_delete = (!duplicate)
+        let pending_delete = (!duplicate && same_context)
             .then(|| self.pending_cut_delete_command(data))
             .flatten();
-        // The legacy deletion plan only looks for stored Element records.
-        // Source-only cuts are validated by the atomic document command.
-        if !duplicate && self.pending_cut_matches(data)
+        if !duplicate && same_context && self.pending_cut_matches(data)
             && self.session.project().authored_clipboard_is_document_only(&snapshot["bundle"])
         {
             if let Err(error) = self.session.project().validate_authored_cut_snapshot(&snapshot["bundle"]) {
@@ -904,7 +927,7 @@ impl AppView {
             self.copy_selection(false, cx);
             let updated = self.cache.get("clipboard").map(|value| value["marker"].clone());
             if updated.is_none() || updated == prior {
-                return; // A refused copy cannot duplicate a previous clipboard entry.
+                return;
             }
         }
         let clipboard = cx.read_from_clipboard();
@@ -992,11 +1015,14 @@ impl AppView {
                 )
                 .is_ok()
             {
-                self.place_image(
+                self.place_external_picture_spatial(
                     desegnos_core::limits::image_data_uri("image/png", &png_bytes),
                     sys_img.width as u32,
                     sys_img.height as u32,
+                    "Pasted picture",
                     None,
+                    None,
+                    Some(window),
                     cx,
                 );
                 return;
@@ -1012,11 +1038,14 @@ impl AppView {
                         .with_guessed_format()
                         .and_then(|r| r.into_dimensions().map_err(std::io::Error::other))
             {
-                self.place_image(
+                self.place_external_picture_spatial(
                     desegnos_core::limits::image_data_uri(image.format.mime_type(), &image.bytes),
                     width,
                     height,
+                    "Pasted picture",
                     None,
+                    None,
+                    Some(window),
                     cx,
                 );
                 return;
@@ -1027,29 +1056,20 @@ impl AppView {
             .and_then(parse_pasted_svg)
             .or_else(|| html.as_deref().and_then(parse_pasted_svg))
         {
-            self.place_image(uri, width, height, None, cx);
+            self.place_external_picture_spatial(
+                uri,
+                width,
+                height,
+                "Pasted SVG",
+                None,
+                None,
+                Some(window),
+                cx,
+            );
             return;
         }
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-            let id = Uuid::new_v4();
-            self.execute(
-                Command::AddReferenceItem {
-                    item: desegnos_core::ReferenceItem {
-                        id,
-                        rect: Rect {
-                            x: (200. - self.camera[0]) / self.camera[2],
-                            y: (200. - self.camera[1]) / self.camera[2],
-                            width: 260.,
-                            height: 160.,
-                        },
-                        kind: desegnos_core::ReferenceKind::Note { text },
-                    },
-                    picture_data_uri: None,
-                },
-                cx,
-            );
-            self.clear_elements();
-            self.reference = Some(id);
+            self.place_external_text_or_url_spatial(text, None, Some(window), cx);
         }
     }
 }
@@ -1318,22 +1338,18 @@ mod tests {
     fn parse_pasted_svg_accepts_valid_svg_and_rejects_unsafe_or_plain_text() {
         use super::parse_pasted_svg;
 
-        // Standard Lucide/Figma SVG without xmlns attribute.
         let icon = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M5 12h14" stroke="currentColor"/></svg>"#;
         let (uri, w, h) = parse_pasted_svg(icon).expect("valid svg without xmlns");
         assert!(uri.starts_with("data:image/svg+xml;base64,"));
         assert_eq!((w, h), (24, 24));
 
-        // SVG with XML declaration and viewBox-only sizing.
         let with_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- icon -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 32\"><rect width=\"48\" height=\"32\" fill=\"#123\"/></svg>";
         let (_, w2, h2) = parse_pasted_svg(with_xml).expect("valid svg with xml preamble");
         assert_eq!((w2, h2), (48, 32));
 
-        // Unsafe SVG with <script> is rejected by SVG validation.
         let unsafe_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><script>alert(1)</script></svg>"#;
         assert!(parse_pasted_svg(unsafe_svg).is_none());
 
-        // Plain text and non-SVG HTML are rejected so they remain notes.
         assert!(parse_pasted_svg("Hello world").is_none());
         assert!(parse_pasted_svg("<div>not an svg</div>").is_none());
     }
@@ -1380,11 +1396,9 @@ mod tests {
             other => panic!("expected DeleteItems, got {other:?}"),
         }
 
-        // Authored-copy marker also matches.
         let authored_matching = json!({"authoredCopy": "desegnos:cut-1", "projectId": project.id});
         assert!(pending_cut_entry_matches(&entry, &authored_matching, project.id, &session_id));
 
-        // Different marker, project, or session must not delete.
         let other_marker = json!({"marker": "desegnos:copy-2", "projectId": project.id});
         assert!(!pending_cut_entry_matches(&entry, &other_marker, project.id, &session_id));
         assert!(build_pending_cut_delete(&entry, &other_marker, &project, &session_id).is_none());
@@ -1396,7 +1410,6 @@ mod tests {
     fn authored_clipboard_metadata_fallback_rejects_external_text_html_and_image_overwrites() {
         use super::authored_clipboard_allows_metadata_fallback;
 
-        // Same-app authored copy fallback (no external HTML/image, and text is empty or matches plainText).
         assert!(authored_clipboard_allows_metadata_fallback(
             None,
             Some("Desegnos authored artwork"),
@@ -1428,7 +1441,6 @@ mod tests {
             false
         ));
 
-        // External plain text overwrite (e.g. `External plain text QA 3821`) MUST NOT reuse stale metadata!
         assert!(!authored_clipboard_allows_metadata_fallback(
             None,
             Some("External plain text QA 3821"),
@@ -1441,14 +1453,12 @@ mod tests {
             Some("HeroBox"),
             false
         ));
-        // External HTML overwrite without `data-desegnos-clipboard` MUST NOT reuse stale metadata!
         assert!(!authored_clipboard_allows_metadata_fallback(
             Some("<p>Copied from browser</p>"),
             Some("Desegnos authored artwork"),
             Some("Desegnos authored artwork"),
             false
         ));
-        // External image overwrite MUST NOT reuse stale metadata!
         assert!(!authored_clipboard_allows_metadata_fallback(
             None,
             None,

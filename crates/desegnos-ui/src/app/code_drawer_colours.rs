@@ -85,7 +85,6 @@ fn collect(tab: Tab, source: &str, base: usize, out: &mut Vec<(Range<usize>, Col
         return;
     };
     let mut stack = vec![tree.root_node()];
-    // Bound decorations in giant generated stylesheets.
     while let Some(node) = stack.pop() {
         if out.len() == 4096 {
             break;

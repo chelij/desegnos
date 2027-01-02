@@ -43,11 +43,11 @@ type ColourPreview = Rc<dyn Fn(&AppView, Option<String>) -> Option<Project>>;
 type ColourPreviewTint = Rc<dyn Fn(Option<String>) -> Vec<((Uuid, Uuid), super::canvas_overlay::TintPreview)>>;
 
 pub(super) struct PropertyColourPicker {
-    state: Entity<ColorPickerState>,
+    pub(super) state: Entity<ColorPickerState>,
     commit: ColourCommit,
     preview: Option<ColourPreview>,
     pub(super) preview_tint: Option<ColourPreviewTint>,
-    pinned_ids: Vec<Uuid>,
+    pinned_ids: Vec<Option<Uuid>>,
 }
 
 pub(super) fn tint_preview(
@@ -55,8 +55,6 @@ pub(super) fn tint_preview(
     hex: Option<&str>,
 ) -> Vec<((Uuid, Uuid), super::canvas_overlay::TintPreview)> {
     targets.iter().filter_map(|(layout, id, preview)| {
-        // Clearing Tint leaves other selected colour effects untouched, just
-        // like the commit closure. They are not part of the clear preview.
         if hex.is_none() && !preview.filter.is_some_and(|f| f.kind.as_str() == "tint") {
             return None;
         }
@@ -82,12 +80,16 @@ impl AppView {
             .map_or(gpui_component::Theme::global(cx).mode==gpui_component::ThemeMode::Dark,|a|a==desegnos_core::Appearance::Dark)
     }
 
+    pub(super) fn inspector_pin_value(&self,page:Uuid,size:Uuid,layer:Uuid,id:Uuid,cx:&Context<Self>)->Option<String>{
+        let project=self.session.project();
+        if project.styles.dark_colour_style(id).is_some()
+            && let Some(raw)=self.inspector_style((page,size),layer).and_then(|s|s.get(&format!("--desegnos-inspected-colour-{id}")))
+            && let Some(value)=desegnos_core::ProjectStyles::effective_css_colour(raw){return Some(value)}
+        project.styles.colour_value(id,self.palette_dark_for_page(page,cx)).map(str::to_owned)
+    }
+
     pub(super) fn effective_pin_value(&self,page:Uuid,size:Uuid,layer:Uuid,id:Uuid,cx:&Context<Self>)->Option<String>{
         let project=self.session.project();
-        // Only variant tokens need new mode-aware readback. A fresh actual
-        // browser custom-property measurement also respects authored local
-        // overrides; fallback is deterministic for the exact artboard while
-        // a new CEF frame is pending, retaining the pin identity throughout.
         if project.styles.dark_colour_style(id).is_some()
             && self.cef_canvas.inspected_document((page,size),layer,project.revision).is_some()
             && let Some(raw)=self.cef_canvas.inspected_style((page,size),layer).and_then(|s|s.get(&format!("--desegnos-inspected-colour-{id}")))
@@ -148,38 +150,62 @@ impl AppView {
     }
 
     pub(super) fn clear_colour_hover_preview(&mut self, cx: &mut Context<Self>) {
-        if self.colour_hover_preview {
-            self.colour_hover_preview = false;
-            if !self.web_tint_preview.is_empty() {
-                self.reset_tint_preview();
-                cx.notify();
-                return;
-            }
-            if self.web_preview_css.take().is_some() {
-                cx.notify();
-                return;
-            }
-            self.refresh();
-            cx.notify();
+        if !self.colour_hover_preview && self.web_tint_preview.is_empty() {
+            return;
         }
+        self.colour_hover_preview = false;
+        if !self.web_tint_preview.is_empty() {
+            self.reset_tint_preview();
+        }
+        if self.display_project.is_some() {
+            self.refresh();
+        } else if self.web_preview_css.is_some() {
+            self.sync_interaction_state_preview();
+        }
+        cx.notify();
     }
 
-    /// Canvas input is captured before GPUI's deferred popover can receive
-    /// mouse-up-out. Dismiss its retained picker entity explicitly, without
-    /// committing the hovered value.
+    pub(super) fn dismiss_open_colour_pickers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut closed = false;
+        let open_pickers: Vec<Entity<ColorPickerState>> = self
+            .fields
+            .pickers
+            .values()
+            .map(|picker| picker.state.clone())
+            .chain(self.fill_picker.iter().cloned())
+            .filter(|state| state.read(cx).is_open())
+            .collect();
+        for state in open_pickers {
+            state.update(cx, |picker, cx| picker.close_and_reset(window, cx));
+            closed = true;
+        }
+        if closed {
+            self.clear_colour_hover_preview(cx);
+            cx.notify();
+        }
+        closed
+    }
+
     pub(super) fn dismiss_property_colour_pickers(&mut self, cx: &mut Context<Self>) {
         let before = self.fields.pickers.len();
         self.fields.pickers.retain(|_, picker| !picker.state.read(cx).is_open());
-        if self.fields.pickers.len() != before {
+        let had_fill = self
+            .fill_picker
+            .as_ref()
+            .is_some_and(|state| state.read(cx).is_open());
+        if had_fill {
+            self.fill_picker = None;
+        }
+        if self.fields.pickers.len() != before || had_fill {
             self.clear_colour_hover_preview(cx);
             cx.notify();
         }
     }
 
-    /// Palette edits are discrete, ordered commands. Unlike a geometry draft,
-    /// a rapid second colour choice needs no stale element projection. Keep
-    /// queued commits tied to the current file/alternative epoch, and rebase
-    /// only the Light value when a preceding queued rename changed its name.
     pub(super) fn queue_palette_edit(&mut self,command:Command,value_only:bool,cx:&mut Context<Self>){
         let epoch=self.input_router.tab_epoch();
         self.invoke("end_history_step",json!({"_paletteEpoch":epoch}),cx);
@@ -448,8 +474,9 @@ impl AppView {
                 push_hex(item);
             }
         }
-        for raw in project_colour_suggestions(self.session.project()) {
-            push_hex(&raw);
+        let suggestions = cached_project_colour_suggestions(self.session.project());
+        for raw in suggestions.iter() {
+            push_hex(raw);
         }
         out
     }
@@ -535,13 +562,41 @@ impl AppView {
         } else {
             None
         };
-        let pinned_entries = if let Some(hit)=self.selection().first(){
-            self.session.project().styles.colours.iter().filter_map(|c|{
-                let value=self.effective_pin_value(hit.page,hit.size,hit.element.id,c.id,cx)?;
-                Some((c.id,SharedString::from(format!("{} · {value}",c.name)),colour_hsla(&value)?))
-            }).collect()
-        }else{self.project_pinned_colours_with_ids()};
-        let pinned_ids: Vec<Uuid> = pinned_entries.iter().map(|(id, _, _)| *id).collect();
+        let mut pinned_entries: Vec<(Option<Uuid>, SharedString, Hsla)> = if let Some(hit) =
+            self.selection().first()
+        {
+            self.session
+                .project()
+                .styles
+                .colours
+                .iter()
+                .filter_map(|c| {
+                    let value = self.inspector_pin_value(hit.page, hit.size, hit.element.id, c.id, cx)?;
+                    Some((
+                        Some(c.id),
+                        SharedString::from(format!("{} ({value})", c.name)),
+                        colour_hsla(&value)?,
+                    ))
+                })
+                .collect()
+        } else {
+            self.project_pinned_colours_with_ids()
+                .into_iter()
+                .map(|(id, label, hsla)| (Some(id), label, hsla))
+                .collect()
+        };
+        if kind != "style-guide" {
+            for (role, hex) in super::style_guide::style_guide_role_colours(self.session.project()) {
+                if let Some(hsla) = colour_hsla(&hex) {
+                    pinned_entries.push((
+                        None,
+                        SharedString::from(format!("{role} (Style Guide {hex})")),
+                        hsla,
+                    ));
+                }
+            }
+        }
+        let pinned_ids: Vec<Option<Uuid>> = pinned_entries.iter().map(|(id, _, _)| *id).collect();
         let pinned: Vec<(SharedString, Hsla)> = pinned_entries
             .into_iter()
             .map(|(_, label, hsla)| (label, hsla))
@@ -554,8 +609,6 @@ impl AppView {
             .or_else(|| value.and_then(colour_hsla));
         let picker = match self.fields.pickers.get_mut(key) {
             Some(picker) => {
-                // The callback must carry the current style, not the snapshot
-                // from when this picker was first opened.
                 picker.commit = commit.clone();
                 picker.preview = preview.clone();
                 picker.pinned_ids = pinned_ids;
@@ -572,7 +625,7 @@ impl AppView {
                 let key = key.to_owned();
                 let owned = key.clone();
                 cx.subscribe_in(&state, window, move |s, state, event: &ColorPickerEvent, window, cx| {
-                    if s.properties_busy() {
+                    if s.properties_busy() && !matches!(event, ColorPickerEvent::Hover(None)) {
                         return;
                     }
                     let Some(picker) = s.fields.pickers.get(&owned)
@@ -583,8 +636,6 @@ impl AppView {
                     match event {
                         ColorPickerEvent::Change(colour) => {
                             let chosen = picker.commit.clone();
-                            // Clearing a Tint/shadow may remove the entire
-                            // modifier row, including its picker trigger.
                             if colour.is_none(){window.focus(&s.focus);}
                             s.colour_hover_preview = false;
                             s.reset_tint_preview();
@@ -598,7 +649,7 @@ impl AppView {
                         }
                         ColorPickerEvent::ChangePinned(index, colour) => {
                             let chosen = picker.commit.clone();
-                            let pinned_id = picker.pinned_ids.get(*index).copied();
+                            let pinned_id = picker.pinned_ids.get(*index).copied().flatten();
                             s.colour_hover_preview = false;
                             s.reset_tint_preview();
                             s.web_preview_css = None;
@@ -806,6 +857,7 @@ impl AppView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         let grad_active = active_gradient.is_some();
+        let locked = self.properties_ownership_locked();
         let mut row = div()
             .relative()
             .flex()
@@ -813,12 +865,12 @@ impl AppView {
             .gap(px(crate::theme::SPACE_2))
             .w_full()
             .min_w(px(0.))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
             .child(swatch)
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w(px(64.))
                     .h(px(crate::theme::PROPS_FIELD))
                     .flex()
                     .items_center()
@@ -833,7 +885,7 @@ impl AppView {
                             .appearance(false)
                             .w_full()
                             .text_size(px(crate::theme::TEXT_SM))
-                            .disabled(busy),
+                            .disabled(locked),
                     ),
             )
             .child(eyedropper_btn);
@@ -862,6 +914,9 @@ impl AppView {
                         t.surface_raised
                     })
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(!busy)
+                    .focus(move |s| s.border_color(t.accent))
                     .hover(move |style| style.bg(t.surface_muted))
                     .child(icon(
                         if grad_open {
@@ -900,9 +955,6 @@ impl AppView {
         } else {
             row
         };
-        // The gradient editor needs the full inspector width, rather than the
-        // remaining space beside the property label. Keep the collapsed row
-        // aligned with adjacent controls.
         let field_block = if supports_gradient || key == "property-icon-fill" {
             crate::ui::property_row(if kind == "text" { "Colour" } else { label }, None, field_block, px(124.), cx)
         } else { field_block };
@@ -1221,25 +1273,41 @@ impl AppView {
             value: "__create".into(),
         });
         let selected = value.map(|id| id.to_string()).unwrap_or_default();
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let (state, fresh) = self
             .fields
             .labelled_choice(key, items, &selected, window, cx);
-        if fresh {
-            let targets = targets.to_vec();
-            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                if s.properties_busy() {
+        let targets_snapshot = targets.to_vec();
+        let choice_key = key.to_owned();
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, value, _, cx| {
+                if value == "__create" {
+                    let created = targets_snapshot
+                        .first()
+                        .is_some_and(|hit| s.create_style_from(hit, reference, cx));
+                    if !created {
+                        s.fields.reset(&choice_key);
+                        cx.notify();
+                    }
                     return;
                 }
-                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
-                    if value == "__create" {
-                        if let Some(hit) = targets.first() {
-                            s.create_style_from(hit, reference, cx);
-                        }
-                        return;
-                    }
-                    let id = Uuid::parse_str(value).ok();
-                    s.set_style_reference(&targets, reference, id, cx);
+                let id = Uuid::parse_str(value).ok();
+                s.set_style_reference(&targets_snapshot, reference, id, cx);
+            }),
+        );
+        if fresh {
+            let owned_key = key.to_owned();
+            cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                if s.properties_busy() {
+                    cx.notify();
+                    return;
+                }
+                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, value, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -1247,15 +1315,23 @@ impl AppView {
         div()
             .w_full()
             .min_w(px(0.))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
             .child(
                 crate::ui::props_select(&state, None, cx)
                     .w_full()
-                    .disabled(busy),
+                    .disabled(locked),
             )
     }
 
-    fn create_style_from(&mut self, hit: &Hit, reference: &'static str, cx: &mut Context<AppView>) {
+    fn create_style_from(
+        &mut self,
+        hit: &Hit,
+        reference: &'static str,
+        cx: &mut Context<AppView>,
+    ) -> bool {
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) {
+            return false;
+        }
         let project = self.session.project();
         if reference == "text" {
             let style = hit.element.style.text_style.clone();
@@ -1272,7 +1348,7 @@ impl AppView {
             let id = style.id;
             self.execute(desegnos_core::Command::AddTextStyle { style }, cx);
             self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
-            return;
+            return true;
         }
         let style = &hit.element.style;
         let value = match reference {
@@ -1281,7 +1357,7 @@ impl AppView {
             _ => Some(style.text_style.color.clone()),
         };
         let Some(value) = value else {
-            return;
+            return false;
         };
         let style = desegnos_core::ColourStyle {
             id: Uuid::new_v4(),
@@ -1291,7 +1367,59 @@ impl AppView {
         let id = style.id;
         self.execute(desegnos_core::Command::AddColourStyle { style }, cx);
         self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
+        true
     }
+}
+
+pub(super) fn project_layout_fingerprint(project: &desegnos_core::Project) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    project.id.hash(&mut h);
+    project.revision.hash(&mut h);
+    project.pages.len().hash(&mut h);
+    for page in &project.pages {
+        page.id.hash(&mut h);
+        page.background.hash(&mut h);
+        page.sizes.len().hash(&mut h);
+        for layout in &page.sizes {
+            layout.id.hash(&mut h);
+            if let Some(code) = layout.code() {
+                code.version().hash(&mut h);
+            } else {
+                layout.width.hash(&mut h);
+                layout.height.hash(&mut h);
+            }
+        }
+    }
+    project.styles.colours.len().hash(&mut h);
+    for c in &project.styles.colours {
+        c.id.hash(&mut h);
+        c.value.hash(&mut h);
+    }
+    h.finish()
+}
+
+thread_local! {
+    static PROJECT_COLOUR_SUGGESTIONS_CACHE: std::cell::RefCell<Option<(Uuid, u64, u64, Arc<Vec<String>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cached_project_colour_suggestions(project: &desegnos_core::Project) -> Arc<Vec<String>> {
+    let fp = project_layout_fingerprint(project);
+    let key = (project.id, project.revision, fp);
+    if let Some(hit) = PROJECT_COLOUR_SUGGESTIONS_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(id, rev, f, _)| (*id, *rev, *f) == key)
+            .map(|(_, _, _, list)| Arc::clone(list))
+    }) {
+        return hit;
+    }
+    let computed = Arc::new(project_colour_suggestions(project));
+    PROJECT_COLOUR_SUGGESTIONS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key.0, key.1, key.2, Arc::clone(&computed)));
+    });
+    computed
 }
 
 fn project_colour_suggestions(project: &desegnos_core::Project) -> Vec<String> {

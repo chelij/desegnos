@@ -1,5 +1,3 @@
-// A manual drag offsets authored artwork without rewriting its markup, semantic
-// IDs, CSS transforms, or JS. The common live/export stylesheet carries the edit.
 use crate::{Element, Error, PageCode, Rect, Result, code_index::MODEL_SLOT};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -12,11 +10,17 @@ pub(crate) enum Hook {
 }
 
 pub(crate) fn hook(html: &str, id: Uuid) -> Result<Hook> {
-    let doc = dom_query::Document::from(html);
+    let doc = crate::page_code::cached_dom_for_html(html);
     let selection = doc.select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"));
-    match selection.nodes() {
+    let nodes: Vec<_> = selection
+        .nodes()
+        .iter()
+        .copied()
+        .filter(|node| is_model_slot(node) || crate::layer_index::is_layer_node(node))
+        .collect();
+    match nodes.as_slice() {
         [] => Ok(Hook::Missing),
-        [node] if node.node_name().as_deref() == Some("template") && node.attr(MODEL_SLOT).is_some() => Ok(Hook::Model),
+        [node] if is_model_slot(node) => Ok(Hook::Model),
         [_] => Ok(Hook::Author),
         _ => Err(Error("This layer has more than one HTML element. Give it one HTML hook in Code before editing it.".into())),
     }
@@ -28,9 +32,12 @@ pub(crate) struct HtmlHookIndex {
 
 impl HtmlHookIndex {
     pub(crate) fn parse(html: &str) -> Self {
-        let doc = dom_query::Document::from(html);
+        let doc = crate::page_code::cached_dom_for_html(html);
         let mut hooks = std::collections::HashMap::new();
         for node in doc.select("[data-d], [data-desegnos-id]").nodes() {
+            if !is_model_slot(node) && !crate::layer_index::is_layer_node(node) {
+                continue;
+            }
             let kind = if is_model_slot(node) {
                 Hook::Model
             } else {
@@ -266,10 +273,6 @@ impl<'a> DomSelectorIndex<'a> {
         doc: &'a dom_query::Document,
         sel: &str,
     ) -> SelectorMatches<'a, 'idx> {
-        // dom_query's :root is a synthetic document node. Bind the real
-        // browser documentElement even inside :where/:is/:not and ancestor
-        // selectors. This is matching-only, leaving authored specificity,
-        // cascade layers and source untouched.
         let normalized;
         let sel = if sel.contains(":root") {
             normalized = crate::css_ast::substitute_scope_selector_tokens(sel, None, None, Some("html"));
@@ -306,12 +309,13 @@ impl<'a> DomSelectorIndex<'a> {
 }
 
 pub(crate) fn any_author_hook(html: &str, ids: &std::collections::BTreeSet<Uuid>) -> bool {
-    let doc = dom_query::Document::from(html);
+    let doc = crate::page_code::cached_dom_for_html(html);
     doc.select("[data-d], [data-desegnos-id]")
         .nodes()
         .iter()
         .any(|node| {
             !is_model_slot(node)
+                && crate::layer_index::is_layer_node(node)
                 && ["data-d", "data-desegnos-id"].iter().any(|attr| {
                     node.attr(attr)
                         .and_then(|id| Uuid::parse_str(&id).ok())
@@ -331,10 +335,13 @@ pub fn authored_element_has_text(html: &str, id: Uuid) -> bool {
             }
             return cache[0].1.contains(&id);
         }
-        let doc = dom_query::Document::from(html);
+        let doc = crate::page_code::cached_dom_for_html(html);
         let mut ids_with_text = std::collections::HashSet::new();
         for node in doc.select("[data-d], [data-desegnos-id]").nodes() {
-            if !is_model_slot(node) && !node.text().trim().is_empty() {
+            if !is_model_slot(node)
+                && crate::layer_index::is_layer_node(node)
+                && !node.text().trim().is_empty()
+            {
                 for attr in ["data-d", "data-desegnos-id"] {
                     if let Some(found) = node.attr(attr).and_then(|v| Uuid::parse_str(&v).ok()) {
                         ids_with_text.insert(found);
@@ -359,6 +366,12 @@ enum OffsetMode {
     PositionedOffset {
         base_left: String,
         base_top: String,
+    },
+    AnchoredOffset {
+        x_prop: String,
+        base_x: String,
+        y_prop: String,
+        base_y: String,
     },
 }
 
@@ -663,8 +676,6 @@ fn scan_placement_blocks(css: &str) -> Vec<PlacementBlock> {
     blocks
 }
 
-/// A temporary positioning modifier can restore the precise editor move
-/// it started with, without copying an entire stylesheet or touching author rules.
 pub(crate) fn capture_stack_placement(css: &str, id: Uuid) -> Result<Option<String>> {
     let blocks: Vec<_> = scan_placement_blocks(css).into_iter()
         .filter(|block| block.marked && block.id == id).collect();
@@ -688,8 +699,6 @@ pub(crate) fn restore_stack_placement(css: &str, id: Uuid, original: Option<&str
     next
 }
 
-/// Clipboard snapshots preserve the generated-rule boundary. Without the
-/// marker a pasted editor translation is misread as authored animation.
 pub(crate) fn marked_document_placement_rules(css: &str) -> std::collections::BTreeMap<usize, (Uuid, &str)> {
     scan_placement_blocks(css).into_iter().filter(|block| block.marked)
         .map(|block| (block.block_header_start, (block.id, &css[block.range])))
@@ -718,25 +727,58 @@ impl Placement {
                 && strip_important(val).eq_ignore_ascii_case("relative")
         });
         let mut calc_left: Option<(String, f64)> = None;
+        let mut calc_right: Option<(String, f64)> = None;
         let mut calc_top: Option<(String, f64)> = None;
+        let mut calc_bottom: Option<(String, f64)> = None;
         for (prop, val) in &decls {
             if !has_managed_relative && val.to_ascii_lowercase().contains("!important") {
                 if prop.eq_ignore_ascii_case("left")
                     && let Some(parsed) = parse_calc_offset(val)
                 {
                     calc_left = Some(parsed);
+                } else if prop.eq_ignore_ascii_case("right")
+                    && let Some(parsed) = parse_calc_offset(val)
+                {
+                    calc_right = Some(parsed);
                 } else if prop.eq_ignore_ascii_case("top")
                     && let Some(parsed) = parse_calc_offset(val)
                 {
                     calc_top = Some(parsed);
+                } else if prop.eq_ignore_ascii_case("bottom")
+                    && let Some(parsed) = parse_calc_offset(val)
+                {
+                    calc_bottom = Some(parsed);
                 }
             }
         }
-        let has_managed_positioned = calc_left.is_some() && calc_top.is_some();
-        if let (Some((base_left, x)), Some((base_top, y))) = (calc_left, calc_top) {
+        let has_managed_positioned = (calc_left.is_some() || calc_right.is_some())
+            && (calc_top.is_some() || calc_bottom.is_some());
+        if let (Some((base_left, x)), Some((base_top, y))) = (calc_left.clone(), calc_top.clone()) {
             placement.x = x;
             placement.y = y;
             placement.offset_mode = OffsetMode::PositionedOffset { base_left, base_top };
+            has_parsed_offset = true;
+        } else if has_managed_positioned {
+            let (x_prop, base_x, x) = if let Some((b, dx)) = calc_left {
+                ("left".to_owned(), b, dx)
+            } else {
+                let (b, dx) = calc_right.unwrap();
+                ("right".to_owned(), b, -dx)
+            };
+            let (y_prop, base_y, y) = if let Some((b, dy)) = calc_top {
+                ("top".to_owned(), b, dy)
+            } else {
+                let (b, dy) = calc_bottom.unwrap();
+                ("bottom".to_owned(), b, -dy)
+            };
+            placement.x = x;
+            placement.y = y;
+            placement.offset_mode = OffsetMode::AnchoredOffset {
+                x_prop,
+                base_x,
+                y_prop,
+                base_y,
+            };
             has_parsed_offset = true;
         }
         for (prop, val) in decls {
@@ -750,7 +792,10 @@ impl Placement {
                     extras.push((prop, val));
                 }
             } else if has_managed_positioned
-                && (prop.eq_ignore_ascii_case("left") || prop.eq_ignore_ascii_case("top"))
+                && (prop.eq_ignore_ascii_case("left")
+                    || prop.eq_ignore_ascii_case("right")
+                    || prop.eq_ignore_ascii_case("top")
+                    || prop.eq_ignore_ascii_case("bottom"))
                 && val.to_ascii_lowercase().contains("!important")
                 && parse_calc_offset(&val).is_some()
             {
@@ -881,6 +926,19 @@ impl Placement {
                         writeln!(rule, "  left: {left_expr} !important;").unwrap();
                         writeln!(rule, "  top: {top_expr} !important;").unwrap();
                     }
+                    OffsetMode::AnchoredOffset {
+                        x_prop,
+                        base_x,
+                        y_prop,
+                        base_y,
+                    } => {
+                        let dx = if x_prop == "right" { -x } else { x };
+                        let dy = if y_prop == "bottom" { -y } else { y };
+                        let x_expr = format_calc_offset(base_x, dx);
+                        let y_expr = format_calc_offset(base_y, dy);
+                        writeln!(rule, "  {x_prop}: {x_expr} !important;").unwrap();
+                        writeln!(rule, "  {y_prop}: {y_expr} !important;").unwrap();
+                    }
                 }
             }
             if width.is_some() || height.is_some() {
@@ -923,6 +981,18 @@ impl Placement {
                     let left_expr = format_calc_offset(base_left, x);
                     let top_expr = format_calc_offset(base_top, y);
                     write!(rule, "left:{left_expr}!important;top:{top_expr}!important;").unwrap();
+                }
+                OffsetMode::AnchoredOffset {
+                    x_prop,
+                    base_x,
+                    y_prop,
+                    base_y,
+                } => {
+                    let dx = if x_prop == "right" { -x } else { x };
+                    let dy = if y_prop == "bottom" { -y } else { y };
+                    let x_expr = format_calc_offset(base_x, dx);
+                    let y_expr = format_calc_offset(base_y, dy);
+                    write!(rule, "{x_prop}:{x_expr}!important;{y_prop}:{y_expr}!important;").unwrap();
                 }
             }
         }
@@ -1177,30 +1247,42 @@ fn resolve_pseudo_translate_offset_mode(
     match resting_pos.as_deref() {
         None | Some("static") => Ok(OffsetMode::RelativeOffset),
         Some("relative") => {
-            if right.is_some() || bottom.is_some() {
-                return Err(cannot_compose());
-            }
-            if left.is_none() && top.is_none() {
+            if left.is_none() && top.is_none() && right.is_none() && bottom.is_none() {
                 Ok(OffsetMode::RelativeOffset)
-            } else {
+            } else if right.is_none() && bottom.is_none() {
                 Ok(OffsetMode::PositionedOffset {
                     base_left: normalize_calc_base(left.as_deref().unwrap_or("0px")),
                     base_top: normalize_calc_base(top.as_deref().unwrap_or("0px")),
                 })
+            } else {
+                Err(cannot_compose())
             }
         }
-        Some("absolute" | "fixed") => {
-            if right.is_some() || bottom.is_some() {
-                return Err(cannot_compose());
-            }
-            match (left, top) {
-                (Some(l), Some(t)) => Ok(OffsetMode::PositionedOffset {
-                    base_left: normalize_calc_base(&l),
-                    base_top: normalize_calc_base(&t),
-                }),
-                _ => Err(cannot_compose()),
-            }
-        }
+        Some("absolute" | "fixed") => match (left, right, top, bottom) {
+            (Some(l), None, Some(t), None) => Ok(OffsetMode::PositionedOffset {
+                base_left: normalize_calc_base(&l),
+                base_top: normalize_calc_base(&t),
+            }),
+            (Some(l), None, None, Some(b)) => Ok(OffsetMode::AnchoredOffset {
+                x_prop: "left".into(),
+                base_x: normalize_calc_base(&l),
+                y_prop: "bottom".into(),
+                base_y: normalize_calc_base(&b),
+            }),
+            (None, Some(r), Some(t), None) => Ok(OffsetMode::AnchoredOffset {
+                x_prop: "right".into(),
+                base_x: normalize_calc_base(&r),
+                y_prop: "top".into(),
+                base_y: normalize_calc_base(&t),
+            }),
+            (None, Some(r), None, Some(b)) => Ok(OffsetMode::AnchoredOffset {
+                x_prop: "right".into(),
+                base_x: normalize_calc_base(&r),
+                y_prop: "bottom".into(),
+                base_y: normalize_calc_base(&b),
+            }),
+            _ => Err(cannot_compose()),
+        },
         _ => Err(cannot_compose()),
     }
 }
@@ -1280,8 +1362,6 @@ pub(crate) fn place_for_width(
     place_in_document(code, id, before, after, layout_width, false)
 }
 
-/// Canonical documents keep editor placement isolated from authored rules;
-/// never fold managed declarations into unrelated classes as a side effect.
 pub(crate) fn place_in_document(
     code: &mut PageCode,
     id: Uuid,
@@ -1297,9 +1377,18 @@ pub(crate) fn place_in_document(
     if preserve_source && crate::document_stack::place_ignored_stack(code,id,before,after,layout_width)? {
         return Ok(());
     }
-    let existing = scan_placement_blocks(&code.css)
+    let matching_blocks: Vec<_> = scan_placement_blocks(&code.css)
         .into_iter()
-        .rfind(|block| block.id == id && (!preserve_source || block.marked))
+        .filter(|block| block.id == id && (!preserve_source || block.marked))
+        .collect();
+    let stale_duplicate_ranges: Vec<std::ops::Range<usize>> = matching_blocks
+        .iter()
+        .take(matching_blocks.len().saturating_sub(1))
+        .map(|block| block.range.clone())
+        .collect();
+    let existing = matching_blocks
+        .into_iter()
+        .last()
         .or_else(|| {
             if preserve_source { None } else { find_visual_id_rule(&code.css, id) }
         });
@@ -1323,9 +1412,24 @@ pub(crate) fn place_in_document(
             if let Some(range) = &old {
                 css.replace_range(range.clone(), "");
             }
+            for stale in stale_duplicate_ranges.iter().rev() {
+                css.replace_range(stale.clone(), "");
+            }
             css
         } else {
-            strip_replaced_and_placement_css(&code.css, old.as_ref())
+            let mut base_css = code.css.clone();
+            let mut adjusted_old = old.clone();
+            for stale in stale_duplicate_ranges.iter().rev() {
+                let len = stale.len();
+                base_css.replace_range(stale.clone(), "");
+                if let Some(ref mut r) = adjusted_old
+                    && stale.end <= r.start
+                {
+                    r.start -= len;
+                    r.end -= len;
+                }
+            }
+            strip_replaced_and_placement_css(&base_css, adjusted_old.as_ref())
         };
         let (has_resting_translate, mut resting_decls) =
             element_uses_authored_translate(&code.html, &clean_css, id, layout_width);
@@ -1336,9 +1440,6 @@ pub(crate) fn place_in_document(
             && element_uses_pseudo_translate(&code.html, &clean_css, id)
         {
             if preserve_source && let Some(resting) = resting_decls.as_mut() {
-                // Keep explicit left/top var()/calc() live. Test the other
-                // positioning conditions on resolved values: a token may
-                // define position itself or resolve a right edge to auto.
                 let raw = cascade_declarations_for_width(&code.html, &clean_css, layout_width, false);
                 if let Some(raw) = raw.get(&id) {
                     for property in ["left", "top"] {
@@ -1365,6 +1466,9 @@ pub(crate) fn place_in_document(
     } else {
         code.css.push_str(&rendered);
     }
+    for stale in stale_duplicate_ranges.into_iter().rev() {
+        code.css.replace_range(stale, "");
+    }
     if !preserve_source && !code.html.trim().is_empty() {
         let (folded, count) =
             crate::web_codegen::consolidate_generated_blocks(&code.html, &code.css);
@@ -1375,10 +1479,6 @@ pub(crate) fn place_in_document(
     Ok(())
 }
 
-/// A source transaction may generate valid CSS without moving the artwork:
-/// a higher-priority authored declaration (including inline or layered
-/// important rules) can still win. Check the whole batch at the measured
-/// layout width before publishing, not one group's members after the fact.
 pub(crate) fn verify_document_placements(
     code: &crate::SharedPageCode, changes: &[crate::DocumentPlacement], width: f64,
 ) -> Result<()> {
@@ -1387,15 +1487,8 @@ pub(crate) fn verify_document_placements(
     let blocks: std::collections::BTreeMap<_, _> = scan_placement_blocks(&code.css)
         .into_iter().filter(|block| block.marked)
         .map(|block| (block.id, block.placement)).collect();
-    // Match raw expressions: a positioned layer may compose a var()/calc()
-    // offset, whose authored base is meant to keep responding to tokens.
     if blocks.is_empty() { return Ok(()); }
     let winners = cascade_declarations_from_ast(&code.html, &code.combined_css_ast(), width, false, true, None, None, None);
-    // Compare winning and requested declarations in the *same* CSS
-    // printer representation. Its single-precision length serialization
-    // can round 1009.693928px to 1009.69px; a fixed millipixel tolerance
-    // against the raw double-precision gesture falsely rejects real edits.
-    // Source still stores the exact gesture values, not the rounded ones.
     let normalized = |name:&str,value:&str| {
         crate::css_ast::parse_inline_style_declarations(&format!("{name}:{value}"))
             .into_iter().find(|decl|decl.property==name).map(|decl|decl.value)
@@ -1404,13 +1497,9 @@ pub(crate) fn verify_document_placements(
         .and_then(|value|parse_px(&value));
     let near_pixels = |actual: f64, expected: f64| (actual - expected).abs() < 0.001;
     for change in changes {
-        // Ignore Stack validates its owned inset/dimension changes before
-        // returning from place_in_document. A pre-existing placement marker
-        // is retained only to restore the authored flow on removal.
         if crate::document_stack::stack_modifier_parent(&code.css,change.id).is_some() {continue;}
 
         let Some(placement) = blocks.get(&change.id) else {
-            // Moving back to the authored position removes the managed rule.
             continue;
         };
         let winning = |name| winners.get(&change.id).and_then(|decls| decls.get(name))
@@ -1459,6 +1548,20 @@ pub(crate) fn verify_document_placements(
                         }
                     }
                 }
+                OffsetMode::AnchoredOffset { x_prop, base_x, y_prop, base_y } => {
+                    let dx = if x_prop == "right" { -placement.x } else { placement.x };
+                    let dy = if y_prop == "bottom" { -placement.y } else { placement.y };
+                    for (name, base, offset) in [
+                        (x_prop.as_str(), base_x, dx), (y_prop.as_str(), base_y, dy),
+                    ] {
+                        let declaration = format!("{name}:{}", format_calc_offset(base, offset));
+                        let parsed = crate::css_ast::parse_inline_style_declarations(&declaration);
+                        let expected = parsed.first().map(|decl| decl.value.as_str());
+                        if expected.is_none() || winning(name) != expected {
+                            return Err(blocked(name));
+                        }
+                    }
+                }
             }
         }
         let after=crate::document_ratio::constrain_ratio_resize(&code.css,change.id,change.before,change.after);
@@ -1469,8 +1572,6 @@ pub(crate) fn verify_document_placements(
             if before != after {
                 keyword("box-sizing", "border-box")?;
                 pixels(size, after)?;
-                // An authored bound is harmless when it cannot clamp this
-                // requested size. Do not block edits merely for using one.
                 let normalized_after=normalized_px(size,after).ok_or_else(||blocked(size))?;
                 if !winning(min).and_then(parse_px).is_some_and(|value| value <= normalized_after || near_pixels(value, normalized_after)) {
                     return Err(blocked(min));
@@ -1487,8 +1588,6 @@ pub(crate) fn verify_document_placements(
     Ok(())
 }
 
-/// Sync manual edits to canvas position rules in Code back into the layer model
-/// so selection outlines, Properties, and subsequent canvas drags stay in sync.
 fn named_css_color(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "black" => Some("#000000"),
@@ -1766,26 +1865,31 @@ pub(crate) fn parse_css_color(raw: &str) -> Option<Option<String>> {
         .strip_prefix("color-mix(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        // e.g. `color-mix(in srgb, #6366f1 35%, transparent)`
         let mut pct: Option<f64> = None;
         let mut base_hex: Option<String> = None;
         let has_transparent = inner.contains("transparent");
-        for part in inner.split(',') {
+        for part in crate::css_ast::split_top_level_commas(inner) {
             let p = part.trim();
             if p.starts_with("in ") || p == "transparent" {
                 continue;
             }
-            for tok in p.split_whitespace() {
-                if let Some(num) = tok.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) {
+            let mut color_part = p;
+            if let Some(last_ws) = p.rfind(char::is_whitespace) {
+                let tail = p[last_ws + 1..].trim();
+                if let Some(num) = tail.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) {
                     pct = Some(num.clamp(0.0, 100.0) / 100.0);
-                } else if base_hex.is_none()
-                    && let Some(Some(hex)) = parse_css_color(tok)
-                {
-                    base_hex = Some(hex);
+                    color_part = p[..last_ws].trim();
+                }
+            }
+            if let Some(first_ws) = color_part.find(char::is_whitespace) {
+                let head = color_part[..first_ws].trim();
+                if let Some(num) = head.strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) {
+                    pct = Some(num.clamp(0.0, 100.0) / 100.0);
+                    color_part = color_part[first_ws + 1..].trim();
                 }
             }
             if base_hex.is_none()
-                && let Some(Some(hex)) = parse_css_color(p)
+                && let Some(Some(hex)) = parse_css_color(color_part)
             {
                 base_hex = Some(hex);
             }
@@ -1917,16 +2021,12 @@ pub(crate) fn split_css_tokens(raw: &str) -> Vec<&str> {
     tokens
 }
 
-fn parse_css_length_px(token: &str, base_px: f64) -> Option<f64> {
+pub(crate) fn parse_css_length_px(token: &str, base_px: f64) -> Option<f64> {
     let token = strip_important(token).trim();
     if let Some(inner) = token
         .strip_prefix("calc(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        // The cascade expands our generated responsive design unit. Preserve
-        // its logical length just as for var(--desegnos-unit); the live browser
-        // still owns actual screen geometry. Do not treat arbitrary cqw math
-        // as an editor design unit.
         let design_unit = |value: &str| value.strip_prefix("calc(")
             .and_then(|raw| raw.strip_suffix(')'))
             .and_then(|raw| raw.split_once('/'))
@@ -1957,6 +2057,29 @@ fn parse_css_length_px(token: &str, base_px: f64) -> Option<f64> {
             }
         }
         return parse_css_length_px(inner, base_px);
+    }
+    if let Some(inner) = token
+        .strip_prefix("clamp(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = crate::css_ast::split_top_level_commas(inner);
+        if args.len() == 3 {
+            let min_v = parse_css_length_px(&args[0], base_px);
+            let max_v = parse_css_length_px(&args[2], base_px);
+            let pref_v = parse_css_length_px(&args[1], base_px).or_else(|| {
+                let t = args[1].trim();
+                t.strip_suffix("vw")
+                    .and_then(|n| n.trim().parse::<f64>().ok())
+                    .map(|vw| vw * 14.4)
+            });
+            if let (Some(lo), Some(hi)) = (min_v, max_v) {
+                let mid = pref_v.unwrap_or((lo + hi) * 0.5);
+                return Some(clean_zero(mid.clamp(lo.min(hi), lo.max(hi))));
+            }
+            if let Some(v) = max_v.or(min_v) {
+                return Some(clean_zero(v));
+            }
+        }
     }
     if let Some(v) = parse_px(token) {
         return Some(v);
@@ -1997,8 +2120,13 @@ fn extract_background_gradient(raw: &str) -> Option<String> {
     if let Some(grad) = crate::elements::CssGradient::parse(value) {
         return Some(grad.to_css());
     }
-    // Support `background` shorthands that wrap one `linear-gradient(...)` / `radial-gradient(...)`.
     let lower = value.to_ascii_lowercase();
+    if lower.contains("conic-gradient(")
+        || lower.contains("repeating-linear-gradient(")
+        || lower.contains("repeating-radial-gradient(")
+    {
+        return None;
+    }
     let (start, prefix_len) = if let Some(idx) = lower.find("linear-gradient(") {
         (idx, "linear-gradient(".len())
     } else if let Some(idx) = lower.find("radial-gradient(") {
@@ -2006,33 +2134,62 @@ fn extract_background_gradient(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    if lower[..start].ends_with("repeating-") {
-        return None;
-    }
     let end = find_balanced_paren(value, start + prefix_len - 1)?;
     let slice = &value[start..=end];
-    Some(
-        crate::elements::CssGradient::parse(slice)
-            .map(|grad| grad.to_css())
-            .unwrap_or_else(|| slice.to_owned()),
-    )
+    crate::elements::CssGradient::parse(slice).map(|grad| grad.to_css())
+}
+
+fn extract_background_shorthand_color(raw: &str) -> Option<Option<String>> {
+    use lightningcss::{
+        properties::{Property, PropertyId},
+        stylesheet::{ParserOptions, PrinterOptions},
+        traits::ToCss,
+        values::{color::CssColor, image::Image},
+    };
+    let value = strip_important(raw).trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(Property::Background(layers)) =
+        Property::parse_string(PropertyId::Background, value, ParserOptions::default())
+        && let Some(last) = layers.last()
+    {
+        let is_zero_alpha_black = matches!(
+            &last.color,
+            CssColor::RGBA(rgba)
+                if rgba.red == 0 && rgba.green == 0 && rgba.blue == 0 && rgba.alpha == 0
+        );
+        if is_zero_alpha_black {
+            let has_image = layers.iter().any(|l| !matches!(l.image, Image::None));
+            return if has_image { None } else { Some(None) };
+        }
+        if let Ok(color_css) = last.color.to_css_string(PrinterOptions::default())
+            && let Some(parsed) = parse_css_color(&color_css)
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn extract_background_color(raw: &str) -> Option<Option<String>> {
-    if let Some(grad) = extract_background_gradient(raw) {
-        return Some(Some(grad));
-    }
     let value = strip_important(raw).trim();
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("gradient(") || crate::css_ast::split_top_level_commas(value).len() > 1 {
-        // Unsupported gradient syntax (conic, repeating, px stops, or layered backgrounds)
-        // must remain authored CSS rather than being overwritten by its first color stop.
-        return None;
-    }
     if let Some(parsed) = parse_css_color(value) {
         return Some(parsed);
     }
-    // Extract solid colour from shorthand `background: url(...) #hex ...`.
+    if let Some(parsed) = extract_background_shorthand_color(value) {
+        return Some(parsed);
+    }
+    if !crate::elements::is_css_dot_pattern(value)
+        && crate::css_ast::split_top_level_commas(value).len() <= 1
+        && let Some(grad) = extract_background_gradient(value)
+    {
+        return Some(Some(grad));
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("gradient(") || crate::css_ast::split_top_level_commas(value).len() > 1 {
+        return None;
+    }
     if let Some(start) = value.find('#') {
         let end = value[start + 1..]
             .find(|c: char| !c.is_ascii_hexdigit())
@@ -2083,9 +2240,6 @@ fn find_balanced_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-/// CSS function names are ASCII case-insensitive, but custom-property
-/// identifiers are not. Match only real var() function tokens, not quoted
-/// strings, comments or suffixes of other identifiers.
 pub(crate) fn css_var_function_start(raw: &str) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -2146,7 +2300,7 @@ pub(crate) fn resolve_css_vars(raw: &str, vars: &std::collections::BTreeMap<Stri
     out
 }
 
-fn parse_layout_html_doc(html: &str) -> Option<dom_query::Document> {
+fn parse_layout_html_doc(html: &str) -> Option<std::rc::Rc<dom_query::Document>> {
     let trimmed = html.trim();
     if trimmed.is_empty() {
         return None;
@@ -2155,18 +2309,18 @@ fn parse_layout_html_doc(html: &str) -> Option<dom_query::Document> {
         .get(..16)
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    let wrapped = if html.contains("desegnos-page")
+    if html.contains("desegnos-page")
         || lower_start.starts_with("<!doctype")
         || lower_start.starts_with("<html")
     {
-        html.to_owned()
-    } else {
-        format!("<div class=\"desegnos-viewport\"><div class=\"desegnos-page\">{html}</div></div>")
-    };
-    Some(dom_query::Document::from(wrapped.as_str()))
+        return Some(crate::page_code::cached_dom_for_html(html));
+    }
+    let wrapped =
+        format!("<div class=\"desegnos-viewport\"><div class=\"desegnos-page\">{html}</div></div>");
+    Some(crate::page_code::cached_dom_for_html(wrapped.as_str()))
 }
 
-type DeclarationsMap = std::collections::BTreeMap<Uuid, std::collections::BTreeMap<String, String>>;
+pub(crate) type DeclarationsMap = std::collections::BTreeMap<Uuid, std::collections::BTreeMap<String, String>>;
 
 const DEFAULT_VIEWPORT_WIDTH_PX: f64 = 1280.0;
 
@@ -2209,8 +2363,6 @@ pub(crate) fn inline_style_css(html: &str) -> Option<String> {
     (!combined.trim().is_empty()).then_some(combined)
 }
 
-/// Parse each embedded style separately so a rootless @scope can bind to its
-/// owning DOM parent, rather than losing that context during concatenation.
 pub(crate) fn inline_style_ast(html: &str) -> Option<crate::css_ast::CssDocument> {
     let doc = parse_layout_html_doc(html)?;
     let mut sheets = Vec::new();
@@ -2278,7 +2430,7 @@ fn declarations_by_id_cached_for_width(
     declarations
 }
 
-pub(crate) type CascadePriority = (bool, bool, i64, (u32, u32, u32), usize, usize);
+pub(crate) type CascadePriority = (bool, bool, i64, (u32, u32, u32), usize, (usize, usize));
 pub(crate) type CascadeMap = std::collections::BTreeMap<String, (CascadePriority, String)>;
 
 fn insert_cascaded(
@@ -2289,7 +2441,7 @@ fn insert_cascaded(
     inline: bool,
     layer: Option<usize>,
     specificity: (u32, u32, u32),
-    order: usize,
+    order: (usize, usize),
 ) {
     insert_cascaded_with_scope(target, prop, val, important, inline, layer, specificity, 0, order);
 }
@@ -2297,7 +2449,7 @@ fn insert_cascaded(
 fn insert_cascaded_with_scope(
     target: &mut CascadeMap, prop: String, val: &str, important: bool,
     inline: bool, layer: Option<usize>, specificity: (u32,u32,u32),
-    scope_rank: usize, order: usize,
+    scope_rank: usize, order: (usize, usize),
 ) {
     let layer_prio = match (important, layer) {
         (false, None) => i64::MAX,
@@ -2333,17 +2485,33 @@ fn is_wrapper_propagated_property(key: &str) -> bool {
             | "filter"
             | "backdrop-filter"
             | "-webkit-backdrop-filter"
+            | "object-fit"
+            | "object-position"
+            | "clip-path"
             | "background"
             | "background-image"
             | "background-color"
             | "color"
             | "border"
             | "border-width"
+            | "border-style"
             | "border-color"
             | "border-top"
             | "border-right"
             | "border-bottom"
             | "border-left"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
             | "border-radius"
             | "padding"
             | "padding-top"
@@ -2362,6 +2530,9 @@ fn is_wrapper_propagated_property(key: &str) -> bool {
             | "text-decoration-line"
             | "text-transform"
             | "text-shadow"
+            | "white-space"
+            | "text-wrap"
+            | "text-wrap-mode"
             | "opacity"
     ) || key.starts_with("--")
 }
@@ -2379,16 +2550,22 @@ pub(crate) fn declarations_by_id_for_width(
     cascade_declarations_for_width(html, css, viewport_width_px, true)
 }
 
-pub(crate) fn raw_filter_declaration(html: &str, css: &str, id: Uuid, width: f64) -> Option<String> {
-    raw_element_declaration(html, css, id, width, "filter")
-}
-
 pub(crate) fn raw_element_declaration(html: &str, css: &str, id: Uuid, width: f64, property: &str) -> Option<String> {
     cascade_declarations_for_width(html, css, width, false).remove(&id)?.remove(property)
 }
 
 pub(crate) fn cascade_declarations_for_width(
     html: &str, css: &str, viewport_width_px: f64, resolve_values: bool,
+) -> DeclarationsMap {
+    cascade_declarations_for_state(html, css, viewport_width_px, resolve_values, None)
+}
+
+pub(crate) fn cascade_declarations_for_state(
+    html: &str,
+    css: &str,
+    viewport_width_px: f64,
+    resolve_values: bool,
+    exclude_state: Option<crate::css_ast::InteractionState>,
 ) -> DeclarationsMap {
     let base_doc = crate::css_ast::CssDocument::parse(css);
     let merged_holder;
@@ -2398,7 +2575,19 @@ pub(crate) fn cascade_declarations_for_width(
     } else {
         &base_doc
     };
-    cascade_declarations_from_ast(html, css_doc, viewport_width_px, resolve_values, true, None, None, None)
+    cascade_declarations_from_ast_with_state(
+        html,
+        css_doc,
+        viewport_width_px,
+        resolve_values,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        exclude_state,
+    )
 }
 
 pub(crate) type LayerVars = std::collections::BTreeMap<
@@ -2407,6 +2596,15 @@ pub(crate) type LayerVars = std::collections::BTreeMap<
 
 pub(crate) fn cascade_declarations_priorities_and_vars_for_width(
     html: &str, css: &str, viewport_width_px: f64,
+) -> (DeclarationsMap, LayerPriorities, LayerVars) {
+    cascade_declarations_priorities_and_vars_for_state(html, css, viewport_width_px, None)
+}
+
+pub(crate) fn cascade_declarations_priorities_and_vars_for_state(
+    html: &str,
+    css: &str,
+    viewport_width_px: f64,
+    exclude_state: Option<crate::css_ast::InteractionState>,
 ) -> (DeclarationsMap, LayerPriorities, LayerVars) {
     let base_doc = crate::css_ast::CssDocument::parse(css);
     let merged_holder;
@@ -2418,8 +2616,18 @@ pub(crate) fn cascade_declarations_priorities_and_vars_for_width(
     };
     let mut priorities = LayerPriorities::new();
     let mut vars = LayerVars::new();
-    let values = cascade_declarations_from_ast(
-        html, css_doc, viewport_width_px, true, true, Some(&mut priorities), Some(&mut vars), None,
+    let values = cascade_declarations_from_ast_with_state(
+        html,
+        css_doc,
+        viewport_width_px,
+        true,
+        true,
+        Some(&mut priorities),
+        Some(&mut vars),
+        None,
+        None,
+        None,
+        exclude_state,
     );
     (values, priorities, vars)
 }
@@ -2432,9 +2640,88 @@ pub(crate) fn declarations_by_id_from_ast(
     cascade_declarations_from_ast(html, css_doc, viewport_width_px, true, true, None, None, None)
 }
 
-type LayerPriorities = std::collections::BTreeMap<
+pub(crate) type LayerPriorities = std::collections::BTreeMap<
     Uuid, std::collections::BTreeMap<String, CascadePriority>,
 >;
+
+#[derive(Debug)]
+pub(crate) struct BaseCascadeCache {
+    pub(crate) resolved: DeclarationsMap,
+    pub(crate) raw: DeclarationsMap,
+    pub(crate) priorities: LayerPriorities,
+    pub(crate) vars: LayerVars,
+}
+
+pub(crate) fn compute_base_cascade(
+    code: &crate::SharedPageCode,
+    width: f64,
+) -> BaseCascadeCache {
+    let ast = code.combined_css_ast();
+    let mut priorities = LayerPriorities::new();
+    let mut vars = LayerVars::new();
+    let resolved = cascade_declarations_from_ast(
+        &code.html,
+        &ast,
+        width,
+        true,
+        true,
+        Some(&mut priorities),
+        Some(&mut vars),
+        None,
+    );
+    let raw = cascade_declarations_from_ast(&code.html, &ast, width, false, true, None, None, None);
+    BaseCascadeCache {
+        resolved,
+        raw,
+        priorities,
+        vars,
+    }
+}
+
+pub(crate) fn layer_base_declarations_priorities_and_vars_from_shared_for_state(
+    code: &crate::SharedPageCode,
+    width: f64,
+    exclude_state: crate::css_ast::InteractionState,
+) -> (DeclarationsMap, LayerPriorities, LayerVars) {
+    let ast = code.combined_css_ast();
+    let mut priorities = LayerPriorities::new();
+    let mut vars = LayerVars::new();
+    let values = cascade_declarations_from_ast_with_state(
+        &code.html,
+        &ast,
+        width,
+        true,
+        true,
+        Some(&mut priorities),
+        Some(&mut vars),
+        None,
+        None,
+        None,
+        Some(exclude_state),
+    );
+    (values, priorities, vars)
+}
+
+pub(crate) fn raw_layer_declarations_from_shared_for_state(
+    code: &crate::SharedPageCode,
+    width: f64,
+    exclude_state: crate::css_ast::InteractionState,
+) -> DeclarationsMap {
+    let ast = code.combined_css_ast();
+    cascade_declarations_from_ast_with_state(
+        &code.html,
+        &ast,
+        width,
+        false,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(exclude_state),
+    )
+}
 
 pub(crate) fn raw_layer_declarations_from_shared(
     code: &crate::SharedPageCode, width: f64,
@@ -2463,8 +2750,6 @@ pub(crate) fn layer_base_declarations_priorities_and_vars(
     (values, priorities, vars)
 }
 
-/// Actual declarations on tagged nodes, without the legacy inspector's
-/// lone-child text projection, which is not a CSS cascade rule.
 pub(crate) fn direct_layer_declarations(code: &crate::SharedPageCode, width: f64) -> DeclarationsMap {
     cascade_declarations_from_ast(&code.html, &code.combined_css_ast(), width, true, false, None, None, None)
 }
@@ -2491,10 +2776,6 @@ fn is_inherited_prop(prop: &str) -> bool {
     )
 }
 
-// Size containment makes an explicitly sized ancestor independent of its
-// descendants. Intrinsic and otherwise unresolved sizes need browser layout.
-/// Exact root selector for the current parsed HTML document. It is used only
-/// for matching, never for source writes or specificity calculation.
 fn scope_node_selector(mut node: dom_query::Node<'_>) -> String {
     let mut indices = Vec::new();
     while let Some(parent) = node.parent().filter(|p| p.is_element()) {
@@ -2502,25 +2783,17 @@ fn scope_node_selector(mut node: dom_query::Node<'_>) -> String {
         indices.push(index + 1);
         node = parent;
     }
-    // dom_query's :root matches its synthetic document node rather
-    // than the browser's documentElement. Anchor to the actual HTML element.
     let mut selector = node.node_name().map(|name| name.to_string()).unwrap_or_else(|| "html".into());
     for index in indices.into_iter().rev() { selector.push_str(&format!(" > :nth-child({index})")); }
     selector
 }
 
 fn scope_candidate_selector<'a>(rule: &crate::css_ast::CssRuleEntry, selector: &'a str) -> &'a str {
-    // An explicit :scope can occur inside a negation, so replacing it with *
-    // is not a safe candidate prefilter. Match exact rooted selector below.
     if !rule.has_scopes() { return selector; }
     let candidate = selector.strip_prefix(":where(:scope) ").unwrap_or(selector);
     if candidate.contains(":scope") || candidate.contains(":root") || candidate.starts_with(['>', '+', '~']) { "*" } else { candidate }
 }
 
-/// Scope matching is rooted per complex selector arm. The implicit scope
-/// prefix is a matching constraint, not an authored specificity contribution.
-/// Explicit :scope (including inside functional pseudos) opts out of that
-/// prefix and can name its root or use ancestors outside its root.
 fn rooted_scope_selector(selector: &str, root: &str) -> String {
     let root = format!(":where({root})");
     crate::css_ast::split_top_level_commas(selector).into_iter().map(|arm| {
@@ -2532,10 +2805,6 @@ fn rooted_scope_selector(selector: &str, root: &str) -> String {
     }).collect::<Vec<_>>().join(", ")
 }
 
-/// Match every scope in its own actual root context. Nested roots and limits
-/// use the same rooted semantics as enclosed rules; an explicit :scope can
-/// name the enclosing root itself. Multiple outer roots can match; don't
-/// discard a nearer valid root just because an older ancestor is limited.
 fn scope_rank(
     scopes: &[crate::css_ast::CssScopeContext], doc: &dom_query::Document,
     index: &DomSelectorIndex<'_>, node: dom_query::Node<'_>, selector: &str,
@@ -2582,13 +2851,6 @@ fn scope_rank(
     None
 }
 
-/// Conservative source visibility for Scroll to section. Compute visibility-
-/// affecting declarations on *physical* elements, including untagged
-/// ancestors, in one rule pass. This is not a layout/geometry estimator:
-/// native callers also filter current Blink visibility evidence and the
-/// compiled runtime checks actual DOM paint/focus before every activation.
-/// Unknown visibility media/container conditions or unresolvable values
-/// are not eligible in the source-only command preflight.
 pub(crate) fn scroll_source_visible_nodes(
     code: &crate::SharedPageCode,
     doc: &dom_query::Document,
@@ -2613,13 +2875,10 @@ pub(crate) fn scroll_source_visible_nodes(
         let has_visibility = decls.iter().any(|d| !d.property.starts_with("--"));
         let has_vars = decls.iter().any(|d| d.property.starts_with("--"));
         for arm in &rule.selectors {
-            // Default authored state, not a speculative hover/active/focus state.
-            // Live CEF and the compiled event always re-check the actual state.
             if arm.has_non_base_pseudo || !arm.states.is_empty() { continue; }
             if arm.full_selector.is_empty() { continue; }
             let selector = scope_candidate_selector(rule, &arm.full_selector);
             if dom_query::Matcher::new(&selector).is_err() {
-                // Unsupported selector with visibility implications is not proof.
                 let fallback = arm.base_selector.as_str();
                 if fallback != selector && dom_query::Matcher::new(fallback).is_ok() {
                     for node in dom.select(doc, fallback).nodes() {
@@ -2641,20 +2900,19 @@ pub(crate) fn scroll_source_visible_nodes(
                     continue;
                 }
                 let map = maps.entry(node.id).or_default();
-                for decl in &decls {
+                for (didx, decl) in decls.iter().enumerate() {
                     if matches!(decl.value.trim().to_ascii_lowercase().as_str(), "revert"|"revert-layer") {
                         if decl.property.starts_with("--") { uncertain_vars.insert(node.id); }
                         else { uncertain.insert(node.id); }
                     }
-                    // Expand all to these longhands so order/priority is retained.
                     if decl.property == "all" {
                         for p in PROPS {
                             insert_cascaded_with_scope(map, p.into(), &decl.value, decl.important,
-                                false, rule.layer_rank, arm.specificity, proximity, order);
+                                false, rule.layer_rank, arm.specificity, proximity, (order, didx));
                         }
                     } else {
                         insert_cascaded_with_scope(map, decl.property.clone(), &decl.value,
-                            decl.important, false, rule.layer_rank, arm.specificity, proximity, order);
+                            decl.important, false, rule.layer_rank, arm.specificity, proximity, (order, didx));
                     }
                 }
             }
@@ -2664,7 +2922,7 @@ pub(crate) fn scroll_source_visible_nodes(
     for node in doc.select("[style]").nodes() {
         let Some(inline) = node.attr("style") else { continue; };
         let map = maps.entry(node.id).or_default();
-        for decl in crate::css_ast::parse_inline_style_declarations(&inline) {
+        for (didx, decl) in crate::css_ast::parse_inline_style_declarations(&inline).into_iter().enumerate() {
             if !relevant(&decl.property) { continue; }
             if matches!(decl.value.trim().to_ascii_lowercase().as_str(), "revert"|"revert-layer") {
                 if decl.property.starts_with("--") { uncertain_vars.insert(node.id); }
@@ -2673,17 +2931,14 @@ pub(crate) fn scroll_source_visible_nodes(
             if decl.property == "all" {
                 for p in PROPS {
                     insert_cascaded(map, p.into(), &decl.value, decl.important, true, None,
-                        (0,0,0), css.rules.len());
+                        (0,0,0), (css.rules.len(), didx));
                 }
             } else {
                 insert_cascaded(map, decl.property, &decl.value, decl.important, true, None,
-                    (0,0,0), css.rules.len());
+                    (0,0,0), (css.rules.len(), didx));
             }
         }
     }
-    // These are the ordinary CSS box-generating display values. Unknown
-    // functions/keywords are conservatively refused; contents is permitted on
-    // an ancestor, never on the actual target.
     let box_display = |v: &str| {
         let allowed = ["block","inline","run-in","flow","flow-root","flex","grid","table",
             "list-item","inline-block","inline-flex","inline-grid","inline-table","table-row-group",
@@ -2712,8 +2967,6 @@ pub(crate) fn scroll_source_visible_nodes(
             for (name, (_,val)) in map.iter().filter(|(name,_)|name.starts_with("--")) {
                 vars.insert(name.clone(),val.clone());
             }
-            // Custom properties inherit their computed value, not a raw alias
-            // that could be re-resolved against the descendant's different tokens.
             let resolved: Vec<_> = map.keys().filter(|name|name.starts_with("--"))
                 .filter_map(|name| Some((name.clone(),resolve_css_vars(vars.get(name)?, &vars))))
                 .collect();
@@ -2760,9 +3013,6 @@ pub(crate) fn scroll_source_visible_nodes(
         .filter(|node| visible(*node)).map(|node|node.id).collect()
 }
 
-/// Match a parsed rule in the same scope-root/limit semantics as the
-/// CascadeLens. The document editor uses this for structural edit guards;
-/// an empty match set is distinct from a selector that cannot be parsed.
 pub(crate) fn document_rule_matches<'a>(
     doc:&'a dom_query::Document,rule:&crate::css_ast::CssRuleEntry,selector:&str,
 )->Option<Vec<dom_query::NodeRef<'a>>>{
@@ -2777,9 +3027,6 @@ pub(crate) fn document_rule_matches<'a>(
         scope_rank(&rule.scopes,doc,&index,*node,selector).is_some()).collect())
 }
 
-/// Source-state removal uses the same scope eligibility/relative-root
-/// matcher as inspection, so an explicitly scoped state can be removed from
-/// its actual root without altering a similarly named unrelated scope.
 pub(crate) fn scoped_selector_matches_hook(
     html: &str, scopes: &[crate::css_ast::CssScopeContext], selector: &str,
     id: Uuid, wrapped_visual: bool,
@@ -2819,11 +3066,11 @@ fn container_styles(
         if decl.property == "container" {
             let (name, kind) = decl.value.split_once('/').unwrap_or((&decl.value, "normal"));
             for (prop, value) in [("container-name", name.trim()), ("container-type", kind.trim())] {
-                insert_cascaded_with_scope(entry, prop.into(), value, decl.important, inline, layer, specificity, proximity, order);
+                insert_cascaded_with_scope(entry, prop.into(), value, decl.important, inline, layer, specificity, proximity, (order, 0));
             }
         } else {
             insert_cascaded_with_scope(entry, decl.property.clone(), &decl.value, decl.important,
-                inline, layer, specificity, proximity, order);
+                inline, layer, specificity, proximity, (order, 0));
         }
     };
     for (order, rule) in css.rules.iter().enumerate() {
@@ -2890,7 +3137,6 @@ fn container_content_width(
     let percentage_base = || {
         containing.map_or(Some(viewport_width), |parent| {
             let parent_width = container_content_width(parent, styles, viewport_width)?;
-            // Absolute positioning resolves percentages against the padding box.
             if absolute {
                 let parent_style = styles.get(&parent.id);
                 Some(parent_width + horizontal_lengths(parent_style, "padding", Some(parent_width))?)
@@ -2977,7 +3223,6 @@ fn horizontal_border_width(style: Option<&CascadeMap>) -> Option<f64> {
     Some(side("border-left", "border-left-width", 3)? + side("border-right", "border-right-width", 1)?)
 }
 
-/// Content-box measurements supplied by the editor's browser, in inner-to-outer order.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct BrowserContainer {
     pub names: Vec<String>,
@@ -3036,8 +3281,6 @@ fn matches_container_queries(
             {
                 continue;
             }
-            // The nearest eligible ancestor owns the result, including when
-            // its size is unknown. Never substitute a farther ancestor or viewport.
             return container_content_width(node, styles, viewport_width);
         }
         None
@@ -3053,9 +3296,6 @@ fn cascade_declarations_from_ast(
         propagate_wrapper_styles, priorities, vars_out, measurement, None, None)
 }
 
-/// Detached Play paint uses the browser's responsive typography rather than
-/// the inspector's logical-pixel approximation. Resolve variables in the
-/// *declaring ancestor's* context, before inheriting the computed expression.
 pub(crate) fn detached_play_declarations(code: &crate::SharedPageCode, width: u32) -> DeclarationsMap {
     cascade_declarations_from_ast_with_typography(&code.html, &code.combined_css_ast(), f64::from(width),
         true, true, None, None, None, Some(width), None)
@@ -3098,16 +3338,38 @@ fn responsive_font_expression(value: &str, unit: &str, parent: Option<&str>, roo
 
 fn cascade_declarations_from_ast_with_typography(
     html: &str, css_doc: &crate::css_ast::CssDocument, viewport_width_px: f64, resolve_values: bool,
+    propagate_wrapper_styles: bool, priorities: Option<&mut LayerPriorities>,
+    vars_out: Option<&mut LayerVars>, measurement: ContainerMeasurement<'_>,
+    responsive_width: Option<u32>,
+    vector_vars_out: Option<&mut VectorPaintContexts>,
+) -> DeclarationsMap {
+    cascade_declarations_from_ast_with_state(
+        html,
+        css_doc,
+        viewport_width_px,
+        resolve_values,
+        propagate_wrapper_styles,
+        priorities,
+        vars_out,
+        measurement,
+        responsive_width,
+        vector_vars_out,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Internal cascade engine with state negation support")]
+fn cascade_declarations_from_ast_with_state(
+    html: &str, css_doc: &crate::css_ast::CssDocument, viewport_width_px: f64, resolve_values: bool,
     propagate_wrapper_styles: bool, mut priorities: Option<&mut LayerPriorities>,
     mut vars_out: Option<&mut LayerVars>, measurement: ContainerMeasurement<'_>,
     responsive_width: Option<u32>,
     vector_vars_out: Option<&mut VectorPaintContexts>,
+    exclude_state: Option<crate::css_ast::InteractionState>,
 ) -> DeclarationsMap {
     let responsive_unit = responsive_width.map(|width| format!("calc(100cqw / {width})"));
     let width = normalized_viewport_width(viewport_width_px);
     let doc = parse_layout_html_doc(html);
-    // The lens requests variable context for presentation. The document
-    // projection also supplies edit preconditions, so it keeps token identity.
     let resolve_authored_pins = vars_out.is_some() || responsive_width.is_some();
 
     let mut global_vars: CascadeMap = std::collections::BTreeMap::new();
@@ -3124,7 +3386,7 @@ fn cascade_declarations_from_ast_with_typography(
         }
         for arm in &rule.selectors {
             if arm.is_root {
-                for decl in &rule.declarations {
+                for (didx, decl) in rule.declarations.iter().enumerate() {
                     if decl.property.starts_with("--") {
                         insert_cascaded(
                             &mut global_vars,
@@ -3134,7 +3396,7 @@ fn cascade_declarations_from_ast_with_typography(
                             false,
                             rule.layer_rank,
                             arm.specificity,
-                            order,
+                            (order, didx),
                         );
                     }
                 }
@@ -3151,6 +3413,9 @@ fn cascade_declarations_from_ast_with_typography(
         if !propagate_wrapper_styles { return None; }
         let parent = node.parent()?;
         let id = node_uuid(parent)?;
+        if node.has_name("img") && parent.has_name("picture") {
+            return Some(id);
+        }
         let elem_children = parent.children().into_iter().filter(|n| n.is_element()).count();
         (elem_children == 1).then_some(id)
     };
@@ -3163,14 +3428,12 @@ fn cascade_declarations_from_ast_with_typography(
         std::collections::HashMap::new();
     let mut node_inherited: std::collections::HashMap<dom_query::NodeId, CascadeMap> =
         std::collections::HashMap::new();
-    // Only the SVG paint query needs these extra declarations. Existing
-    // HTML text/layout projection continues using its original inherited set.
     let vector_paint=vector_vars_out.is_some();
     let collect_inherited=|prop:&str|is_inherited_prop(prop)||vector_paint&&
         (prop=="all"||VECTOR_PAINT_DEFAULTS.iter().any(|(name,_)|*name==prop));
 
-    let dom_index = doc.as_ref().map(DomSelectorIndex::build);
-    let containers = doc.as_ref().zip(dom_index.as_ref())
+    let dom_index = doc.as_deref().map(DomSelectorIndex::build);
+    let containers = doc.as_deref().zip(dom_index.as_ref())
         .map(|(doc, index)| container_styles(doc, index, css_doc, width)).unwrap_or_default();
 
     for (order, rule) in css_doc.rules.iter().enumerate() {
@@ -3182,7 +3445,7 @@ fn cascade_declarations_from_ast_with_typography(
             .flatten();
         if let Some(id) = inspector_visual_id.filter(|_| !rule.has_container_query() && !rule.has_scopes()) {
             let entry = direct_map.entry(id).or_default();
-            for decl in &rule.declarations {
+            for (didx, decl) in rule.declarations.iter().enumerate() {
                 insert_cascaded(
                     entry,
                     decl.property.clone(),
@@ -3191,7 +3454,7 @@ fn cascade_declarations_from_ast_with_typography(
                     false,
                     rule.layer_rank,
                     (0, 3, 1),
-                    order,
+                    (order, didx),
                 );
             }
             continue;
@@ -3210,7 +3473,7 @@ fn cascade_declarations_from_ast_with_typography(
                 .map(|arm| arm.specificity)
                 .max()
                 .unwrap_or((0, 1, 0));
-            for decl in &rule.declarations {
+            for (didx, decl) in rule.declarations.iter().enumerate() {
                 insert_cascaded(
                     entry,
                     decl.property.clone(),
@@ -3219,7 +3482,7 @@ fn cascade_declarations_from_ast_with_typography(
                     false,
                     rule.layer_rank,
                     spec,
-                    order,
+                    (order, didx),
                 );
             }
             let has_vars = rule
@@ -3238,7 +3501,7 @@ fn cascade_declarations_from_ast_with_typography(
                     if is_model_slot(node) {
                         continue;
                     }
-                    for decl in &rule.declarations {
+                    for (didx, decl) in rule.declarations.iter().enumerate() {
                         if decl.property.starts_with("--") {
                             insert_cascaded(
                                 node_vars.entry(node.id).or_default(),
@@ -3248,7 +3511,7 @@ fn cascade_declarations_from_ast_with_typography(
                                 false,
                                 rule.layer_rank,
                                 spec,
-                                order,
+                                (order, didx),
                             );
                         } else if collect_inherited(&decl.property) {
                             insert_cascaded(
@@ -3259,7 +3522,7 @@ fn cascade_declarations_from_ast_with_typography(
                                 false,
                                 rule.layer_rank,
                                 spec,
-                                order,
+                                (order, didx),
                             );
                         }
                     }
@@ -3283,11 +3546,20 @@ fn cascade_declarations_from_ast_with_typography(
         let mut wrapper_ids: std::collections::BTreeMap<Uuid, ((u32, u32, u32), usize)> =
             std::collections::BTreeMap::new();
         for arm in &rule.selectors {
-            if arm.full_selector.is_empty() || arm.has_non_base_pseudo {
+            if arm.full_selector.is_empty()
+                || arm.has_non_base_pseudo
+                || exclude_state.is_some_and(|st| arm.negated_states.contains(&st))
+            {
                 continue;
             }
             let spec = arm.specificity;
-            let matches = dom_index.select(doc, scope_candidate_selector(rule, &arm.full_selector));
+            let raw_sel = if arm.negated_states.is_empty() && arm.base_selector == arm.full_selector
+            {
+                arm.full_selector.as_str()
+            } else {
+                arm.base_selector.as_str()
+            };
+            let matches = dom_index.select(doc, scope_candidate_selector(rule, raw_sel));
             for node in matches.nodes() {
                 if is_model_slot(node) || !matches_container_queries(rule, *node, &containers, width, measurement) {
                     continue;
@@ -3295,7 +3567,7 @@ fn cascade_declarations_from_ast_with_typography(
                 let Some(proximity) = scope_rank(&rule.scopes, doc, dom_index, *node, &arm.full_selector) else { continue; };
                 if has_vars {
                     let vars_entry = node_vars.entry(node.id).or_default();
-                    for decl in &rule.declarations {
+                    for (didx, decl) in rule.declarations.iter().enumerate() {
                         if decl.property.starts_with("--") {
                             insert_cascaded_with_scope(
                                 vars_entry,
@@ -3306,14 +3578,14 @@ fn cascade_declarations_from_ast_with_typography(
                                 rule.layer_rank,
                                 spec,
                                 proximity,
-                                order,
+                                (order, didx),
                             );
                         }
                     }
                 }
                 if has_inherited {
                     let inh_entry = node_inherited.entry(node.id).or_default();
-                    for decl in &rule.declarations {
+                    for (didx, decl) in rule.declarations.iter().enumerate() {
                         if collect_inherited(&decl.property) {
                             insert_cascaded_with_scope(
                                 inh_entry,
@@ -3324,7 +3596,7 @@ fn cascade_declarations_from_ast_with_typography(
                                 rule.layer_rank,
                                 spec,
                                 proximity,
-                                order,
+                                (order, didx),
                             );
                         }
                     }
@@ -3344,7 +3616,7 @@ fn cascade_declarations_from_ast_with_typography(
         }
         for (id, (spec, proximity)) in matched_ids {
             let entry = direct_map.entry(id).or_default();
-            for decl in &rule.declarations {
+            for (didx, decl) in rule.declarations.iter().enumerate() {
                 insert_cascaded_with_scope(
                     entry,
                     decl.property.clone(),
@@ -3354,13 +3626,13 @@ fn cascade_declarations_from_ast_with_typography(
                     rule.layer_rank,
                     spec,
                     proximity,
-                    order,
+                    (order, didx),
                 );
             }
         }
         for (id, (spec, proximity)) in wrapper_ids {
             let entry = wrapper_map.entry(id).or_default();
-            for decl in &rule.declarations {
+            for (didx, decl) in rule.declarations.iter().enumerate() {
                 if is_wrapper_propagated_property(&decl.property) {
                     insert_cascaded_with_scope(
                         entry,
@@ -3371,7 +3643,7 @@ fn cascade_declarations_from_ast_with_typography(
                         rule.layer_rank,
                         spec,
                         proximity,
-                        order,
+                        (order, didx),
                     );
                 }
             }
@@ -3390,7 +3662,7 @@ fn cascade_declarations_from_ast_with_typography(
                 continue;
             };
             let parsed = crate::css_ast::parse_inline_style_declarations(&inline);
-            for decl in &parsed {
+            for (didx, decl) in parsed.iter().enumerate() {
                 if decl.property.starts_with("--") {
                     let vars_entry = node_vars.entry(node.id).or_default();
                     insert_cascaded(
@@ -3401,7 +3673,7 @@ fn cascade_declarations_from_ast_with_typography(
                         true,
                         None,
                         (0, 0, 0),
-                        inline_order,
+                        (inline_order, didx),
                     );
                 } else if collect_inherited(&decl.property) {
                     let inh_entry = node_inherited.entry(node.id).or_default();
@@ -3413,13 +3685,13 @@ fn cascade_declarations_from_ast_with_typography(
                         true,
                         None,
                         (0, 0, 0),
-                        inline_order,
+                        (inline_order, didx),
                     );
                 }
             }
             if let Some(id) = node_uuid(*node) {
                 let entry = direct_map.entry(id).or_default();
-                for decl in &parsed {
+                for (didx, decl) in parsed.iter().enumerate() {
                     insert_cascaded(
                         entry,
                         decl.property.clone(),
@@ -3428,12 +3700,12 @@ fn cascade_declarations_from_ast_with_typography(
                         true,
                         None,
                         (0, 0, 0),
-                        inline_order,
+                        (inline_order, didx),
                     );
                 }
             } else if let Some(parent_id) = wrapper_parent_uuid(*node) {
                 let entry = wrapper_map.entry(parent_id).or_default();
-                for decl in &parsed {
+                for (didx, decl) in parsed.iter().enumerate() {
                     if is_wrapper_propagated_property(&decl.property) {
                         insert_cascaded(
                             entry,
@@ -3443,7 +3715,7 @@ fn cascade_declarations_from_ast_with_typography(
                             true,
                             None,
                             (0, 0, 0),
-                            inline_order,
+                            (inline_order, didx),
                         );
                     }
                 }
@@ -3459,10 +3731,6 @@ fn cascade_declarations_from_ast_with_typography(
         }
     }
 
-    // Resolve the actual SVG paint node's inherited cascade, without adding
-    // synthetic DOM hooks (which would change selector matching). Presentation
-    // attributes are lower priority than CSS on the same node, but override
-    // inherited declarations. Values are resolved in their declaring context.
     if let Some(out)=vector_vars_out && let Some(doc)=&doc {
         for (&id,&owner_node) in &id_to_node {
             let Some(owner)=doc.tree.get(&owner_node)else{continue;};
@@ -3476,7 +3744,13 @@ fn cascade_declarations_from_ast_with_typography(
             let mut color="black".to_owned();
             for node_id in chain.into_iter().rev(){
                 if let Some(vars)=node_vars.get(&node_id){
-                    for (key,(_,value)) in vars{context.insert(key.clone(),value.clone());}
+                    for (key,(_,value)) in vars{
+                        match value.trim().to_ascii_lowercase().as_str() {
+                            "inherit" | "unset" => {}
+                            "initial" => { context.remove(key); }
+                            _ => { context.insert(key.clone(),value.clone()); }
+                        }
+                    }
                     let resolved=vars.keys().filter_map(|key|Some((key.clone(),resolve_css_vars(context.get(key)?,&context)))).collect::<Vec<_>>();
                     context.extend(resolved);
                 }
@@ -3506,8 +3780,6 @@ fn cascade_declarations_from_ast_with_typography(
             for binding in bindings.values_mut(){if binding.resolved.eq_ignore_ascii_case("currentcolor"){binding.resolved=color.clone();}}
             out.insert(id,VectorPaintContext{managed_align:path.has_attr("data-d-stroke-align"),vars:context,bindings});
         }
-        // This dedicated paint query has its complete requested result.
-        // Avoid rebuilding the unrelated per-layer declaration map again.
         return DeclarationsMap::new();
     }
     for direct in direct_map.values_mut() {
@@ -3565,7 +3837,15 @@ fn cascade_declarations_from_ast_with_typography(
             for node_id in chain.into_iter().rev() {
                 if let Some(vars) = node_vars.get(&node_id) {
                     for (prop, (_, value)) in vars {
-                        local_vars.insert(prop.clone(), value.clone());
+                        match value.trim().to_ascii_lowercase().as_str() {
+                            "inherit" | "unset" => {}
+                            "initial" => {
+                                local_vars.remove(prop);
+                            }
+                            _ => {
+                                local_vars.insert(prop.clone(), value.clone());
+                            }
+                        }
                     }
                     if resolve_values {
                         let resolved_vars = vars.keys().filter_map(|prop| {
@@ -3675,9 +3955,6 @@ fn cascade_declarations_from_ast_with_typography(
             }
         }
         for val in merged.values_mut() {
-            // A direct pin is part of editable source identity, even when
-            // the generated stylesheet also defines its current RGB value.
-            // Browser inspection provides resolved paint separately.
             if has_css_var_function(val) && parse_colour_var(val).is_none_or(|pin| {
                 resolve_authored_pins && local_vars.contains_key(&format!("--colour-{pin}"))
             }) {
@@ -3692,23 +3969,343 @@ fn cascade_declarations_from_ast_with_typography(
     map
 }
 
-fn parse_css_border_shorthand(raw: &str, style: &mut crate::ElementStyle) {
-    if raw.eq_ignore_ascii_case("none") || raw == "0" {
-        style.stroke.color = None;
-        style.stroke.width = 0.0;
-        style.references.stroke = None;
-    } else {
-        for token in split_css_tokens(raw) {
-            if let Some(w) = parse_css_length_px(token, 16.0).filter(|w| *w >= 0.0) {
-                style.stroke.width = w;
-            } else if let Some(id) = parse_colour_var(token) {
-                style.references.stroke = Some(id);
-            } else if let Some(color) = parse_css_color(token) {
-                style.stroke.color = color;
-                style.references.stroke = None;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedBorderSide {
+    pub width: Option<f64>,
+    pub style: Option<String>,
+    pub color: Option<Option<String>>,
+    pub color_var: Option<Uuid>,
+    pub explicitly_cleared: bool,
+}
+
+impl ResolvedBorderSide {
+    pub fn is_active(&self) -> bool {
+        if self.explicitly_cleared && self.width.unwrap_or(0.0) <= 0.0 {
+            return false;
+        }
+        if self
+            .style
+            .as_deref()
+            .is_some_and(|s| matches!(s, "none" | "hidden"))
+        {
+            return false;
+        }
+        if self.width.is_some_and(|w| w <= 0.0) {
+            return false;
+        }
+        self.width.is_some()
+            || self.style.is_some()
+            || self.color.is_some()
+            || self.color_var.is_some()
+    }
+}
+
+pub(crate) fn is_css_border_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none"
+            | "hidden"
+            | "solid"
+            | "dashed"
+            | "dotted"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+
+pub(crate) fn parse_css_border_width_token(token: &str) -> Option<f64> {
+    let clean = strip_important(token).trim();
+    match clean.to_ascii_lowercase().as_str() {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        _ => parse_css_length_px(clean, 16.0).filter(|w| *w >= 0.0),
+    }
+}
+
+pub(crate) fn expand_box_four_values<'a>(raw: &'a str) -> Option<[&'a str; 4]> {
+    let tokens = split_css_tokens(strip_important(raw).trim());
+    match tokens.as_slice() {
+        [a] => Some([*a, *a, *a, *a]),
+        [tb, lr] => Some([*tb, *lr, *tb, *lr]),
+        [t, lr, b] => Some([*t, *lr, *b, *lr]),
+        [t, r, b, l, ..] => Some([*t, *r, *b, *l]),
+        [] => None,
+    }
+}
+
+fn parse_css_border_shorthand_value(raw: &str) -> ResolvedBorderSide {
+    let trimmed = strip_important(raw).trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+        return ResolvedBorderSide {
+            width: Some(0.0),
+            style: Some("none".into()),
+            color: Some(None),
+            color_var: None,
+            explicitly_cleared: true,
+        };
+    }
+    let mut parsed = ResolvedBorderSide::default();
+    for token in split_css_tokens(trimmed) {
+        let lower = token.to_ascii_lowercase();
+        if is_css_border_style_keyword(&lower) {
+            parsed.explicitly_cleared = matches!(lower.as_str(), "none" | "hidden");
+            parsed.style = Some(lower);
+        } else if let Some(w) = parse_css_border_width_token(token) {
+            parsed.width = Some(w);
+        } else if let Some(id) = parse_colour_var(token) {
+            parsed.color_var = Some(id);
+            parsed.color = None;
+        } else if let Some(color) = parse_css_color(token) {
+            parsed.color = Some(color);
+            parsed.color_var = None;
+        }
+    }
+    if parsed.width == Some(0.0) {
+        parsed.explicitly_cleared = true;
+    }
+    parsed
+}
+
+const BORDER_STYLE_KEYS: [&str; 16] = [
+    "border",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-width",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-style",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "border-color",
+];
+
+const BORDER_COLOR_SIDE_KEYS: [&str; 4] = [
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+];
+
+fn border_key_specificity_rank(key: &str) -> u8 {
+    match key {
+        "border" => 0,
+        "border-top" | "border-right" | "border-bottom" | "border-left" => 1,
+        "border-width" | "border-style" | "border-color" => 2,
+        _ => 3,
+    }
+}
+
+fn has_mixed_shorthand_and_longhand(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if decls.contains_key("background")
+        && (decls.contains_key("background-color") || decls.contains_key("background-image"))
+    {
+        return true;
+    }
+    let mut border_keys = 0usize;
+    let mut has_shorthand = false;
+    for key in BORDER_STYLE_KEYS.into_iter().chain(BORDER_COLOR_SIDE_KEYS) {
+        if decls.contains_key(key) {
+            border_keys += 1;
+            if border_key_specificity_rank(key) <= 1 {
+                has_shorthand = true;
+            }
+            if border_keys >= 2 && has_shorthand {
+                return true;
             }
         }
     }
+    false
+}
+
+fn apply_border_key_to_sides(sides: &mut [ResolvedBorderSide; 4], key: &str, raw: &str) {
+    match key {
+        "border" => {
+            let base = parse_css_border_shorthand_value(raw);
+            *sides = [base.clone(), base.clone(), base.clone(), base];
+        }
+        "border-top" => sides[0] = parse_css_border_shorthand_value(raw),
+        "border-right" => sides[1] = parse_css_border_shorthand_value(raw),
+        "border-bottom" => sides[2] = parse_css_border_shorthand_value(raw),
+        "border-left" => sides[3] = parse_css_border_shorthand_value(raw),
+        "border-width" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    if let Some(w) = parse_css_border_width_token(tok) {
+                        sides[idx].width = Some(w);
+                        if w > 0.0 {
+                            sides[idx].explicitly_cleared = false;
+                        } else {
+                            sides[idx].explicitly_cleared = true;
+                        }
+                    }
+                }
+            }
+        }
+        "border-style" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    let lower = tok.trim().to_ascii_lowercase();
+                    if is_css_border_style_keyword(&lower) {
+                        sides[idx].explicitly_cleared = matches!(lower.as_str(), "none" | "hidden");
+                        sides[idx].style = Some(lower);
+                    }
+                }
+            }
+        }
+        "border-color" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    if let Some(id) = parse_colour_var(tok) {
+                        sides[idx].color_var = Some(id);
+                        sides[idx].color = None;
+                    } else if let Some(color) = parse_css_color(tok) {
+                        sides[idx].color = Some(color);
+                        sides[idx].color_var = None;
+                    }
+                }
+            }
+        }
+        _ => {
+            for (idx, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+                if key == format!("border-{side}-width") {
+                    if let Some(first) = split_css_tokens(strip_important(raw).trim())
+                        .into_iter()
+                        .next()
+                        && let Some(w) = parse_css_border_width_token(first)
+                    {
+                        sides[idx].width = Some(w);
+                        sides[idx].explicitly_cleared = w <= 0.0;
+                    }
+                    return;
+                }
+                if key == format!("border-{side}-style") {
+                    if let Some(first) = split_css_tokens(strip_important(raw).trim())
+                        .into_iter()
+                        .next()
+                    {
+                        let lower = first.to_ascii_lowercase();
+                        if is_css_border_style_keyword(&lower) {
+                            sides[idx].explicitly_cleared =
+                                matches!(lower.as_str(), "none" | "hidden");
+                            sides[idx].style = Some(lower);
+                        }
+                    }
+                    return;
+                }
+                if key == format!("border-{side}-color") {
+                    let trimmed = strip_important(raw).trim();
+                    if let Some(id) = parse_colour_var(trimmed) {
+                        sides[idx].color_var = Some(id);
+                        sides[idx].color = None;
+                    } else if let Some(color) = parse_css_color(trimmed) {
+                        sides[idx].color = Some(color);
+                        sides[idx].color_var = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_border_sides_with_priorities(
+    decls: &std::collections::BTreeMap<String, String>,
+    priorities: Option<&std::collections::BTreeMap<String, CascadePriority>>,
+) -> [ResolvedBorderSide; 4] {
+    let mut keys: Vec<&str> = BORDER_STYLE_KEYS
+        .into_iter()
+        .chain(BORDER_COLOR_SIDE_KEYS)
+        .filter(|key| decls.contains_key(*key))
+        .collect();
+    if let Some(prios) = priorities {
+        keys.sort_by_key(|key| (prios.get(*key).copied(), border_key_specificity_rank(key)));
+    } else {
+        keys.sort_by_key(|key| border_key_specificity_rank(key));
+    }
+    let mut sides: [ResolvedBorderSide; 4] = Default::default();
+    for key in keys {
+        if let Some(raw) = decls.get(key) {
+            apply_border_key_to_sides(&mut sides, key, raw);
+        }
+    }
+    sides
+}
+
+pub fn resolve_border_sides_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> [ResolvedBorderSide; 4] {
+    resolve_border_sides_with_priorities(decls, None)
+}
+
+pub fn resolve_border_sides_from_cascade(
+    lens: &crate::CascadeLens<'_>,
+    id: Uuid,
+) -> [ResolvedBorderSide; 4] {
+    let (decls, priorities) = lens.declarations_with_priorities(id);
+    let mut map = std::collections::BTreeMap::new();
+    for key in BORDER_STYLE_KEYS.into_iter().chain(BORDER_COLOR_SIDE_KEYS) {
+        if let Some(decl) = decls.get(key) {
+            let value = if decl.raw_value.trim().starts_with("var(--colour-") {
+                decl.raw_value.clone()
+            } else {
+                decl.resolved_value.clone()
+            };
+            map.insert(key.to_owned(), value);
+        }
+    }
+    resolve_border_sides_with_priorities(&map, Some(&priorities))
+}
+
+pub fn classify_border_line_style(
+    sides: &[ResolvedBorderSide; 4],
+) -> Option<crate::BoxBorderLineStyle> {
+    let active_styles: Vec<&str> = sides
+        .iter()
+        .filter(|s| s.is_active())
+        .filter_map(|s| s.style.as_deref())
+        .collect();
+    let &first = active_styles.first()?;
+    if active_styles.iter().all(|s| *s == first) {
+        Some(
+            crate::StrokeStyle::parse(first)
+                .map(crate::BoxBorderLineStyle::Uniform)
+                .unwrap_or_else(|| crate::BoxBorderLineStyle::Authored(first.to_owned())),
+        )
+    } else {
+        Some(crate::BoxBorderLineStyle::Mixed)
+    }
+}
+
+pub fn classify_border_line_style_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::BoxBorderLineStyle> {
+    let sides = resolve_border_sides_from_decls(decls);
+    classify_border_line_style(&sides)
+}
+
+pub fn classify_border_sides_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::StrokeSides> {
+    let sides = resolve_border_sides_from_decls(decls);
+    let measured = crate::StrokeSides {
+        top: sides[0].is_active(),
+        right: sides[1].is_active(),
+        bottom: sides[2].is_active(),
+        left: sides[3].is_active(),
+    };
+    measured.any().then_some(measured)
 }
 
 pub(crate) fn parse_colour_var(raw: &str) -> Option<Uuid> {
@@ -3726,6 +4323,16 @@ pub(crate) fn apply_css_style_changes(
     style: &mut crate::ElementStyle,
     rect: Option<crate::Rect>,
 ) {
+    apply_css_style_changes_with_priorities(old_decls, new_decls, None, style, rect);
+}
+
+pub(crate) fn apply_css_style_changes_with_priorities(
+    old_decls: Option<&std::collections::BTreeMap<String, String>>,
+    new_decls: &std::collections::BTreeMap<String, String>,
+    priorities: Option<&std::collections::BTreeMap<String, CascadePriority>>,
+    style: &mut crate::ElementStyle,
+    rect: Option<crate::Rect>,
+) {
     let changed = |key: &str| -> Option<&str> {
         let next = new_decls.get(key)?;
         if old_decls.and_then(|m| m.get(key)) == Some(next) {
@@ -3734,26 +4341,152 @@ pub(crate) fn apply_css_style_changes(
             Some(next.as_str())
         }
     };
-    if let Some(grad) = changed("background-image")
-        .or_else(|| changed("background"))
+    let clip_raw = changed("background-clip").or_else(|| changed("-webkit-background-clip"));
+    let clip_layers: Vec<String> = clip_raw
+        .map(|v| {
+            crate::css_ast::split_top_level_commas(v)
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_any_text_clip = clip_layers.iter().any(|c| c == "text");
+    let all_text_clip = !clip_layers.is_empty() && clip_layers.iter().all(|c| c == "text");
+    let bg_color_source = || -> Option<(&str, bool)> {
+        let bc = changed("background-color");
+        let bg = changed("background");
+        match (bc, bg) {
+            (Some(c), Some(s)) => {
+                let bg_wins = priorities.is_some_and(|p| {
+                    matches!(
+                        (p.get("background"), p.get("background-color")),
+                        (Some(sp), Some(cp)) if sp > cp
+                    )
+                });
+                if bg_wins { Some((s, true)) } else { Some((c, false)) }
+            }
+            (Some(c), None) => Some((c, false)),
+            (None, Some(s)) => Some((s, true)),
+            (None, None) => None,
+        }
+    };
+    let bg_img_raw = {
+        let bi = changed("background-image");
+        let bg = changed("background");
+        match (bi, bg) {
+            (Some(i), Some(s)) => {
+                let bg_wins = priorities.is_some_and(|p| {
+                    matches!(
+                        (p.get("background"), p.get("background-image")),
+                        (Some(sp), Some(ip)) if sp > ip
+                    )
+                });
+                if bg_wins { Some(s) } else { Some(i) }
+            }
+            (Some(i), None) => Some(i),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    };
+    let is_transparent_placeholder = |layer: &str| {
+        let compact: String = layer.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.eq_ignore_ascii_case("linear-gradient(transparent,transparent)") {
+            return true;
+        }
+        crate::elements::CssGradient::parse(layer).is_some_and(|g| {
+            !g.stops.is_empty()
+                && g.stops.iter().all(|s| {
+                    let c = s.color.trim();
+                    c.eq_ignore_ascii_case("transparent")
+                        || (c.starts_with('#') && c.len() == 9 && c.ends_with("00"))
+                        || c.eq_ignore_ascii_case("rgba(0,0,0,0)")
+                        || c.eq_ignore_ascii_case("rgba(0, 0, 0, 0)")
+                })
+        })
+    };
+    if has_any_text_clip && let Some(raw_img) = bg_img_raw {
+        let img_layers = crate::css_ast::split_top_level_commas(raw_img);
+        let mut text_grad: Option<String> = None;
+        let mut box_grad: Option<String> = None;
+        for (i, layer) in img_layers.iter().enumerate() {
+            let clip_for_layer = clip_layers
+                .get(i % clip_layers.len())
+                .map(String::as_str)
+                .unwrap_or("border-box");
+            if clip_for_layer == "text" {
+                if text_grad.is_none() {
+                    text_grad = extract_background_gradient(layer);
+                }
+            } else if box_grad.is_none() && !is_transparent_placeholder(layer) {
+                box_grad = extract_background_gradient(layer);
+            }
+        }
+        if let Some(grad) = text_grad {
+            style.text_style.color = grad;
+            style.references.text_colour = None;
+            if all_text_clip {
+                style.fill = None;
+                style.references.fill = None;
+            } else if let Some(bg) = box_grad {
+                style.fill = Some(bg);
+                style.references.fill = None;
+            } else if let Some((raw, is_shorthand)) = bg_color_source() {
+                if let Some(id) = parse_colour_var(raw) {
+                    style.references.fill = Some(id);
+                } else if let Some(parsed) = if is_shorthand {
+                    extract_background_shorthand_color(raw).or_else(|| extract_background_color(raw))
+                } else {
+                    extract_background_color(raw)
+                } {
+                    style.fill = parsed;
+                    style.references.fill = None;
+                }
+            }
+        }
+    } else if let Some(grad) = bg_img_raw
+        .filter(|raw| {
+            !crate::elements::is_css_dot_pattern(raw)
+                && crate::css_ast::split_top_level_commas(raw).len() <= 1
+        })
         .and_then(extract_background_gradient)
     {
         style.fill = Some(grad);
         style.references.fill = None;
-    } else if let Some(raw) = changed("background-color").or_else(|| changed("background")) {
+    } else if let Some((raw, is_shorthand)) = bg_color_source() {
         if let Some(id) = parse_colour_var(raw) {
             style.references.fill = Some(id);
-        } else if let Some(parsed) = extract_background_color(raw) {
+        } else if let Some(parsed) = if is_shorthand {
+            extract_background_shorthand_color(raw).or_else(|| extract_background_color(raw))
+        } else {
+            extract_background_color(raw)
+        } {
             style.fill = parsed;
             style.references.fill = None;
         }
     }
     if let Some(raw) = changed("color") {
-        if let Some(id) = parse_colour_var(raw) {
-            style.references.text_colour = Some(id);
-        } else if let Some(Some(hex)) = parse_css_color(raw) {
-            style.text_style.color = hex;
-            style.references.text_colour = None;
+        let is_transparent_color = |val: &str| {
+            let t = strip_important(val).trim();
+            t.eq_ignore_ascii_case("transparent")
+                || crate::Rgba::parse(t).is_some_and(|c| c.a <= 0.001)
+                || parse_css_color(t)
+                    .flatten()
+                    .and_then(|hex| crate::Rgba::parse(&hex))
+                    .is_some_and(|c| c.a <= 0.001)
+        };
+        let webkit_fill_transparent = new_decls
+            .get("-webkit-text-fill-color")
+            .is_some_and(|v| is_transparent_color(v));
+        let keep_gradient_text = has_any_text_clip
+            && style.text_style.color.to_ascii_lowercase().contains("gradient(")
+            && (is_transparent_color(raw) || webkit_fill_transparent);
+        if !keep_gradient_text {
+            if let Some(id) = parse_colour_var(raw) {
+                style.references.text_colour = Some(id);
+            } else if let Some(Some(hex)) = parse_css_color(raw) {
+                style.text_style.color = hex;
+                style.references.text_colour = None;
+            }
         }
     }
     if let Some(raw) = changed("opacity") {
@@ -3794,36 +4527,48 @@ pub(crate) fn apply_css_style_changes(
     {
         style.radius = r;
     }
-    if let Some(raw) = changed("border") {
-        parse_css_border_shorthand(raw, style);
-    } else {
-        for side in ["border-top", "border-right", "border-bottom", "border-left"] {
-            if let Some(raw) = changed(side) {
-                parse_css_border_shorthand(raw, style);
-            }
-        }
-    }
-    if let Some(raw) = changed("border-width")
-        .or_else(|| changed("border-top-width"))
-        .or_else(|| changed("border-right-width"))
-        .or_else(|| changed("border-bottom-width"))
-        .or_else(|| changed("border-left-width"))
-        && let Some(first) = split_css_tokens(raw).into_iter().next()
-        && let Some(w) = parse_css_length_px(first, 16.0).filter(|w| *w >= 0.0)
-    {
-        style.stroke.width = w;
-    }
-    if let Some(raw) = changed("border-color")
-        .or_else(|| changed("border-top-color"))
-        .or_else(|| changed("border-right-color"))
-        .or_else(|| changed("border-bottom-color"))
-        .or_else(|| changed("border-left-color"))
-    {
-        if let Some(id) = parse_colour_var(raw) {
-            style.references.stroke = Some(id);
-        } else if let Some(color) = parse_css_color(raw) {
-            style.stroke.color = color;
+    let border_changed = BORDER_STYLE_KEYS
+        .into_iter()
+        .chain(BORDER_COLOR_SIDE_KEYS)
+        .any(|key| changed(key).is_some());
+    if border_changed {
+        let sides = resolve_border_sides_with_priorities(new_decls, priorities);
+        let active: [bool; 4] = [
+            sides[0].is_active(),
+            sides[1].is_active(),
+            sides[2].is_active(),
+            sides[3].is_active(),
+        ];
+        if !active.iter().any(|&a| a) {
+            style.stroke.width = 0.0;
+            style.stroke.color = None;
             style.references.stroke = None;
+            style.stroke.sides = crate::StrokeSides::all();
+        } else {
+            style.stroke.sides = crate::StrokeSides {
+                top: active[0],
+                right: active[1],
+                bottom: active[2],
+                left: active[3],
+            };
+            if let Some(first) = sides.iter().enumerate().find_map(|(i, s)| active[i].then_some(s)) {
+                if let Some(w) = first.width {
+                    style.stroke.width = w;
+                }
+                if let Some(id) = first.color_var {
+                    style.references.stroke = Some(id);
+                } else if let Some(color) = &first.color {
+                    style.stroke.color = color.clone();
+                    style.references.stroke = None;
+                }
+                if let Some(st) = first
+                    .style
+                    .as_deref()
+                    .and_then(crate::StrokeStyle::parse)
+                {
+                    style.stroke.style = st;
+                }
+            }
         }
     }
     if let Some(raw) = changed("padding") {
@@ -3863,28 +4608,80 @@ pub(crate) fn apply_css_style_changes(
             style.padding = Some(p);
         }
     }
-    for (prop, side) in [
-        ("padding-top", 0usize),
-        ("padding-right", 1),
-        ("padding-bottom", 2),
-        ("padding-left", 3),
-    ] {
-        if let Some(raw) = changed(prop)
-            && let Some(v) = parse_css_length_px(raw, 16.0)
-        {
-            let v = v.clamp(0.0, crate::limits::MAX_LAYOUT_SPACING);
-            let pad = style.padding.get_or_insert(crate::ElementPadding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            });
-            match side {
-                0 => pad.top = v,
-                1 => pad.right = v,
-                2 => pad.bottom = v,
-                _ => pad.left = v,
+    {
+        let mut side_vals: [Option<(f64, Option<CascadePriority>)>; 4] = [None; 4];
+        if let Some(p) = style.padding {
+            let base_prio = priorities.and_then(|pr| pr.get("padding").copied());
+            side_vals[0] = Some((p.top, base_prio));
+            side_vals[1] = Some((p.right, base_prio));
+            side_vals[2] = Some((p.bottom, base_prio));
+            side_vals[3] = Some((p.left, base_prio));
+        }
+        let mut record_side = |side: usize, val: f64, prop_key: &str| {
+            let prio = priorities.and_then(|p| p.get(prop_key).copied());
+            let replace = match (side_vals[side], prio) {
+                (None, _) => true,
+                (Some((_, Some(prev))), Some(next)) => next >= prev,
+                (Some((_, None)), _) => true,
+                (Some((_, Some(_))), None) => true,
+            };
+            if replace {
+                side_vals[side] = Some((val.clamp(0.0, crate::limits::MAX_LAYOUT_SPACING), prio));
             }
+        };
+        let is_rtl = new_decls
+            .get("direction")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("rtl"));
+        if let Some(raw) = changed("padding-block") {
+            let vals: Vec<f64> = split_css_tokens(raw)
+                .into_iter()
+                .filter_map(|t| parse_css_length_px(t, 16.0))
+                .collect();
+            if let Some(&first) = vals.first() {
+                let second = vals.get(1).copied().unwrap_or(first);
+                record_side(0, first, "padding-block");
+                record_side(2, second, "padding-block");
+            }
+        }
+        if let Some(raw) = changed("padding-inline") {
+            let vals: Vec<f64> = split_css_tokens(raw)
+                .into_iter()
+                .filter_map(|t| parse_css_length_px(t, 16.0))
+                .collect();
+            if let Some(&first) = vals.first() {
+                let second = vals.get(1).copied().unwrap_or(first);
+                if is_rtl {
+                    record_side(1, first, "padding-inline");
+                    record_side(3, second, "padding-inline");
+                } else {
+                    record_side(3, first, "padding-inline");
+                    record_side(1, second, "padding-inline");
+                }
+            }
+        }
+        for (prop, side) in [
+            ("padding-block-start", 0usize),
+            ("padding-block-end", 2),
+            ("padding-inline-start", if is_rtl { 1 } else { 3 }),
+            ("padding-inline-end", if is_rtl { 3 } else { 1 }),
+            ("padding-top", 0),
+            ("padding-right", 1),
+            ("padding-bottom", 2),
+            ("padding-left", 3),
+        ] {
+            if let Some(raw) = changed(prop)
+                && let Some(v) = parse_css_length_px(raw, 16.0)
+            {
+                record_side(side, v, prop);
+            }
+        }
+        if side_vals.iter().any(Option::is_some) {
+            style.padding = Some(crate::ElementPadding {
+                top: side_vals[0].map_or(0.0, |(v, _)| v),
+                right: side_vals[1].map_or(0.0, |(v, _)| v),
+                bottom: side_vals[2].map_or(0.0, |(v, _)| v),
+                left: side_vals[3].map_or(0.0, |(v, _)| v),
+            });
         }
     }
     let parse_limit = |raw: &str, is_min: bool| -> Option<Option<f64>> {
@@ -3932,7 +4729,6 @@ pub(crate) fn apply_css_style_changes(
         style.sizing = next_sizing;
     }
     if let Some(raw) = changed("font") {
-        // Parse shorthand `font: [italic] [weight] <size>[/<line-height>] <family...>`
         let tokens: Vec<&str> = raw.split_whitespace().collect();
         for (i, token) in tokens.iter().enumerate() {
             if token.eq_ignore_ascii_case("italic") || token.eq_ignore_ascii_case("oblique") {
@@ -4165,6 +4961,14 @@ pub(crate) fn apply_css_style_changes(
             style.blend_mode = *mode;
         }
     }
+    if let Some(raw) = changed("overflow")
+        && let Some(first) = split_css_tokens(strip_important(raw).trim())
+            .into_iter()
+            .next()
+        && let Some(overflow) = crate::elements::Overflow::parse(first)
+    {
+        style.overflow = overflow;
+    }
 
     let mut had_box_shadow = false;
     if let Some(raw) = changed("box-shadow") {
@@ -4273,9 +5077,6 @@ fn extract_css_blur_px(raw: &str, lower: &str) -> Option<f64> {
     None
 }
 
-/// Remove only `blur(...)` function calls from a CSS `filter` or `backdrop-filter`
-/// value, preserving unrelated filters (e.g. `brightness(...)`, `drop-shadow(...)`).
-/// Returns `"none"` if no filter functions remain.
 pub fn strip_css_blur_function(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -4313,8 +5114,6 @@ pub fn strip_css_blur_function(raw: &str) -> String {
     }
 }
 
-/// Read the raw authored CSS declaration value for `property` (e.g. `"filter"`,
-/// `"backdrop-filter"`, `"border-radius"`) on `id` at `viewport_width_px`.
 pub fn resolve_element_css_property_for_width(
     html: &str,
     css: &str,
@@ -4329,7 +5128,6 @@ pub fn resolve_element_css_property_for_width(
         .cloned()
 }
 
-/// [`SharedPageCode`]-cached variant of [`resolve_element_css_property_for_width`].
 pub fn resolve_element_css_property_from_shared_code_for_width(
     code: &crate::SharedPageCode,
     id: Uuid,
@@ -4343,10 +5141,15 @@ pub fn resolve_element_css_property_from_shared_code_for_width(
         .cloned()
 }
 
-/// A logical group can have a real box in the authored DOM. Only a
-/// resolved, explicit boxless display value makes its hook a placeholder
-/// for document placement at this layout width.
 pub fn document_hook_declares_no_box(code: &crate::SharedPageCode, id: Uuid, width: f64) -> bool {
+    if code.logical_groups().contains_key(&id)
+        && code
+            .layer_index()
+            .ok()
+            .is_some_and(|idx| idx.get(id).is_some_and(|entry| entry.virtual_group))
+    {
+        return true;
+    }
     resolve_element_css_property_from_shared_code_for_width(code, id, "display", width)
         .is_some_and(|display| {
             let display = strip_important(&display).trim();
@@ -4497,9 +5300,6 @@ fn apply_css_layout_changes(
     }
 }
 
-/// Overlay resolved HTML/CSS declarations for `id` onto `base` so Properties
-/// always reflects authored styles (class rules, inline styles, CSS variables,
-/// shadows, font modifiers, backgrounds) even on already-saved projects.
 pub fn resolve_element_style_from_code(
     html: &str,
     css: &str,
@@ -4509,8 +5309,6 @@ pub fn resolve_element_style_from_code(
     resolve_element_style_from_code_for_width(html, css, id, base, DEFAULT_VIEWPORT_WIDTH_PX)
 }
 
-/// Width-aware variant of [`resolve_element_style_from_code`] that evaluates
-/// `@media (min-width / max-width)` queries against `viewport_width_px`.
 pub fn resolve_element_style_from_code_for_width(
     html: &str,
     css: &str,
@@ -4521,12 +5319,18 @@ pub fn resolve_element_style_from_code_for_width(
     let mut style = base.clone();
     let decls = declarations_by_id_cached_for_width(html, css, viewport_width_px);
     if let Some(map) = decls.get(&id) {
-        apply_css_style_changes(None, map, &mut style, None);
+        if has_mixed_shorthand_and_longhand(map) {
+            let (_, mut prios, _) =
+                cascade_declarations_priorities_and_vars_for_width(html, css, viewport_width_px);
+            let id_prios = prios.remove(&id);
+            apply_css_style_changes_with_priorities(None, map, id_prios.as_ref(), &mut style, None);
+        } else {
+            apply_css_style_changes(None, map, &mut style, None);
+        }
     }
     style
 }
 
-/// [`SharedPageCode`]-cached variant of [`resolve_element_style_from_code_for_width`].
 pub fn resolve_element_style_from_shared_code_for_width(
     code: &crate::SharedPageCode,
     id: Uuid,
@@ -4536,7 +5340,13 @@ pub fn resolve_element_style_from_shared_code_for_width(
     let mut style = base.clone();
     let decls = code.cached_declarations_for_width(viewport_width_px);
     if let Some(map) = decls.get(&id) {
-        apply_css_style_changes(None, map, &mut style, None);
+        if has_mixed_shorthand_and_longhand(map) {
+            let cached = code.cached_base_cascade(viewport_width_px);
+            let id_prios = cached.priorities.get(&id);
+            apply_css_style_changes_with_priorities(None, map, id_prios, &mut style, None);
+        } else {
+            apply_css_style_changes(None, map, &mut style, None);
+        }
     }
     style
 }
@@ -4799,6 +5609,40 @@ pub(crate) fn parse_css_clip_path(raw: &str, w: f64, h: f64) -> Option<crate::el
         return Some(ellipse_vector_path(cx, cy, rx, ry));
     }
     if let Some(inner) = lower
+        .strip_prefix("inset(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let box_part = inner
+            .split_once(" round ")
+            .map_or(inner.trim(), |(b, _)| b.trim());
+        let tokens: Vec<&str> = box_part.split_whitespace().collect();
+        if !tokens.is_empty() && tokens.len() <= 4 {
+            let (t_tok, r_tok, b_tok, l_tok) = match tokens.len() {
+                1 => (tokens[0], tokens[0], tokens[0], tokens[0]),
+                2 => (tokens[0], tokens[1], tokens[0], tokens[1]),
+                3 => (tokens[0], tokens[1], tokens[2], tokens[1]),
+                _ => (tokens[0], tokens[1], tokens[2], tokens[3]),
+            };
+            let t = parse_css_len_norm(t_tok, h)?.clamp(0.0, 1.0);
+            let r = parse_css_len_norm(r_tok, w)?.clamp(0.0, 1.0);
+            let b = parse_css_len_norm(b_tok, h)?.clamp(0.0, 1.0);
+            let l = parse_css_len_norm(l_tok, w)?.clamp(0.0, 1.0);
+            let x0 = l;
+            let y0 = t;
+            let x1 = (1.0 - r).max(x0);
+            let y1 = (1.0 - b).max(y0);
+            return Some(crate::elements::VectorPath {
+                nodes: vec![
+                    crate::elements::PathNode { x: x0, y: y0, in_handle: None, out_handle: None },
+                    crate::elements::PathNode { x: x1, y: y0, in_handle: None, out_handle: None },
+                    crate::elements::PathNode { x: x1, y: y1, in_handle: None, out_handle: None },
+                    crate::elements::PathNode { x: x0, y: y1, in_handle: None, out_handle: None },
+                ],
+                closed: true,
+            });
+        }
+    }
+    if let Some(inner) = lower
         .strip_prefix("polygon(")
         .and_then(|s| s.strip_suffix(')'))
     {
@@ -4844,7 +5688,6 @@ fn parse_css_drop_shadow(raw: &str) -> Option<crate::elements::ElementShadow> {
         }
     }
     let inner = rest[..end?].trim();
-    // Split top-level whitespace (respecting parentheses for rgb()/rgba()).
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut p = 0usize;
@@ -4894,8 +5737,6 @@ fn parse_css_drop_shadow(raw: &str) -> Option<crate::elements::ElementShadow> {
     })
 }
 
-/// Applies authored CSS export overrides (`clip-path`, `transform: rotate(...)`,
-/// `rotate`, `filter: drop-shadow(...)`) onto `element` for standalone SVG/PNG export.
 pub fn apply_authored_export_overrides(
     html: &str,
     css: &str,
@@ -4933,9 +5774,6 @@ pub fn apply_authored_export_overrides(
     }
 }
 
-/// Overlay resolved HTML/CSS layout declarations (`display`, `gap`, `padding`,
-/// flex/grid alignment) for `id` onto `base`, evaluating `@media` rules at
-/// `viewport_width_px`.
 pub fn resolve_element_layout_from_code_for_width(
     html: &str,
     css: &str,
@@ -4952,7 +5790,6 @@ pub fn resolve_element_layout_from_code_for_width(
     layout
 }
 
-/// [`SharedPageCode`]-cached variant of [`resolve_element_layout_from_code_for_width`].
 pub fn resolve_element_layout_from_shared_code_for_width(
     code: &crate::SharedPageCode,
     id: Uuid,
@@ -4968,18 +5805,27 @@ pub fn resolve_element_layout_from_shared_code_for_width(
     layout
 }
 
-/// Overlay browser-computed CSS declarations (from live CEF `getComputedStyle`)
-/// onto `base` so Properties always reflects the exact rendered styles.
 pub fn apply_computed_css_style(
     decls: &std::collections::BTreeMap<String, String>,
     base: &crate::ElementStyle,
 ) -> crate::ElementStyle {
     let mut style = base.clone();
     apply_css_style_changes(None, decls, &mut style, None);
-    // Browser `getComputedStyle` always resolves CSS custom properties
-    // (`var(--colour-...)`) to literal `rgb()` values, so it cannot tell whether
-    // a colour still references a pinned project style. Preserve `base.references`
-    // while keeping the browser's resolved colour values.
+    if base.text_style.color.to_ascii_lowercase().contains("gradient(")
+        && !decls.contains_key("background-clip")
+        && !decls.contains_key("-webkit-background-clip")
+        && decls.get("color").is_some_and(|c| {
+            let t = strip_important(c).trim();
+            t.eq_ignore_ascii_case("transparent")
+                || crate::Rgba::parse(t).is_some_and(|rgba| rgba.a <= 0.001)
+                || parse_css_color(t)
+                    .flatten()
+                    .and_then(|hex| crate::Rgba::parse(&hex))
+                    .is_some_and(|rgba| rgba.a <= 0.001)
+        })
+    {
+        style.text_style.color = base.text_style.color.clone();
+    }
     if style.fill.is_some() {
         style.references.fill = base.references.fill;
     }
@@ -4991,7 +5837,6 @@ pub fn apply_computed_css_style(
     style
 }
 
-/// Overlay browser-computed CSS layout declarations (`gap`, `padding`) onto `base`.
 pub fn apply_computed_css_layout(
     decls: &std::collections::BTreeMap<String, String>,
     style: &crate::ElementStyle,
@@ -5019,9 +5864,6 @@ impl ControlStateCapabilities {
         self.native_checked || self.aria_checked
     }
 
-    /// Returns the CSS state selector suffix that actually matches in browsers
-    /// for this control (e.g. `:checked` for `<input type="checkbox">` vs
-    /// `[aria-checked="true"]` for `<div role="switch" aria-checked="...">`).
     pub fn selector_suffix(self, state: &str) -> &'static str {
         match state {
             "hover" => ":hover",
@@ -5047,8 +5889,6 @@ impl ControlStateCapabilities {
     }
 }
 
-/// Returns native vs ARIA `disabled`/`checked` capabilities for the authored HTML node
-/// associated with `id`.
 pub fn element_html_control_capabilities(html: &str, id: Uuid) -> ControlStateCapabilities {
     let Some(doc) = parse_layout_html_doc(html) else {
         return ControlStateCapabilities::default();
@@ -5093,9 +5933,6 @@ pub fn element_html_control_capabilities(html: &str, id: Uuid) -> ControlStateCa
     caps
 }
 
-/// Reads authored CSS declarations for `:hover`, `:focus`, `:focus-visible`, `:active`,
-/// `:disabled`/`[aria-disabled="true"]`, or `:checked`/`[aria-checked="true"]` on `id`,
-/// resolving `@layer`, `!important`, `@media`, and ARIA/compound selectors via [`crate::css_ast::CssDocument`].
 pub fn read_state_declarations(
     html: &str,
     css: &str,
@@ -5279,10 +6116,6 @@ fn read_state_declarations_from_ast(
         .map_or_else(Default::default, state_values)
 }
 
-/// Determine which physical subject supplies a selected wrapper's state
-/// declaration. Use the exact same ranked selectors and measured query
-/// context as the inspector; don't apply a child's opacity/scale to the
-/// wrapper in the editing preview.
 pub(crate) fn wrapped_state_subjects(
     code: &crate::SharedPageCode, id: Uuid, state: crate::css_ast::InteractionState,
     width: f64, geometry: Option<&BrowserLayerContainers>,
@@ -5295,9 +6128,6 @@ pub(crate) fn wrapped_state_subjects(
     (rank(false),rank(true))
 }
 
-/// Resolve all requested state/element pairs in a single DOM and CSS pass.
-/// Grouping can affect a wide set of stationary siblings; do not reparse the
-/// entire document once per sibling and then again for each pseudo-state.
 fn cascade_layer_states(
     html: &str,
     css_doc: &crate::css_ast::CssDocument,
@@ -5310,8 +6140,8 @@ fn cascade_layer_states(
     use std::collections::BTreeMap;
 
     let doc = parse_layout_html_doc(html);
-    let dom_index = doc.as_ref().map(DomSelectorIndex::build);
-    let containers = doc.as_ref().zip(dom_index.as_ref())
+    let dom_index = doc.as_deref().map(DomSelectorIndex::build);
+    let containers = doc.as_deref().zip(dom_index.as_ref())
         .map(|(doc, index)| container_styles(doc, index, css_doc, viewport_width_px)).unwrap_or_default();
     let mut cascaded = BTreeMap::<_, CascadeMap>::new();
     for (order, rule) in css_doc.rules.iter().enumerate() {
@@ -5346,6 +6176,12 @@ fn cascade_layer_states(
                     };
                     if let Some(id) = layer_id(*node) {
                         insert(id, false, proximity);
+                    } else if node.has_name("img")
+                        && let Some(parent) = node.parent()
+                        && parent.has_name("picture")
+                        && let Some(id) = layer_id(parent)
+                    {
+                        insert(id, true, proximity);
                     } else if ["button", "a", "input", "select", "textarea"].iter()
                         .any(|name| node.has_name(name))
                         && let Some(parent) = node.parent()
@@ -5360,20 +6196,17 @@ fn cascade_layer_states(
         for ((key, visual_child), (specificity, proximity)) in rule_matches {
             if only_subject.is_some_and(|subject| subject != visual_child) { continue; }
             let target = cascaded.entry(key).or_default();
-            for decl in &rule.declarations {
-                // Transforms on a wrapped control affect its visual state,
-                // although resting placement remains owned by the wrapper.
+            for (didx, decl) in rule.declarations.iter().enumerate() {
                 if visual_child && !is_wrapper_propagated_property(&decl.property)
                     && !matches!(decl.property.as_str(),"transform"|"scale"|"translate"|"rotate") { continue; }
                 insert_cascaded_with_scope(target, decl.property.clone(), &decl.value, decl.important,
-                    false, rule.layer_rank, specificity, proximity, order);
+                    false, rule.layer_rank, specificity, proximity, (order, didx));
             }
         }
     }
     cascaded
 }
 
-/// Summary of an authored `::before` or `::after` decorative pseudo-element on an element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PseudoDecoration {
     pub pseudo: &'static str,
@@ -5381,8 +6214,6 @@ pub struct PseudoDecoration {
     pub enabled: bool,
 }
 
-/// Detects authored `::before` / `::after` decorative pseudo-elements targeting `id`
-/// (such as `.download::after` / `.download:hover::after`) and whether each is currently enabled.
 pub fn read_pseudo_decorations(html: &str, css: &str, id: Uuid) -> Vec<PseudoDecoration> {
     let doc = parse_layout_html_doc(html);
     let mut combined_css = String::new();
@@ -5401,7 +6232,7 @@ pub fn read_pseudo_decorations(html: &str, css: &str, id: Uuid) -> Vec<PseudoDec
         })
     };
     let mut dom_index: Option<DomSelectorIndex<'_>> = None;
-    let mut found = [(false, false), (false, false)]; // [before, after]: (present, hover_triggered)
+    let mut found = [(false, false), (false, false)];
 
     for block in crate::page_code::scan_blocks(&combined_css) {
         let header = combined_css[block.header_start..block.header_end].trim();
@@ -5522,7 +6353,6 @@ fn hover_effect_from_decls(decls: &std::collections::BTreeMap<String, String>) -
     if !decls.is_empty() { "custom" } else { "none" }
 }
 
-/// Detect hover effects on `id` across both `[data-d="..."] :hover` and class/tag `:hover` rules.
 pub fn read_hover_effect_for_element(html: &str, css: &str, id: Uuid) -> &'static str {
     let exact = crate::page_code::read_hover_effect(css, &id.to_string());
     if exact != "none" {
@@ -5532,7 +6362,6 @@ pub fn read_hover_effect_for_element(html: &str, css: &str, id: Uuid) -> &'stati
     hover_effect_from_decls(&decls)
 }
 
-/// [`SharedPageCode`]-cached variant of [`read_hover_effect_for_element`].
 pub fn read_hover_effect_from_shared_code(
     code: &crate::SharedPageCode,
     id: Uuid,
@@ -5564,9 +6393,6 @@ pub(crate) fn is_element_absolutely_positioned(
         })
 }
 
-/// A model child can be a sibling in saved HTML (including HTML from Code
-/// mode). Keep its inherited canvas translation in the rendered stylesheet,
-/// without rewriting the user's source or the older placement rules.
 pub(crate) fn inherited_placement_css(css: &str, html: &str, elements: &[Element]) -> String {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
@@ -5627,7 +6453,6 @@ pub(crate) fn inherited_placement_css(css: &str, html: &str, elements: &[Element
     additions
 }
 
-/// A self-contained, supported clipboard selection frozen when Copy was pressed.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredButtonCopy {
@@ -5692,7 +6517,6 @@ fn copy_button_node(node: dom_query::Node<'_>, source: Uuid) -> bool {
 }
 
 impl crate::Project {
-    /// Detect custom markup even when only its containing model layer is copied.
     pub fn copy_has_authored_markup(&self, id: Uuid) -> bool {
         let Some((_, layout, _)) = self.element_with_size(id) else {
             return false;
@@ -5713,8 +6537,6 @@ impl crate::Project {
         source: Uuid,
     ) -> Result<AuthoredButtonCopy> {
         let layout = self.page(page)?.size(size).ok_or_else(cannot_copy)?;
-        // Model-root buttons only: author containers are retained in the original
-        // artwork, not bundled along with their sibling nodes or dependencies.
         let model = layout.elements().iter().find(|e| e.id == source).ok_or_else(cannot_copy)?;
         if !model.children.is_empty() || model.link.is_some() || model.image.is_some() {
             return Err(cannot_copy());
@@ -5820,7 +6642,6 @@ impl crate::Project {
         let selector = format!("#{semantic}");
         let new = format!("#{cloned_id}");
         for rule in rules {
-            // Each stored rule is a single validated selector and declaration block.
             code.css.push('\n');
             code.css.push_str(&rule.replacen(&selector, &new, 1));
         }
@@ -5872,8 +6693,6 @@ fn insert_button_html(
             focused.element.as_ptr() as usize - html.as_ptr() as usize + focused.element.len()
         })
     } else {
-        // The source may have been deleted. Use the original container only
-        // when this DOM still has a unique, equivalent parent.
         let [body, rest @ ..] = parents else { return Err(missing()); };
         let roots = doc.select("body");
         let [root] = roots.nodes() else { return Err(missing()); };
@@ -5888,8 +6707,6 @@ fn insert_button_html(
         }
         let [parent] = candidates.as_slice() else { return Err(missing()); };
         parent.append_html(markup);
-        // Source spelling stays byte-for-byte for common, explicitly closed
-        // containers, provided reparsing reproduces exactly the intended DOM.
         html.to_ascii_lowercase().rfind(&format!("</{}", parents.last().ok_or_else(missing)?.name))
     };
     let expected = doc.html();
@@ -5923,8 +6740,6 @@ pub(crate) fn bind_before_page_script(js: &str, script: &str) -> Result<String> 
     if !errors.is_empty() {
         return Err(cannot_copy());
     }
-    // Keep shebang/directives; bind before author code so a listener
-    // referring to a since-deleted original cannot block the copied listener.
     let directive = parsed.body.iter().take_while(|stmt| {
         matches!(stmt, Stmt::Expr(expr) if matches!(&*expr.expr, Expr::Lit(Lit::Str(_))))
     }).last();
@@ -5979,8 +6794,6 @@ fn literal_dom_query(expr: &swc_ecma_ast::Expr) -> Option<(&str, &swc_ecma_ast::
     (method.obj.as_ident()?.sym.as_ref() == "document").then_some((member_name(method)?, selector))
 }
 
-/// Remove only direct listener registrations that cannot bind after deletion.
-/// Leave arbitrary JS, shared callbacks/setup, and effectful arguments intact.
 pub(crate) fn remove_layer_listeners(
     js: &str, hooks: &crate::page_code::RemovedHooks<'_>, removed: &mut dyn FnMut(&str),
 ) -> Option<String> {
@@ -6019,8 +6832,6 @@ pub(crate) fn remove_layer_listeners(
             let start = stmt.span_lo().0.checked_sub(file.start_pos.0)? as usize;
             let end = stmt.span_hi().0.checked_sub(file.start_pos.0)? as usize;
             removed(js.get(start..end)?);
-            // Keep a statement boundary where dropping it could join adjacent
-            // expressions or turn a later string into a directive.
             let separator = if i == 0 && script.body.get(1).is_none_or(|stmt| {
                 !matches!(stmt, Stmt::Expr(expr) if matches!(&*expr.expr, Expr::Lit(Lit::Str(_))))
             }) || i + 1 == script.body.len() { "" } else { ";" };
@@ -6040,9 +6851,6 @@ fn valid_semantic_id(id: &str) -> bool {
         && id.bytes().all(is_id_character)
 }
 
-// Preserve only statically independent listeners. Parse statement and literal
-// boundaries with SWC so comments, quotes, formatting, and ASI don't change the
-// scope of the cloned handler. Never duplicate arbitrary page initializers.
 fn clone_click_binding(js: &str, original: &str, copy: &str) -> Option<Option<String>> {
     use swc_common::{FileName, SourceMap, Span};
     use swc_ecma_ast::{Expr, Lit, Stmt};
@@ -6075,8 +6883,6 @@ fn clone_click_binding(js: &str, original: &str, copy: &str) -> Option<Option<St
         let Stmt::Expr(stmt) = stmt else {
             return None;
         };
-        // Directives and standalone string literals need not be duplicated
-        // to rebind an independently validated click handler.
         if matches!(&*stmt.expr, Expr::Lit(Lit::Str(_))) {
             continue;
         }
@@ -6120,8 +6926,6 @@ fn clone_click_binding(js: &str, original: &str, copy: &str) -> Option<Option<St
     Some(duplicate)
 }
 
-/// Extract supported top-level direct event listener statements targeting any of
-/// `html_ids` via `document.querySelector("#id")` or `document.getElementById("id")`.
 pub(crate) fn capture_element_js_listeners(
     js: &str,
     html_ids: &[String],
@@ -6190,7 +6994,6 @@ pub(crate) fn capture_element_js_listeners(
     out
 }
 
-/// Rewrite a captured direct event listener statement from `old_id` to `new_id`.
 pub(crate) fn remap_element_js_listener(
     stmt_js: &str,
     old_id: &str,
@@ -6256,9 +7059,6 @@ pub(crate) fn remap_element_js_listener(
     None
 }
 
-/// Rewrite only literal DOM identifier queries in captured grouped listeners.
-/// A callback can look up a sibling that is carried by a different fragment;
-/// use the entire bundle's ID map, while leaving other string literals intact.
 pub(crate) fn remap_group_listener_ids(
     js: &str, ids: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
@@ -6320,7 +7120,6 @@ pub(crate) fn remap_group_listener_ids(
     script.visit_with(&mut queries);
     if queries.uncertain_query || queries.shadowed_document && !queries.replacements.is_empty() { return None; }
     queries.replacements.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.lo));
-    // Spans refer to the original buffer; retain its whitespace until all edits are done.
     let mut out = js.to_owned();
     for (span, literal) in queries.replacements {
         let lo = span.lo.0.checked_sub(file.start_pos.0)? as usize;
@@ -6647,8 +7446,6 @@ mod placement_tests {
         assert_eq!(wrapped.backdrop_blur, 18.0);
         assert!((wrapped.opacity - 0.55).abs() < 1e-6);
 
-        // Patching opacity on a wrapped control must target the visual selector (inner button),
-        // not the outer wrapper, so effective opacity is 0.27 rather than 0.27 * 0.55.
         let mut patched_css = css.to_owned();
         let mut changes = std::collections::BTreeMap::new();
         changes.insert("opacity".into(), Some("0.27".into()));
@@ -6735,7 +7532,6 @@ mod placement_tests {
         .style;
         let base_layout = crate::ElementLayout::Free;
 
-        // Desktop 1440px reads base 10px gap / 12px padding.
         let desktop_style =
             resolve_element_style_from_code_for_width(&html, css, card_id, &base_style, 1440.0);
         let desktop_layout = resolve_element_layout_from_code_for_width(
@@ -6756,7 +7552,6 @@ mod placement_tests {
                 if (gap - 10.0).abs() < 0.01 && (padding - 12.0).abs() < 0.01
         ));
 
-        // Mobile 390px reads @media (max-width: 600px) 30px gap / 32px padding.
         let mobile_style =
             resolve_element_style_from_code_for_width(&html, css, card_id, &base_style, 390.0);
         let mobile_layout = resolve_element_layout_from_code_for_width(
@@ -6799,7 +7594,6 @@ mod placement_tests {
         assert!(code.css.contains("max-width: none !important;") || code.css.contains("max-width:none!important;"), "{}", code.css);
         assert!(code.css.contains("animation: desegnos-float 1.2s ease-in-out infinite;"), "{}", code.css);
 
-        // Resizing a second time must not duplicate min/max declarations.
         let after2 = Rect { x: 0.0, y: 0.0, width: 640.0, height: 360.0 };
         place(&mut code, id, after, after2).unwrap();
         assert_eq!(code.css.matches("min-height:").count(), 1, "{}", code.css);
@@ -6851,15 +7645,12 @@ mod placement_tests {
 
         assert!(authored_element_has_text(&html, id_a));
         assert!(!authored_element_has_text(&html, id_b));
-        // Second call hits cache with identical result.
         assert!(authored_element_has_text(&html, id_a));
 
-        // Changed HTML returns updated result.
         let html_updated = format!(r#"<div data-d="{id_a}"></div><div data-d="{id_b}">Now has text</div>"#);
         assert!(!authored_element_has_text(&html_updated, id_a));
         assert!(authored_element_has_text(&html_updated, id_b));
 
-        // State declarations cache hit + update on CSS change.
         let hover = read_state_declarations(&html, css, id_a, "hover");
         assert_eq!(hover.get("color").map(String::as_str), Some("#ff0000"));
         let hover_cached = read_state_declarations(&html, css, id_a, ":hover");
@@ -6887,8 +7678,6 @@ mod placement_tests {
         .style;
         base.references.text_colour = Some(pin_a);
 
-        // Authored CSS with `var(--colour-<pin_a>)` keeps pin_a, and live CEF
-        // `getComputedStyle` returning `rgb(150, 209, 170)` preserves pin_a.
         let from_code = resolve_element_style_from_code_for_width(&html, &css_pin_a, id, &base, 1440.0);
         assert_eq!(from_code.references.text_colour, Some(pin_a));
         let mut computed = std::collections::BTreeMap::new();
@@ -6897,13 +7686,11 @@ mod placement_tests {
         assert_eq!(overlaid.text_style.color, "#96d1aa");
         assert_eq!(overlaid.references.text_colour, Some(pin_a));
 
-        // A second pin with the exact same hex resolves to its own UUID (pin_b).
         let from_code_b = resolve_element_style_from_code_for_width(&html, &css_pin_b, id, &base, 1440.0);
         assert_eq!(from_code_b.references.text_colour, Some(pin_b));
         let overlaid_b = apply_computed_css_style(&computed, &from_code_b);
         assert_eq!(overlaid_b.references.text_colour, Some(pin_b));
 
-        // An independent literal with the same hex clears the reference (Custom).
         let from_code_lit = resolve_element_style_from_code_for_width(&html, css_literal, id, &base, 1440.0);
         assert_eq!(from_code_lit.references.text_colour, None);
         let overlaid_lit = apply_computed_css_style(&computed, &from_code_lit);
@@ -6948,7 +7735,6 @@ mod placement_tests {
                 enabled: false,
             }]
         );
-        // Other elements sharing .download stay enabled.
         assert_eq!(
             read_pseudo_decorations(&html, &disabled, other_id),
             vec![PseudoDecoration {
@@ -6995,9 +7781,133 @@ mod precision_placement_regression {
         let source=crate::SharedPageCode::new(code.clone());
         verify_document_placements(&source,&placements,1440.).unwrap();
         assert!(code.css.contains("1009.6939281059153px"));
-        // Actual authored interference is still an error at the same
-        // normalized precision; this isn't an arbitrary widened tolerance.
         code.css.push_str("#member#member {translate:1009px 110px!important}");
         assert!(verify_document_placements(&code.into(),&placements,1440.).is_err());
+    }
+
+    #[test]
+    fn des325_border_line_style_sides_and_overflow_roundtrip_in_canonical_css() {
+        let mut project = crate::Project::new(
+            "DES-325 Border".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        let rect_id = Uuid::new_v4();
+        let mixed_id = Uuid::new_v4();
+        let double_id = Uuid::new_v4();
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: format!(
+                            "<main>\
+                             <div data-d='{rect_id}' class='card'></div>\
+                             <div data-d='{mixed_id}' class='mixed'></div>\
+                             <div data-d='{double_id}' class='dbl'></div>\
+                             </main>"
+                        ),
+                        css: ".card { border: calc(8 * var(--desegnos-unit, 1px)) solid #d2d2d2 !important; overflow: hidden !important; }\n\
+                              .mixed { border-top: 4px solid #112233; border-bottom: 4px dashed #112233; }\n\
+                              .dbl { border: 3px double #445566; }\n"
+                            .into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+
+        let proj_rect = crate::document_layer_projection(&project, page_id, size_id, rect_id).unwrap();
+        assert_eq!(proj_rect.style.stroke.width, 8.0);
+        assert_eq!(proj_rect.style.stroke.style, crate::StrokeStyle::Solid);
+        assert_eq!(proj_rect.style.stroke.sides, crate::StrokeSides::all());
+        assert_eq!(proj_rect.style.overflow, crate::Overflow::Hidden);
+
+        let mut session = crate::Session::new(project).unwrap();
+        for next_style in [
+            crate::StrokeStyle::Dashed,
+            crate::StrokeStyle::Dotted,
+            crate::StrokeStyle::Solid,
+        ] {
+            let mut next = crate::document_layer_projection(session.project(), page_id, size_id, rect_id)
+                .unwrap()
+                .style;
+            next.stroke.style = next_style;
+            session
+                .execute(
+                    session.project().revision,
+                    crate::Command::UpdateElements {
+                        page_id,
+                        patches: vec![crate::ElementPatch {
+                            id: rect_id,
+                            size_id: Some(size_id),
+                            style: Some(next),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .unwrap();
+            let projected =
+                crate::document_layer_projection(session.project(), page_id, size_id, rect_id).unwrap();
+            assert_eq!(
+                projected.style.stroke.style, next_style,
+                "projected stroke style must match {next_style:?}"
+            );
+            assert_eq!(projected.style.stroke.width, 8.0);
+        }
+
+        let mut top_dashed =
+            crate::document_layer_projection(session.project(), page_id, size_id, rect_id)
+                .unwrap()
+                .style;
+        top_dashed.stroke.style = crate::StrokeStyle::Dashed;
+        top_dashed.stroke.sides = crate::StrokeSides {
+            top: true,
+            right: false,
+            bottom: false,
+            left: false,
+        };
+        session
+            .execute(
+                session.project().revision,
+                crate::Command::UpdateElements {
+                    page_id,
+                    patches: vec![crate::ElementPatch {
+                        id: rect_id,
+                        size_id: Some(size_id),
+                        style: Some(top_dashed),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .unwrap();
+        let projected_top =
+            crate::document_layer_projection(session.project(), page_id, size_id, rect_id).unwrap();
+        assert_eq!(projected_top.style.stroke.width, 8.0);
+        assert_eq!(projected_top.style.stroke.style, crate::StrokeStyle::Dashed);
+        assert_eq!(
+            projected_top.style.stroke.sides,
+            crate::StrokeSides {
+                top: true,
+                right: false,
+                bottom: false,
+                left: false,
+            }
+        );
+
+        let code = session.project().pages[0].base_size().document_source().unwrap();
+        let lens = crate::CascadeLens::from_shared(code, 1280.0);
+        let mixed_sides = resolve_border_sides_from_cascade(&lens, mixed_id);
+        assert!(mixed_sides[0].is_active() && mixed_sides[0].style.as_deref() == Some("solid"));
+        assert!(!mixed_sides[1].is_active());
+        assert!(mixed_sides[2].is_active() && mixed_sides[2].style.as_deref() == Some("dashed"));
+        assert!(!mixed_sides[3].is_active());
+        let double_sides = resolve_border_sides_from_cascade(&lens, double_id);
+        assert!(double_sides.iter().all(|s| s.is_active() && s.style.as_deref() == Some("double")));
     }
 }

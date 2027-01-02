@@ -125,6 +125,7 @@ impl AppView {
             element.style.sizing.fix_text_dimensions(true, false);
         }
         element.style.sizing.height = desegnos_core::SizingMode::Fit;
+        let new_id = element.id;
         let index = self.insertion_index(draft.page, draft.size);
         self.execute(
             Command::InsertElements {
@@ -137,7 +138,7 @@ impl AppView {
             },
             cx,
         );
-        self.clear_elements();
+        self.set_selected_element((draft.page, new_id, draft.size));
         self.boundary = Some((draft.page, draft.size));
     }
 
@@ -448,9 +449,6 @@ pub(super) enum InlineFormatPanel { Colour, Link }
 impl AppView {
     pub(super) fn rich_inline_source_for_target(&self,target:(Uuid,Uuid,Uuid))->Option<String>{
         let hit=self.hit_for_target(target)?;
-        // Component text has explicit shared/master and instance override
-        // semantics. Do not create a hidden rich local override that would
-        // block subsequent master edits or Reset overrides.
         let project=self.session.project();
         let components=desegnos_core::DocumentComponentIndex::for_layout(project,target.0,target.2).ok()?;
         if components.binding(target.1).is_some(){return None;}
@@ -538,13 +536,12 @@ impl AppView {
             let b=self.button(&format!("inline-format-{id}"),label,move |s,w,cx| s.open_inline_format_panel(panel_kind,w,cx),cx).flex_1().px(px(4.));
             row=row.child(if panel==Some(panel_kind){crate::ui::active(b,cx)}else{b});
         }
-        let mut bar=div().absolute().left(px(bar_left as f32)).top(px(bar_top as f32)).w(px(width as f32))
-            .flex().flex_col().gap(px(5.)).p(px(3.)).rounded(px(crate::theme::RADIUS_SM))
-            .border_1().border_color(t.border).bg(t.surface).shadow_md()
-            .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation())
-            .on_scroll_wheel(|_,_,cx|cx.stop_propagation())
-            .child(row);
+        let mut bar=crate::ui::isolate_floating_div(
+            div().absolute().left(px(bar_left as f32)).top(px(bar_top as f32)).w(px(width as f32))
+                .flex().flex_col().gap(px(5.)).p(px(3.)).rounded(px(crate::theme::RADIUS_SM))
+                .border_1().border_color(t.border).bg(t.surface).shadow_md(),
+        )
+        .child(row);
         if let Some(panel)=panel{
             let initial=match panel{InlineFormatPanel::Colour=>super::property_colour::colour_hex(&selection.colour).unwrap_or_else(||selection.colour.clone()),InlineFormatPanel::Link=>selection.link.clone()};
             let fresh=!self.fields.contains("inline-rich-value");

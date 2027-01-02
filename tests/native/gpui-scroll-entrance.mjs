@@ -122,9 +122,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
    await click(dock.right-22,header.top+header.height/2);await delay(350);
    const removed=await save();assert.deepEqual(removed,base,'mixed x restores source');await key('Escape');await key('z',['Control']);await delay(350);assert.deepEqual(await save(),mixed,'one Undo restores both different values');
    await key('Escape');await cw(680,300);await cw(90,80);await key('l',['Control','Shift']);await delay(350);const locked=await save();assert.match(source(locked).h,/data-d-locked="true"/);
-   // Existing locked modifier remains readable, but no editable field or
-   // remove control remains in Properties. Repeating the prior remove
-   // click must leave the exact locked document unchanged.
    const lockedHeader=await seek('Appear on scroll','locked-existing',dock,true);
    let lockedRows=await wordsAt('locked-modifier-inspector');
    assert.ok(lockedRows.some(w=>/unlock|locked/i.test(w.text)),'explicit lock explanation');
@@ -132,7 +129,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
    assert.ok(!phrase(lockedRows,'Preset'),'locked preset is not editable');
    await click(dock.right-22,lockedHeader.top+lockedHeader.height/2);await delay(350);assert.deepEqual(await save(),locked);
    assert.equal(settings(locked,'marker').preset,'fade-down');await key('Escape');await key('z',['Control']);await delay(350);assert.deepEqual(await save(),mixed);
-   // Restore normal unlocked editing, then create a plain locked peer.
    await key('Escape');await cw(680,300);await cw(880,130);await delay(300);
    header=await seek('Appear on scroll','peer-remove',dock,true);
    await click(dock.right-22,header.top+header.height/2);await delay(350);
@@ -142,10 +138,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
    const lockedMenu=async(label,baseline)=>{
      await seek('Unlock',label+'-notice',dock,true);
      await openMotion(label);
-     // The modal list still offers its unrelated controls but must not
-     // expose an interactive entrance entry. The explanatory line may
-     // itself contain the modifier name, so limit the text check to rows
-     // following the actual Transition menu item.
      const menu=await wordsAt(label+'-menu');
      const transition=phrase(menu,'Transition');assert.ok(transition,'real Motion submenu opened');
      const keys=phrase(menu,'Keyframes');assert.ok(keys);
@@ -154,8 +146,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
      await key('Escape');await delay(200);assert.deepEqual(await save(),baseline,'locked Add route unchanged');
    };
    await lockedMenu('locked-add',plainLocked);
-   // A locked peer retained in a mixed selection cannot enable Add/edit
-   // against the unlocked member either. No partial source mutation.
    const p=world(90,80);await click(p.x,p.y,{modifiers:['Shift']});await delay(350);
    const mixedLockedRows=await wordsAt('mixed-locked-inspector');
    assert.ok(mixedLockedRows.some(w=>/unlock|locked/i.test(w.text)));
@@ -163,13 +153,11 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
    console.log('Native multi modifier shared edit, mixed × atomic Undo, locked existing/field/remove and plain Add/mixed refusal passed');
    return;
  }
- // Offscreen artwork is selectable via its ordinary Layers row.
  const layers=await seek('Layers','layers-header');
  let layerRows=await wordsAt('layers-before');
  if(!phrase(layerRows,'Entrance target')){await click(dock.right-20,layers.top+layers.height/2);await delay(400)}
  let target=await seek('Entrance target','layer-target',dock);
  await at(target);await delay(400);await shot('selected-offscreen-target');
- // Collapse Layers if open so Properties gets its normal full height.
  const activeLayers=await seek('Layers','layers-active');
  await click(dock.right-20,activeLayers.top+activeLayers.height/2);await delay(250);
  for(let i=0;i<8;i++){let rows=await wordsAt('behaviour-add-'+i),beh=phrase(rows,'Behaviour');if(beh){let add=phrase(rows.filter(w=>w.top>beh.top),'Add modifier');if(add){await at(add);break;}}await scrollDock('down',4);}
@@ -190,7 +178,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
  await choice('Easing','Linear');
  await at(await seek('Replay','replay-mode',dock,true));await delay(400);
  const configured=await save();assert.deepEqual(settings(configured),{preset:'fade-up',duration:1.2,delay:motion?3:0.9,offset:48,easing:'linear',replay:true});isolated(configured,base);await shot('entrance-configured');
- // Actual interactive Preview scrolls an initially offscreen target into view.
  await cw(90,80);await delay(250);
  if(motion&&process.env.DES292_PLAY==='1')await key('space',['Shift']);else await key('Return',['Control']);
  const waitPaint=async(rgb,filter,region=all,limit=9000)=>{const end=Date.now()+limit;while(Date.now()<end){let [r]=await pixelBounds([rgb],{...region,tolerance:4});if(r&&filter(r))return r;await delay(100)}throw Error('No paint '+rgb)};
@@ -232,7 +219,6 @@ d=BeautifulSoup(sys.stdin.read(),'html.parser');n=d.select_one('[data-d="'+sys.a
  for(let i=0;i<12;i++){await scroll('down',2);let [s]=await pixelBounds([[239,82,28]],{...preview,tolerance:4});if(s&&s.width>50)break;}
  let [replayPending]=await pixelBounds([[19,182,154]],{...preview,tolerance:3});assert.ok(!replayPending||replayPending.width<25,'Replay arms again on scroll exit');
  await waitPaint([19,182,154],r=>r.width>80,preview);await shot('preview-replayed');await key('Escape');await delay(400);
- // Re-select the offscreen layer through the Layers panel; × is one Undo.
  const lh=await seek('Layers','layers-reopen');await click(dock.right-20,lh.top+lh.height/2);await delay(300);await at(await seek('Entrance target','target-reselect',dock));await delay(350);
  const lh2=await seek('Layers','layers-collapse');await click(dock.right-20,lh2.top+lh2.height/2);await delay(300);
  let hdr=await seek('Appear on scroll','remove-entrance',dock,true);

@@ -96,6 +96,28 @@ pub struct WebAttributes {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebStyles {
     pub background: String,
+    pub background_image: String,
+    pub background_size: String,
+    pub background_position: String,
+    pub background_repeat: String,
+    pub background_origin: String,
+    pub background_clip: String,
+    pub background_blend_mode: String,
+    pub object_fit: String,
+    pub object_position: String,
+    pub box_shadow: String,
+    pub border_radius_css: String,
+    pub border_style: String,
+    pub text_transform: String,
+    pub text_decoration: String,
+    pub overflow: String,
+    pub mix_blend_mode: String,
+    pub filter: String,
+    pub backdrop_filter: String,
+    pub padding_top: f64,
+    pub padding_right: f64,
+    pub padding_bottom: f64,
+    pub padding_left: f64,
     pub color: String,
     pub border_color: String,
     pub border_width: f64,
@@ -128,6 +150,28 @@ impl Default for WebStyles {
         let text = ElementTextStyle::default();
         Self {
             background: String::new(),
+            background_image: String::new(),
+            background_size: String::new(),
+            background_position: String::new(),
+            background_repeat: String::new(),
+            background_origin: String::new(),
+            background_clip: String::new(),
+            background_blend_mode: String::new(),
+            object_fit: String::new(),
+            object_position: String::new(),
+            box_shadow: String::new(),
+            border_radius_css: String::new(),
+            border_style: String::new(),
+            text_transform: String::new(),
+            text_decoration: String::new(),
+            overflow: String::new(),
+            mix_blend_mode: String::new(),
+            filter: String::new(),
+            backdrop_filter: String::new(),
+            padding_top: 0.0,
+            padding_right: 0.0,
+            padding_bottom: 0.0,
+            padding_left: 0.0,
             color: String::new(),
             border_color: String::new(),
             border_width: 0.0,
@@ -165,15 +209,243 @@ pub struct ImportedWebsite {
     pub warnings: Vec<String>,
 }
 
+const MAX_IMPORTED_DATA_IMAGE_URI_BYTES: usize = 12 * 1024 * 1024;
+
+fn valid_imported_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        lower.starts_with("data:image/")
+            && trimmed.len() <= MAX_IMPORTED_DATA_IMAGE_URI_BYTES
+            && trimmed.contains(',')
+    } else {
+        true
+    }
+}
+
+pub fn css_background_image_urls(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let urls: Vec<String> = crate::website::raw_css_urls(trimmed)
+        .into_iter()
+        .map(|url| url.trim().to_owned())
+        .filter(|url| valid_imported_image_url(url))
+        .collect();
+    if !urls.is_empty() {
+        return urls;
+    }
+    if trimmed.to_ascii_lowercase().contains("gradient(") {
+        return Vec::new();
+    }
+    if valid_imported_image_url(trimmed) {
+        vec![trimmed.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn css_background_image_url(value: &str) -> Option<String> {
+    css_background_image_urls(value).into_iter().next()
+}
+
+fn sanitize_imported_css_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.contains([';', '{', '}', '\0', '\r', '\n'])
+        || trimmed.len() > 2048
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn split_top_level_commas(value: &str) -> Vec<&str> {
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(value[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn rewrite_url_calls_in_layer(layer: &str, picture_ids: &BTreeMap<String, Uuid>) -> Option<String> {
+    let bytes = layer.as_bytes();
+    let mut out = String::with_capacity(layer.len());
+    let mut i = 0usize;
+    let mut found_url = false;
+    while i < bytes.len() {
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            found_url = true;
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let raw_start;
+            let raw_end;
+            let close;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                let q = bytes[j];
+                j += 1;
+                raw_start = j;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == q {
+                        break;
+                    }
+                    j += 1;
+                }
+                raw_end = j;
+                if j < bytes.len() {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                close = if j < bytes.len() && bytes[j] == b')' {
+                    j + 1
+                } else {
+                    return None;
+                };
+            } else {
+                raw_start = j;
+                while j < bytes.len() && bytes[j] != b')' {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                raw_end = j;
+                close = j + 1;
+            }
+            let raw_url = layer[raw_start..raw_end].trim();
+            let pic_id = picture_ids.get(raw_url).or_else(|| {
+                let unescaped = raw_url.replace("\\\"", "\"").replace("\\'", "'").replace("\\ ", " ");
+                picture_ids.get(&unescaped)
+            })?;
+            out.push_str(&format!(r#"url("desegnos-pic://{pic_id}")"#));
+            i = close;
+        } else {
+            let ch = layer[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if found_url {
+        Some(out)
+    } else {
+        Some(layer.to_owned())
+    }
+}
+
+fn rewrite_imported_background_image(
+    raw: &str,
+    picture_ids: &BTreeMap<String, Uuid>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.contains(['\0', '\r', '\n'])
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("url(") || lower.contains("gradient(") {
+        let mut rewritten = Vec::new();
+        let mut has_paint = false;
+        for layer in split_top_level_commas(trimmed) {
+            if layer.is_empty() || layer.eq_ignore_ascii_case("none") {
+                rewritten.push("none".to_owned());
+                continue;
+            }
+            if let Some(mapped) = rewrite_url_calls_in_layer(layer, picture_ids)
+                && let Some(clean) = sanitize_imported_css_value(&mapped)
+            {
+                rewritten.push(clean);
+                has_paint = true;
+            } else {
+                rewritten.push("none".to_owned());
+            }
+        }
+        if !has_paint {
+            return None;
+        }
+        let joined = rewritten.join(", ");
+        return sanitize_imported_css_value(&joined);
+    }
+    let pic_id = picture_ids.get(trimmed)?;
+    Some(format!(r#"url("desegnos-pic://{pic_id}")"#))
+}
+
+fn extract_page_background(nodes: &[WebNode], colours: &Colours) -> Option<String> {
+    for node in nodes {
+        let tag = node.tag.trim().to_ascii_lowercase();
+        if tag == "html" {
+            if let Some(bg) = colours.colour(&node.styles.background) {
+                return Some(bg);
+            }
+            for child in &node.children {
+                if child.tag.trim().eq_ignore_ascii_case("body")
+                    && let Some(bg) = colours.colour(&child.styles.background)
+                {
+                    return Some(bg);
+                }
+            }
+        } else if tag == "body"
+            && let Some(bg) = colours.colour(&node.styles.background)
+        {
+            return Some(bg);
+        }
+    }
+    None
+}
+
 pub fn web_capture_image_sources(captures: &[WebCapture]) -> Vec<String> {
     let mut sources = BTreeSet::new();
     for capture in captures {
         collect_sources(&capture.nodes, &mut sources);
     }
-    sources.into_iter().map(str::to_owned).collect()
+    sources.into_iter().collect()
 }
 
-fn collect_sources<'a>(nodes: &'a [WebNode], sources: &mut BTreeSet<&'a str>) {
+fn collect_sources(nodes: &[WebNode], sources: &mut BTreeSet<String>) {
     for node in nodes {
         let tag = node.tag.trim();
         let source = if tag.eq_ignore_ascii_case("img") {
@@ -183,8 +455,11 @@ fn collect_sources<'a>(nodes: &'a [WebNode], sources: &mut BTreeSet<&'a str>) {
         } else {
             None
         };
-        if let Some(source) = source.filter(|value| !value.trim().is_empty()) {
-            sources.insert(source);
+        if let Some(source) = source.map(str::trim).filter(|value| !value.is_empty()) {
+            sources.insert(source.to_owned());
+        }
+        for bg_url in css_background_image_urls(&node.styles.background_image) {
+            sources.insert(bg_url);
         }
         collect_sources(&node.children, sources);
     }
@@ -544,7 +819,10 @@ fn layout_for(styles: &WebStyles) -> ElementLayout {
 }
 
 fn visual(styles: &WebStyles, colours: &Colours) -> bool {
+    let has_bg_image = !styles.background_image.trim().is_empty()
+        && !styles.background_image.trim().eq_ignore_ascii_case("none");
     colours.visible(&styles.background)
+        || has_bg_image
         || (styles.border_width >= 0.5 && colours.visible(&styles.border_color))
         || styles.shadow_blur > 0.0 && colours.visible(&styles.shadow_color)
         || styles.radius > 0.0
@@ -688,6 +966,96 @@ impl Converter<'_> {
         self.picture_ids.get(source?.trim()).copied()
     }
 
+    fn imported_css_overrides(&self, node: &WebNode, is_img: bool) -> BTreeMap<String, String> {
+        let mut overrides = BTreeMap::new();
+        if is_img {
+            let fit = node.styles.object_fit.trim().to_ascii_lowercase();
+            if matches!(fit.as_str(), "fill" | "contain" | "cover" | "none" | "scale-down") {
+                overrides.insert("object-fit".into(), fit);
+            }
+            if let Some(pos) = sanitize_imported_css_value(&node.styles.object_position) {
+                overrides.insert("object-position".into(), pos);
+            }
+        }
+        if let Some(bg_image) =
+            rewrite_imported_background_image(&node.styles.background_image, self.picture_ids)
+        {
+            overrides.insert("background-image".into(), bg_image);
+            for (prop, raw) in [
+                ("background-size", &node.styles.background_size),
+                ("background-position", &node.styles.background_position),
+                ("background-repeat", &node.styles.background_repeat),
+                ("background-origin", &node.styles.background_origin),
+                ("background-clip", &node.styles.background_clip),
+            ] {
+                if let Some(val) = sanitize_imported_css_value(raw) {
+                    overrides.insert(prop.into(), val);
+                }
+            }
+            if let Some(blend) = sanitize_imported_css_value(&node.styles.background_blend_mode)
+                && split_top_level_commas(&blend)
+                    .iter()
+                    .any(|m| !m.eq_ignore_ascii_case("normal"))
+            {
+                overrides.insert("background-blend-mode".into(), blend);
+            }
+        }
+        for (prop, raw, default_kw) in [
+            ("box-shadow", &node.styles.box_shadow, "none"),
+            ("text-transform", &node.styles.text_transform, "none"),
+            ("text-decoration", &node.styles.text_decoration, "none"),
+            ("overflow", &node.styles.overflow, "visible"),
+            ("mix-blend-mode", &node.styles.mix_blend_mode, "normal"),
+            ("filter", &node.styles.filter, "none"),
+            ("backdrop-filter", &node.styles.backdrop_filter, "none"),
+        ] {
+            if let Some(val) = sanitize_imported_css_value(raw)
+                && !val.eq_ignore_ascii_case(default_kw)
+            {
+                if prop == "backdrop-filter" {
+                    overrides.insert("-webkit-backdrop-filter".into(), val.clone());
+                }
+                overrides.insert(prop.into(), val);
+            }
+        }
+        if let Some(val) = sanitize_imported_css_value(&node.styles.border_radius_css)
+            && val.contains([' ', '/'])
+            && val != "0px"
+        {
+            overrides.insert("border-radius".into(), val);
+        }
+        if node.styles.border_width >= 0.5
+            && let Some(val) = sanitize_imported_css_value(&node.styles.border_style)
+            && !matches!(val.to_ascii_lowercase().as_str(), "none" | "solid")
+        {
+            overrides.insert("border-style".into(), val);
+        }
+        let pad = [
+            node.styles.padding_top,
+            node.styles.padding_right,
+            node.styles.padding_bottom,
+            node.styles.padding_left,
+        ];
+        if pad.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && pad.iter().any(|&v| v > 0.0)
+            && pad.windows(2).any(|w| (w[0] - w[1]).abs() > 0.01)
+        {
+            let fmt = |v: f64| {
+                let c = v.clamp(0.0, MAX_LAYOUT_SPACING);
+                if (c - c.round()).abs() < 0.01 {
+                    format!("{}px", c.round() as i64)
+                } else {
+                    format!("{c:.2}px")
+                }
+            };
+            overrides.insert(
+                "padding".into(),
+                format!("{} {} {} {}", fmt(pad[0]), fmt(pad[1]), fmt(pad[2]), fmt(pad[3])),
+            );
+        }
+        overrides
+    }
+
     fn node_style(&self, node: &WebNode, text: bool) -> ElementStyle {
         let mut style = element_style(&node.styles, text, self.colours);
         let limit = node.rect.width.min(node.rect.height) / 2.0;
@@ -733,14 +1101,15 @@ impl Converter<'_> {
             let Some(image) = self.picture(node.src.as_deref()) else {
                 return vec![];
             };
-            return [Element {
+            let mut element = Element {
                 id: self.element_id(path, &tag),
                 style: self.node_style(node, false),
                 text: clip_text(node.alt.as_deref().unwrap_or_default()),
                 image: Some(image),
                 ..crate::element_edit::empty_element(ElementKind::Image, local)
-            }]
-            .into();
+            };
+            element.meta.imported_css = self.imported_css_overrides(node, true);
+            return [element].into();
         }
         if tag == "video" {
             if let Some(url) = self.map_link(node.src.as_deref()) {
@@ -931,7 +1300,10 @@ impl Converter<'_> {
         if is_text_tag(&tag)
             && let Some(text) = text.clone()
         {
-            if children.is_empty() {
+            let has_bg_picture =
+                rewrite_imported_background_image(&node.styles.background_image, self.picture_ids)
+                    .is_some();
+            if children.is_empty() && !has_bg_picture {
                 return [self.text_element(&tag, path, local, node, &text)].into();
             }
             let mut merged = children;
@@ -1024,8 +1396,69 @@ impl Converter<'_> {
     }
 
     fn body_elements(&self, nodes: &[WebNode], width: f64, height: u32) -> Vec<Element> {
+        let mut adjusted = nodes.to_vec();
+        let has_canvas_paint = |styles: &WebStyles| {
+            self.colours.visible(&styles.background)
+                || rewrite_imported_background_image(&styles.background_image, self.picture_ids)
+                    .is_some()
+        };
+        let clear_bg_fields = |styles: &mut WebStyles| {
+            styles.background.clear();
+            styles.background_image.clear();
+            styles.background_size.clear();
+            styles.background_position.clear();
+            styles.background_repeat.clear();
+            styles.background_origin.clear();
+            styles.background_clip.clear();
+            styles.background_blend_mode.clear();
+        };
+        let mut propagated_canvas: Option<WebStyles> = None;
+        for root in &mut adjusted {
+            let tag = root.tag.trim().to_ascii_lowercase();
+            if tag == "html" {
+                if has_canvas_paint(&root.styles) {
+                    if rewrite_imported_background_image(
+                        &root.styles.background_image,
+                        self.picture_ids,
+                    )
+                    .is_some()
+                    {
+                        propagated_canvas = Some(root.styles.clone());
+                        clear_bg_fields(&mut root.styles);
+                    }
+                    break;
+                }
+                for child in &mut root.children {
+                    if child.tag.trim().eq_ignore_ascii_case("body") {
+                        if rewrite_imported_background_image(
+                            &child.styles.background_image,
+                            self.picture_ids,
+                        )
+                        .is_some()
+                        {
+                            propagated_canvas = Some(child.styles.clone());
+                            clear_bg_fields(&mut child.styles);
+                        }
+                        break;
+                    }
+                }
+                break;
+            } else if tag == "body" {
+                if rewrite_imported_background_image(
+                    &root.styles.background_image,
+                    self.picture_ids,
+                )
+                .is_some()
+                {
+                    propagated_canvas = Some(root.styles.clone());
+                    clear_bg_fields(&mut root.styles);
+                }
+                break;
+            }
+        }
+
         let mut path = Vec::new();
-        self.children_elements(
+        let mut out = self.children_elements(
             &WebNode {
                 tag: "body".into(),
                 rect: Rect {
@@ -1045,12 +1478,50 @@ impl Converter<'_> {
                 options: vec![],
                 attributes: WebAttributes::default(),
                 styles: WebStyles::default(),
-                children: nodes.to_vec(),
+                children: adjusted,
             },
             &mut path,
             0,
             (0.0, 0.0),
-        )
+        );
+        if let Some(canvas_styles) = propagated_canvas {
+            let canvas_rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height: f64::from(height),
+            };
+            let canvas_node = WebNode {
+                tag: "div".into(),
+                rect: canvas_rect,
+                text: None,
+                src: None,
+                poster: None,
+                href: None,
+                input_type: None,
+                placeholder: None,
+                value: None,
+                alt: None,
+                options: vec![],
+                attributes: WebAttributes::default(),
+                styles: canvas_styles,
+                children: vec![],
+            };
+            let mut backdrop = Element {
+                id: stable_uuid(&format!(
+                    "website:{}:canvas-backdrop",
+                    normalize_url(&self.page.url)
+                )),
+                name: Some("Canvas background".into()),
+                style: self.node_style(&canvas_node, false),
+                ..crate::element_edit::empty_element(ElementKind::Box, canvas_rect)
+            };
+            backdrop.meta.imported_css = self.imported_css_overrides(&canvas_node, false);
+            backdrop.image = css_background_image_url(&canvas_node.styles.background_image)
+                .and_then(|url| self.picture(Some(&url)));
+            out.insert(0, backdrop);
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1070,16 +1541,25 @@ impl Converter<'_> {
         } else {
             ElementLayout::Free
         };
-        Element {
+        let image = if kind == ElementKind::Box {
+            css_background_image_url(&node.styles.background_image)
+                .and_then(|url| self.picture(Some(&url)))
+        } else {
+            None
+        };
+        let mut element = Element {
             id: self.element_id(path, tag),
             style: self.node_style(node, false),
             text: clip_text(text.as_deref().unwrap_or_default()),
             url,
+            image,
             layout,
 
             children,
             ..crate::element_edit::empty_element(kind, rect)
-        }
+        };
+        element.meta.imported_css = self.imported_css_overrides(node, false);
+        element
     }
 
     fn text_element(
@@ -1316,8 +1796,6 @@ pub fn import_website(
     Ok(imported)
 }
 
-/// Capture fresh artwork independently of layout ownership. The import
-/// command renders these elements directly into the new layout's PageCode.
 pub fn import_website_document(
     captures: &[WebCapture],
     picture_ids: &BTreeMap<String, Uuid>,
@@ -1462,6 +1940,8 @@ pub fn import_website_document(
 
         let pointers = behaviour_pointers(plan.desktop, plan);
         script_ranges.push(script_start..imported.reference.len());
+        let page_background = extract_page_background(&plan.desktop.nodes, &colours)
+            .unwrap_or_else(|| "#ffffff".into());
         let page = Page {
             id: plan.page_id,
             name: plan.name.clone(),
@@ -1469,7 +1949,7 @@ pub fn import_website_document(
             included: true,
             output: OutputType::Webpage,
             sizes: layouts.into(),
-            background: "#ffffff".into(),
+            background: page_background,
             appearance: None,
         };
         for pointer in pointers {

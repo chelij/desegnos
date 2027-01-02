@@ -8,8 +8,6 @@ pub(super) fn preview(
 ) -> Option<Project> {
     let page = project.page(page_id).ok()?;
     page.size(size_id)?;
-    // Preview the same breakpoint as export. At an ambiguous width, prefer
-    // the selected artboard (or the first) rather than silently hiding it.
     use std::cmp::Reverse;
     let source = page.sizes.iter().enumerate().filter(|(_, size)| size.width <= width)
         .max_by_key(|(index, size)| (size.width, size.id == size_id, Reverse(*index)))

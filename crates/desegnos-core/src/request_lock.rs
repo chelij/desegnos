@@ -14,8 +14,6 @@ pub struct RequestLayerTarget {
     pub element_id: Uuid,
 }
 
-/// A live inline Request's known write targets. The native job owns this
-/// lease; a Session only holds a weak reference. It is never saved as artwork.
 pub struct RequestLayerLock {
     page: Uuid,
     size: Uuid,
@@ -51,8 +49,6 @@ impl RequestLayerLock {
         self.committed_reorders.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// Lock an entire page (across all of its independent layouts) from initiation
-    /// until the request finishes or is cancelled. Other pages remain editable.
     pub fn lock_page(&self, page_id: Uuid) {
         self.locked_pages
             .write()
@@ -62,8 +58,6 @@ impl RequestLayerLock {
 
     pub(crate) fn scope(&self) -> (Uuid, Uuid) { (self.page, self.size) }
 
-    /// Lock existing layers in exactly this layout, never a same-ID hook on
-    /// another artboard. Draft-only IDs do not acquire a live lease.
     pub fn add_in_layout(&self, project: &Project, page: Uuid, size: Uuid, ids: &[Uuid]) -> Vec<Uuid> {
         let existing: BTreeSet<_> = ids.iter().copied().filter(|id| {
             !project.element_subtree_ids_in_layout(page, size, *id).is_empty()
@@ -186,8 +180,6 @@ impl RequestLayerLock {
     }
 
     pub(crate) fn check_command(&self, project: &Project, command: &Command) -> Result<()> {
-        // Do not hold a read lock while recursively reading it: the request
-        // may be acquiring a write lock to publish newly discovered IDs.
         if let Command::EditBatch { commands, .. } = command {
             for command in commands {
                 crate::validation::ensure(!matches!(command, Command::EditBatch { .. }),
@@ -201,8 +193,22 @@ impl RequestLayerLock {
             if pages.iter().any(|&p| Self::command_touches_page(command, p)) {
                 return Err(Error(PAGE_LOCKED.into()));
             }
+            if let Command::ProjectFindReplace {
+                query,
+                scope,
+                case_sensitive,
+                ..
+            } = command
+                && !pages.is_empty()
+                && crate::project_find_matches(project, query, scope, *case_sensitive)
+                    .iter()
+                    .any(|m| pages.contains(&m.page_id))
+            {
+                return Err(Error(PAGE_LOCKED.into()));
+            }
             if let Command::SetPointerOverlay { pointer_id, .. }
-            | Command::SetPointerScrollToSection { pointer_id, .. } = command
+            | Command::SetPointerScrollToSection { pointer_id, .. }
+            | Command::SetPointerGoToPage { pointer_id, .. } = command
                 && let Some(ptr) = project.pointers.iter().find(|ptr| ptr.id == *pointer_id)
                 && let crate::PointerSource::Element { page_id, .. } = ptr.from
                 && pages.contains(&page_id)
@@ -297,14 +303,13 @@ impl RequestLayerLock {
                 ..
             } => {
                 (*page_id, *size_id) == layout
-                    && Uuid::parse_str(selector_id).is_ok_and(touches_id)
+                    && crate::page_code::selector_target_layer_id(selector_id)
+                        .is_some_and(touches_id)
             }
             Command::RemoveDocumentLayers { page_id, size_id, ids } => {
                 (*page_id, *size_id) == layout && ids.iter().any(|id| touches_id(*id))
             }
             Command::PlaceDocumentLayers { page_id, size_id, placements } => {
-                // `touches_id` checks both locked descendants and locked ancestors,
-                // allowing independent unlocked sibling geometry while A is locked.
                 (*page_id, *size_id) == layout
                     && placements.iter().any(|placement| touches_id(placement.id))
             }
@@ -323,8 +328,6 @@ impl RequestLayerLock {
                 page_id,
                 ids: changed,
             } => *page_id == self.page && changed.iter().any(|id| touches_id(*id)),
-            // These change DOM ancestry and the cascade for the whole affected subtree.
-            // An atomic clipboard move can also remove a subtree from a different layout.
             Command::MoveDocumentClipboard { .. } => true,
             Command::MoveDocumentToReference { page_id,size_id,.. } =>
                 (*page_id,*size_id)==layout,
@@ -397,6 +400,18 @@ impl RequestLayerLock {
                         })
                 }
             }
+            Command::ProjectFindReplace {
+                query,
+                scope,
+                case_sensitive,
+                ..
+            } => crate::project_find_matches(project, query, scope, *case_sensitive)
+                .iter()
+                .any(|m| {
+                    m.page_id == self.page
+                        && m.size_id.is_none_or(|s| s == self.size)
+                        && m.element_id.is_none_or(touches_id)
+                }),
             Command::DeleteItems {
                 elements,
                 page_ids,
@@ -425,7 +440,8 @@ impl RequestLayerLock {
                 )
             }
             Command::SetPointerOverlay { pointer_id, .. }
-            | Command::SetPointerScrollToSection { pointer_id, .. } => project
+            | Command::SetPointerScrollToSection { pointer_id, .. }
+            | Command::SetPointerGoToPage { pointer_id, .. } => project
                 .pointers
                 .iter()
                 .find(|ptr| ptr.id == *pointer_id)
@@ -617,7 +633,6 @@ impl RequestLayerLock {
             let empty = PageCode::default();
             let a = old.code().map(|source| source.as_ref()).unwrap_or(&empty);
             let b = new.code().map(|source| source.as_ref()).unwrap_or(&empty);
-            // Arbitrary script can reach any element, even without an ID in its text.
             if a.js != b.js {
                 return Err(lock_error());
             }
@@ -789,7 +804,7 @@ fn same_path(a: &[Element], b: &[Element], id: Uuid) -> bool {
     }
     if !found {
         return true;
-    } // The target exists only in the authored HTML.
+    }
     a_path.pop() == b_path.pop()
         && a_path.len() == b_path.len()
         && a_path.iter().zip(b_path).all(|(a, b)| {
@@ -870,7 +885,6 @@ mod sibling_lock_tests {
         let rect = Rect { x: 200., y: 0., width: 100., height: 40. };
         let moved_rect = Rect { x: 230., y: 0., width: 100., height: 40. };
 
-        // Unlocked sibling B operations succeed.
         assert!(lock
             .check_command(
                 &project,
@@ -903,7 +917,6 @@ mod sibling_lock_tests {
             )
             .is_ok());
 
-        // Locked A operations are refused.
         assert!(lock
             .check_command(
                 &project,

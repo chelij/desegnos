@@ -1,8 +1,6 @@
 use crate::{LayerAffine, Rect};
 use serde::{Deserialize, Serialize};
 
-/// Center-relative planar transform. The six-value form retains existing project bytes.
-/// Perspective matrices are row-major homogeneous 3×3 matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ArtworkTransform {
@@ -102,7 +100,6 @@ impl ArtworkTransform {
         (det.is_finite() && det != 0.).then(|| Self::from_rows(inv.map(|n| n / det)))
     }
 
-    /// Use a positive unit denominator at the layer center before storing or emitting CSS.
     pub fn centered(self) -> Option<Self> {
         match self {
             Self::Affine(_) => Some(self),
@@ -151,7 +148,6 @@ impl ArtworkTransform {
         }
     }
 
-    /// Map a rectangle to a convex quad in TL, TR, BR, BL order.
     pub fn for_quad(rect: Rect, [tl, tr, br, bl]: [Point; 4]) -> Option<Self> {
         let (x0, y0) = tl;
         let (x1, y1) = tr;

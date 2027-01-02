@@ -16,17 +16,12 @@ pub struct PageCode {
     pub js: String,
 }
 
-/// Canonical source for an editable legacy root that had no live DOM hook.
-/// The fragment belongs to this layout, but is not mounted or exported until
-/// the user explicitly restores it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DormantLayerSource {
     pub html: String,
     pub css: String,
     pub order: usize,
-    // A recovered direct child belongs to a real editable parent, not
-    // to a synthetic top-level container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Uuid>,
 }
@@ -47,6 +42,19 @@ fn next_page_code_version() -> u64 {
 }
 
 #[derive(Debug)]
+pub(crate) struct MeasuredLayerCascade {
+    pub(crate) resolved: BTreeMap<String, String>,
+    pub(crate) raw: BTreeMap<String, String>,
+    pub(crate) priorities: BTreeMap<String, crate::authored_geometry::CascadePriority>,
+    pub(crate) vars: BTreeMap<String, String>,
+}
+
+type MeasuredCascadeEntry = (
+    (Uuid, u64, crate::authored_geometry::BrowserLayerContainers),
+    Arc<MeasuredLayerCascade>,
+);
+
+#[derive(Debug)]
 struct SharedPageCodeInner {
     code: PageCode,
     logical_groups: crate::LogicalGroups,
@@ -55,10 +63,14 @@ struct SharedPageCodeInner {
     version: u64,
     css_ast: OnceLock<Arc<crate::css_ast::CssDocument>>,
     combined_ast: OnceLock<Arc<crate::css_ast::CssDocument>>,
+    has_container_queries: OnceLock<bool>,
     layer_index: OnceLock<Result<Arc<crate::LayerIndex>>>,
     model_slots: OnceLock<bool>,
     picture_ids: OnceLock<BTreeSet<Uuid>>,
     width_declarations: RwLock<Vec<(u64, Arc<BTreeMap<Uuid, BTreeMap<String, String>>>)>>,
+    base_cascade: RwLock<Vec<(u64, Arc<crate::authored_geometry::BaseCascadeCache>)>>,
+    measured_cascade: RwLock<Vec<MeasuredCascadeEntry>>,
+    stroke_geometry: RwLock<Vec<((Uuid, u64), Option<crate::DocumentStrokeGeometry>)>>,
     vector_paint_contexts: RwLock<Vec<(u64,Arc<crate::authored_geometry::VectorPaintContexts>)>>,
     scroll_source_targets: RwLock<Vec<(u64, Arc<crate::pointer_edit::ScrollSourceTargets>)>>,
 }
@@ -73,10 +85,14 @@ impl SharedPageCodeInner {
             version: next_page_code_version(),
             css_ast: OnceLock::new(),
             combined_ast: OnceLock::new(),
+            has_container_queries: OnceLock::new(),
             layer_index: OnceLock::new(),
             model_slots: OnceLock::new(),
             picture_ids: OnceLock::new(),
             width_declarations: RwLock::new(Vec::new()),
+            base_cascade: RwLock::new(Vec::new()),
+            measured_cascade: RwLock::new(Vec::new()),
+            stroke_geometry: RwLock::new(Vec::new()),
             vector_paint_contexts: RwLock::new(Vec::new()),
             scroll_source_targets: RwLock::new(Vec::new()),
         }
@@ -86,9 +102,13 @@ impl SharedPageCodeInner {
         self.version = next_page_code_version();
         self.css_ast = OnceLock::new();
         self.combined_ast = OnceLock::new();
+        self.has_container_queries = OnceLock::new();
         self.layer_index = OnceLock::new();
         self.model_slots = OnceLock::new();
         self.picture_ids = OnceLock::new();
+        self.base_cascade = RwLock::new(Vec::new());
+        self.measured_cascade = RwLock::new(Vec::new());
+        self.stroke_geometry = RwLock::new(Vec::new());
         self.vector_paint_contexts=RwLock::new(Vec::new());
         self.scroll_source_targets=RwLock::new(Vec::new());
         if let Ok(widths) = self.width_declarations.get_mut() {
@@ -124,8 +144,6 @@ impl PartialEq for SharedPageCodeInner {
 
 impl Eq for SharedPageCodeInner {}
 
-/// Copy-on-write wrapper around [`PageCode`] whose lifecycle also owns parsed CSS AST and
-/// cascade caches, keeping undo/redo snapshots independent and automatically invalidating on edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SharedPageCode(Arc<SharedPageCodeInner>);
 
@@ -176,8 +194,7 @@ impl<'de> Deserialize<'de> for SharedPageCode {
         }
         let Envelope { html, css, js, logical_groups, dormant_layers, private_layer_metadata } = Envelope::deserialize(deserializer)?;
         Self::new(PageCode { html, css, js })
-            .with_private_layer_metadata(private_layer_metadata)
-            .and_then(|code| code.with_logical_groups(logical_groups))
+            .with_editor_metadata(logical_groups, private_layer_metadata)
             .and_then(|code| code.with_dormant_layers(dormant_layers))
             .map_err(serde::de::Error::custom)
     }
@@ -207,6 +224,62 @@ fn index_dormant_layers(active: &SharedPageCode, layers: &DormantLayers) -> Resu
     Ok(ids)
 }
 
+fn validate_private_layer_metadata(
+    index: &crate::LayerIndex,
+    labels: &crate::PrivateLayerMetadata,
+) -> Result<()> {
+    for (&id, properties) in labels {
+        crate::validation::ensure(
+            index.get(id).is_some()
+                && (properties.label.is_some()
+                    || properties.locked.is_some()
+                    || properties.kind.is_some()
+                    || properties.visible.is_some()
+                    || properties.aspect_ratio_locked.is_some()),
+            "Private metadata must belong to a live document layer and name at least one property.",
+        )?;
+        crate::validation::ensure(
+            properties.logical_hidden.is_none() || properties.visible.is_some(),
+            "Private logical visibility requires a private visibility value.",
+        )?;
+        if let Some(label) = properties.label.as_deref().filter(|label| !label.is_empty()) {
+            crate::validation::validate_text(
+                label,
+                "Layer name",
+                crate::limits::MAX_ELEMENT_NAME_CHARS,
+                false,
+            )?;
+        }
+        if let Some(kind) = properties.kind.as_deref() {
+            crate::validation::ensure(
+                matches!(
+                    kind,
+                    "box"
+                        | "group"
+                        | "ellipse"
+                        | "line"
+                        | "path"
+                        | "text"
+                        | "button"
+                        | "link"
+                        | "image"
+                        | "checkbox"
+                        | "radio"
+                        | "input"
+                        | "textarea"
+                        | "audio"
+                        | "video"
+                        | "embed"
+                        | "select"
+                        | "code"
+                ),
+                "Invalid private layer kind.",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_dormant_parent(live: &crate::LayerIndex, parent: Option<Uuid>) -> Result<()> {
     crate::validation::ensure(parent.is_none_or(|id| {
         live.get(id).is_some_and(|entry| {
@@ -214,6 +287,65 @@ fn validate_dormant_parent(live: &crate::LayerIndex, parent: Option<Uuid>) -> Re
                 && matches!(entry.tag.as_str(), "div" | "section" | "main" | "article" | "aside" | "header" | "footer" | "nav")
         })
     }), "A recovered child needs its original document container. Restore the child before changing or removing that container.")
+}
+
+fn hash_html_str(html: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DOM_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn dom_parse_count() -> usize {
+    DOM_PARSE_COUNT.with(|c| c.get())
+}
+
+type SharedDomEntry = (u64, std::rc::Rc<dom_query::Document>);
+type HtmlDomEntry = (u64, usize, String, std::rc::Rc<dom_query::Document>);
+
+thread_local! {
+    static SHARED_DOM_CACHE: std::cell::RefCell<Vec<SharedDomEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static HTML_DOM_CACHE: std::cell::RefCell<Vec<HtmlDomEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn cached_dom_for_html(html: &str) -> std::rc::Rc<dom_query::Document> {
+    let hash = hash_html_str(html);
+    let len = html.len();
+    if let Some(cached) = HTML_DOM_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut()
+            && let Some(pos) = cache
+                .iter()
+                .position(|(h, l, text, _)| *h == hash && *l == len && text == html)
+        {
+            if pos > 0 {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry);
+            }
+            return Some(std::rc::Rc::clone(&cache[0].3));
+        }
+        None
+    }) {
+        return cached;
+    }
+    #[cfg(test)]
+    DOM_PARSE_COUNT.with(|c| c.set(c.get() + 1));
+    let doc = std::rc::Rc::new(dom_query::Document::from(html));
+    HTML_DOM_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.retain(|(h, l, text, _)| !(*h == hash && *l == len && text == html));
+            cache.insert(0, (hash, len, html.to_owned(), std::rc::Rc::clone(&doc)));
+            cache.truncate(8);
+        }
+    });
+    doc
 }
 
 impl SharedPageCode {
@@ -225,8 +357,6 @@ impl SharedPageCode {
         &self.0.logical_groups
     }
 
-    /// Attach logical memberships to this document snapshot without adding
-    /// attributes, nodes, scripts, styles or any second geometry tree.
     pub fn with_logical_groups(mut self, groups: crate::LogicalGroups) -> Result<Self> {
         if self.0.logical_groups != groups {
             let index = crate::LayerIndex::parse_with_editor(&self.html,&groups,self.private_layer_metadata())?;
@@ -239,30 +369,33 @@ impl SharedPageCode {
         Ok(self)
     }
 
-    /// Editor properties that cannot live in the authored DOM without
-    /// changing CSS/JS. These never contribute nodes or paint.
     pub fn private_layer_metadata(&self) -> &crate::PrivateLayerMetadata {
         &self.0.private_layer_metadata
+    }
+
+    pub fn with_editor_metadata(
+        mut self,
+        groups: crate::LogicalGroups,
+        labels: crate::PrivateLayerMetadata,
+    ) -> Result<Self> {
+        if self.0.logical_groups == groups && *self.0.private_layer_metadata == labels {
+            return Ok(self);
+        }
+        let index = crate::LayerIndex::parse_with_editor(&self.html, &groups, &labels)?;
+        validate_private_layer_metadata(&index, &labels)?;
+        let inner = Arc::make_mut(&mut self.0);
+        inner.invalidate();
+        inner.logical_groups = groups;
+        inner.private_layer_metadata = Arc::new(labels);
+        let _ = inner.layer_index.set(Ok(Arc::new(index)));
+        self.validate_dormant_layers()?;
+        Ok(self)
     }
 
     pub fn with_private_layer_metadata(mut self, labels: crate::PrivateLayerMetadata) -> Result<Self> {
         if *self.0.private_layer_metadata == labels { return Ok(self); }
         let index = crate::LayerIndex::parse_with_editor(&self.html,self.logical_groups(),&labels)?;
-        for (&id, properties) in &labels {
-            crate::validation::ensure(index.get(id).is_some() && (properties.label.is_some() || properties.locked.is_some() || properties.kind.is_some() || properties.visible.is_some()),
-                "Private metadata must belong to a live document layer and name at least one property.")?;
-            crate::validation::ensure(properties.logical_hidden.is_none() || properties.visible.is_some(),
-                "Private logical visibility requires a private visibility value.")?;
-            if let Some(label) = properties.label.as_deref().filter(|label| !label.is_empty()) {
-                crate::validation::validate_text(label, "Layer name", crate::limits::MAX_ELEMENT_NAME_CHARS, false)?;
-            }
-            if let Some(kind) = properties.kind.as_deref() {
-                crate::validation::ensure(matches!(kind,
-                    "box" | "group" | "ellipse" | "line" | "path" | "text" | "button" | "link"
-                    | "image" | "checkbox" | "radio" | "input" | "textarea" | "audio" | "video"
-                    | "embed" | "select" | "code"), "Invalid private layer kind.")?;
-            }
-        }
+        validate_private_layer_metadata(&index, &labels)?;
         let inner = Arc::make_mut(&mut self.0);
         inner.invalidate();
         inner.private_layer_metadata = Arc::new(labels);
@@ -328,17 +461,43 @@ impl SharedPageCode {
         }
     }
 
-    /// Monotonic version identifying this exact buffer allocation and mutation generation.
     pub fn version(&self) -> u64 {
         self.0.version
     }
 
-    /// True when both handles point to the exact same unmutated `SharedPageCode` snapshot.
+    pub(crate) fn with_dom<R>(&self, f: impl FnOnce(&dom_query::Document) -> R) -> R {
+        let ver = self.0.version;
+        let doc = if let Some(cached) = SHARED_DOM_CACHE.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut()
+                && let Some(pos) = cache.iter().position(|(v, _)| *v == ver)
+            {
+                if pos > 0 {
+                    let entry = cache.remove(pos);
+                    cache.insert(0, entry);
+                }
+                return Some(std::rc::Rc::clone(&cache[0].1));
+            }
+            None
+        }) {
+            cached
+        } else {
+            let parsed = cached_dom_for_html(self.0.code.html.as_str());
+            SHARED_DOM_CACHE.with(|cell| {
+                if let Ok(mut cache) = cell.try_borrow_mut() {
+                    cache.retain(|(v, _)| *v != ver);
+                    cache.insert(0, (ver, std::rc::Rc::clone(&parsed)));
+                    cache.truncate(8);
+                }
+            });
+            parsed
+        };
+        f(&doc)
+    }
+
     pub fn same_snapshot(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0) && self.0.version == other.0.version
     }
 
-    /// CSS or JS changes cannot invalidate the DOM's layer identities.
     pub(crate) fn same_layer_structure(&self, other: &Self) -> bool {
         self.same_snapshot(other) || self.html == other.html && self.logical_groups() == other.logical_groups()
             && self.private_layer_metadata() == other.private_layer_metadata()
@@ -352,7 +511,6 @@ impl SharedPageCode {
         }
     }
 
-    /// The layer projection is constructed from the real DOM, not the old element tree.
     pub fn layer_index(&self) -> Result<Arc<crate::LayerIndex>> {
         self.0
             .layer_index
@@ -363,10 +521,6 @@ impl SharedPageCode {
             .clone()
     }
 
-    /// A legacy slot is an actual template with an editor hook. Unhooked
-    /// templates are ordinary inert author markup: the historical renderer
-    /// never expanded them. Preserve their attributes and sibling positions
-    /// rather than changing authored selectors merely to delete a marker.
     pub(crate) fn has_model_slots(&self) -> bool {
         *self.0.model_slots.get_or_init(|| {
             crate::code_index::contains_model_slot_marker(&self.html)
@@ -375,7 +529,6 @@ impl SharedPageCode {
         })
     }
 
-    /// Reserved local picture paths in the source, independent of the layer mirror.
     pub(crate) fn referenced_picture_ids(&self) -> &BTreeSet<Uuid> {
         self.0.picture_ids.get_or_init(|| {
             let mut ids = BTreeSet::new();
@@ -386,17 +539,26 @@ impl SharedPageCode {
         })
     }
 
-    /// Returns the parsed AST for `self.css`, initialized lazily and cached for this allocation.
     pub fn css_ast(&self) -> Arc<crate::css_ast::CssDocument> {
         Arc::clone(self.0.css_ast.get_or_init(|| {
             Arc::new(crate::css_ast::CssDocument::parse(&self.0.code.css))
         }))
     }
 
-    /// Returns the combined CSS AST (`<style>` blocks in `self.html` + `self.css`), reusing
-    /// [`Self::css_ast`] whenever `self.html` contains no inline `<style>` tags.
     pub fn has_container_queries(&self) -> bool {
-        self.combined_css_ast().rules.iter().any(|rule| rule.has_container_query())
+        *self.0.has_container_queries.get_or_init(|| {
+            if !self.0.code.css.contains("@container")
+                && !self.0.code.html.contains("@container")
+                && !self.0.code.css.contains("@CONTAINER")
+                && !self.0.code.html.contains("@CONTAINER")
+            {
+                return false;
+            }
+            self.combined_css_ast()
+                .rules
+                .iter()
+                .any(|rule| rule.has_container_query())
+        })
     }
 
     pub(crate) fn combined_css_ast(&self) -> Arc<crate::css_ast::CssDocument> {
@@ -409,6 +571,81 @@ impl SharedPageCode {
             else { return base; };
             Arc::new(crate::css_ast::CssDocument::merge_ordered([&inline_doc, base.as_ref()]))
         }))
+    }
+
+    pub(crate) fn cached_base_cascade(
+        &self,
+        width: f64,
+    ) -> Arc<crate::authored_geometry::BaseCascadeCache> {
+        let width = crate::authored_geometry::normalized_viewport_width(width);
+        let key = width.to_bits();
+        if let Ok(cache) = self.0.base_cascade.read()
+            && let Some((_, value)) = cache.iter().find(|(k, _)| *k == key)
+        {
+            return Arc::clone(value);
+        }
+        let value = Arc::new(crate::authored_geometry::compute_base_cascade(self, width));
+        if let Ok(mut cache) = self.0.base_cascade.write() {
+            cache.retain(|(k, _)| *k != key);
+            cache.insert(0, (key, Arc::clone(&value)));
+            cache.truncate(4);
+        }
+        value
+    }
+
+    pub(crate) fn cached_measured_cascade(
+        &self,
+        id: Uuid,
+        width: f64,
+        geometry: &crate::authored_geometry::BrowserLayerContainers,
+    ) -> Arc<MeasuredLayerCascade> {
+        let width = crate::authored_geometry::normalized_viewport_width(width);
+        let key_w = width.to_bits();
+        if let Ok(cache) = self.0.measured_cascade.read()
+            && let Some((_, value)) = cache
+                .iter()
+                .find(|((cid, cw, cg), _)| *cid == id && *cw == key_w && cg == geometry)
+        {
+            return Arc::clone(value);
+        }
+        let (mut vals, mut prios, mut vars) =
+            crate::authored_geometry::measured_layer_declarations(self, id, width, geometry);
+        let mut raw_all =
+            crate::authored_geometry::measured_raw_layer_declarations(self, id, width, geometry);
+        let value = Arc::new(MeasuredLayerCascade {
+            resolved: vals.remove(&id).unwrap_or_default(),
+            raw: raw_all.remove(&id).unwrap_or_default(),
+            priorities: prios.remove(&id).unwrap_or_default(),
+            vars: vars.remove(&id).unwrap_or_default(),
+        });
+        if let Ok(mut cache) = self.0.measured_cascade.write() {
+            cache.retain(|((cid, cw, cg), _)| !(*cid == id && *cw == key_w && cg == geometry));
+            cache.insert(0, ((id, key_w, geometry.clone()), Arc::clone(&value)));
+            cache.truncate(8);
+        }
+        value
+    }
+
+    pub(crate) fn cached_stroke_geometry(
+        &self,
+        id: Uuid,
+        width: f64,
+        compute: impl FnOnce() -> Option<crate::DocumentStrokeGeometry>,
+    ) -> Option<crate::DocumentStrokeGeometry> {
+        let width_key = crate::authored_geometry::normalized_viewport_width(width).to_bits();
+        let key = (id, width_key);
+        if let Ok(cache) = self.0.stroke_geometry.read()
+            && let Some((_, value)) = cache.iter().find(|(k, _)| *k == key)
+        {
+            return value.clone();
+        }
+        let value = compute();
+        if let Ok(mut cache) = self.0.stroke_geometry.write() {
+            cache.retain(|(k, _)| *k != key);
+            cache.insert(0, (key, value.clone()));
+            cache.truncate(16);
+        }
+        value
     }
 
     pub(crate) fn cached_vector_paint_contexts(&self,width:f64)->Arc<crate::authored_geometry::VectorPaintContexts>{
@@ -569,7 +806,6 @@ pub(crate) fn scan_blocks(css: &str) -> Vec<CssBlock> {
                 stmt_start = i;
             }
             b'{' if parens == 0 => {
-                // Edits own the rule, leaving preceding comments and whitespace intact.
                 let header_end = i;
                 let header = strip_leading_comments_and_ws(&css[stmt_start..header_end]);
                 let body_start = i + 1;
@@ -646,9 +882,6 @@ pub(crate) struct RemovedHooks<'a> {
 }
 
 impl RemovedHooks<'_> {
-    /// A mandatory, positive selector anchor can no longer match. A
-    /// reference in :not(), a declaration, or an arbitrary class isn't
-    /// evidence of ownership.
     fn owns_selector(&self, selector: &lightningcss::selector::Selector<'_>) -> bool {
         use lightningcss::selector::Component;
         use parcel_selectors::attr::{AttrSelectorOperator, ParsedAttrSelectorOperation};
@@ -702,7 +935,6 @@ impl RemovedHooks<'_> {
                 _ => true,
             })
         }
-        // Bound work on arbitrarily large or deeply nested authored selectors.
         if header.len() > 16 * 1024 || header.bytes().filter(|&ch| ch == b'(').take(33).count() > 32 {
             return None;
         }
@@ -757,7 +989,6 @@ pub(crate) fn remove_layer_css(
                 {
                     edits.push((block.body_start..block.body_end, body));
                 }
-                // Keyframes, layer declaration order, and other global rules remain owned by the page.
                 continue;
             }
             if !header.contains(['#', '[', '\\', '.']) {
@@ -804,10 +1035,6 @@ pub(crate) fn remove_layer_css(
         }
         Some(output)
     }
-    // A priority-preserving rest edit can live inside a nested style rule
-    // (not just an at-rule). Its explicit ownership is recorded by the
-    // fallback. Remove those selected-layer rules without touching other
-    // declarations or recursively deleting arbitrary authored nesting.
     let mut prepared=css.to_owned();
     for &id in hooks.layers {
         for (property,value) in crate::css_ast::rest_priority_override_values(css,id) {
@@ -818,9 +1045,6 @@ pub(crate) fn remove_layer_css(
     walk(&prepared, hooks, 0, removed).or_else(|| (prepared!=css).then_some(prepared))
 }
 
-// A static DOM cannot enter interaction states or contain pseudo-elements.
-// Match their originating element, but leave attribute values and functional
-// pseudo-classes (such as :not([aria-hidden])) alone.
 fn selector_for_static_dom(selector: &str) -> String {
     let bytes = selector.as_bytes();
     let mut result = String::new();
@@ -888,7 +1112,6 @@ fn visit_matching_rules(
         let source = &css[block.header_start..block.block_end];
         let header = css[block.header_start..block.header_end].trim_end();
         if header.starts_with('@') {
-            // Do not send sibling rules from this conditional block.
             if wrappers.len() < 16
                 && ["@media", "@supports", "@container", "@layer"]
                     .iter()
@@ -900,7 +1123,6 @@ fn visit_matching_rules(
                                 .starts_with(|c: char| c.is_whitespace() || c == '(')
                     })
             {
-                // The recursive call borrows both this header and the outer headers.
                 let mut nested = wrappers.to_vec();
                 nested.push(header);
                 if !visit_matching_rules(
@@ -1063,8 +1285,6 @@ pub(crate) fn document_uses_style_variables(
     use crate::css_ast::{css_animation_names, css_variable_references};
 
     fn script_references(source: &str) -> impl Iterator<Item = &str> {
-        // Scripts can read or write tokens through arbitrary selectors.
-        // Keep exact names across the layout when their target is unknown.
         source.split(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_'))
             .filter(|name| name.starts_with("--"))
     }
@@ -1137,8 +1357,6 @@ pub(crate) fn document_uses_style_variables(
             let value = if references.is_empty() {
                 decl.value
             } else {
-                // Resolve aliases in the node's inheritance chain. If multiple
-                // conditional values could win, keep the conservative fallback.
                 let mut context = std::collections::BTreeMap::new();
                 let mut seen = HashSet::new();
                 let mut ancestor = Some(node);
@@ -1287,9 +1505,6 @@ fn static_animation_aliases_and_dynamic_script_names_are_distinguished() {
     assert!(document_uses_style_variables(&code, Some(&ids), &["--token-script-gap".into()]));
 }
 
-/// Visits rules that match focused elements or their children, in source order.
-/// Bounds matching to the first 256 descendants so a large selected container
-/// cannot turn context assembly into a whole-page style calculation.
 pub fn visit_focused_css_rules(
     code: &PageCode,
     ids: &[Uuid],
@@ -1333,8 +1548,6 @@ pub fn visit_focused_css_rules(
     visit_matching_rules(&code.css, &nodes, &[], max_rule_bytes, &mut visit);
 }
 
-/// Directly named layer CSS changes, including :hover and ::before/::after.
-/// Arbitrary selectors, keyframes and JS are page edits, not inferred layer edits.
 pub fn changed_layer_css(before: &str, after: &str) -> Vec<Uuid> {
     type Rules<'a> = BTreeMap<Uuid, Vec<(Vec<&'a str>, &'a str, Vec<(String, String)>)>>;
 
@@ -1382,6 +1595,44 @@ pub fn changed_layer_css(before: &str, after: &str) -> Vec<Uuid> {
         .into_iter().filter(|id| old.get(id) != next.get(id)).collect()
 }
 
+pub(crate) fn layer_css_rules_changed(before: &str, after: &str, id: Uuid) -> bool {
+    let needle = id.to_string();
+    if !before.contains(&needle) && !after.contains(&needle) {
+        return false;
+    }
+    type LayerSignature = Vec<(Vec<String>, String, Vec<(String, String)>)>;
+    fn walk(css: &str, needle: &str, wrappers: &mut Vec<String>, out: &mut LayerSignature) {
+        for block in scan_blocks(css) {
+            let header = normalized_header(css, &block);
+            let body = &css[block.body_start..block.body_end];
+            if wrappers.len() < 16
+                && ["@media", "@supports", "@container", "@layer", "@scope"]
+                    .iter()
+                    .any(|prefix| {
+                        header.strip_prefix(prefix).is_some_and(|text| {
+                            text.is_empty() || text.starts_with(|c: char| c.is_whitespace() || c == '(')
+                        })
+                    })
+            {
+                let scope_hit = header.starts_with("@scope") && header.contains(needle);
+                wrappers.push(header);
+                if scope_hit {
+                    out.push((wrappers.clone(), "@scope-body".into(), vec![("raw".into(), body.trim().to_owned())]));
+                }
+                walk(body, needle, wrappers, out);
+                wrappers.pop();
+            } else if header.contains(needle) {
+                out.push((wrappers.clone(), header, parse_declarations(body)));
+            }
+        }
+    }
+    let mut old = Vec::new();
+    let mut next = Vec::new();
+    walk(before, &needle, &mut Vec::new(), &mut old);
+    walk(after, &needle, &mut Vec::new(), &mut next);
+    old != next || read_managed_css(before, &needle, None) != read_managed_css(after, &needle, None)
+}
+
 fn normalized_header(css: &str, block: &CssBlock) -> String {
     let raw = &css[block.header_start..block.header_end];
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1399,10 +1650,18 @@ fn split_selector_state(selector_id: &str) -> (&str, &str) {
     {
         return selector_id.split_at(base.len());
     }
+    if selector_id.len() > 36
+        && selector_id.is_char_boundary(36)
+        && Uuid::parse_str(&selector_id[..36]).is_ok()
+        && matches!(selector_id.as_bytes()[36], b':' | b'[' | b' ' | b'>')
+    {
+        return selector_id.split_at(36);
+    }
     for suffix in [
         "::before",
         "::after",
         ":focus-visible",
+        ":focus-within",
         "[aria-checked=\"true\"]",
         "[aria-disabled=\"true\"]",
         ":hover",
@@ -1418,6 +1677,24 @@ fn split_selector_state(selector_id: &str) -> (&str, &str) {
         }
     }
     (selector_id, "")
+}
+
+pub(crate) fn selector_target_layer_id(selector_id: &str) -> Option<Uuid> {
+    let (_, stripped) = split_managed_attr(selector_id.trim());
+    let (base, _) = split_selector_state(stripped);
+    if let Ok(id) = Uuid::parse_str(base) {
+        return Some(id);
+    }
+    if stripped.len() >= 36
+        && stripped.is_char_boundary(36)
+        && stripped
+            .as_bytes()
+            .get(36)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-')
+    {
+        return Uuid::parse_str(&stripped[..36]).ok();
+    }
+    None
 }
 
 fn split_managed_attr(selector_id: &str) -> (&'static str, &str) {
@@ -1449,7 +1726,7 @@ fn visit_declarations(body: &str, mut visit: impl FnMut(&str, std::ops::Range<us
     visit_declaration_chunks(body, |prop, value, _| visit(prop, value));
 }
 
-fn visit_declaration_chunks(
+pub(crate) fn visit_declaration_chunks(
     body: &str, mut visit: impl FnMut(&str, std::ops::Range<usize>, std::ops::Range<usize>),
 ) {
     let bytes = body.as_bytes();
@@ -1482,8 +1759,6 @@ fn visit_declaration_chunks(
     }
 }
 
-/// Reveal an editor-hidden layer without removing another authored display
-/// value or touching neighboring declarations (including strings and URLs).
 pub(crate) fn without_single_literal_inline_hide(style: &str) -> Option<String> {
     let mut display = Vec::new();
     visit_declaration_chunks(style, |name, value, declaration| {
@@ -1522,6 +1797,11 @@ fn generated_boundary(css: &str, blocks: &[CssBlock]) -> Option<usize> {
         css[b.header_start..b.header_end].trim_end() == ".desegnos-page"
             && declaration_value(&css[b.body_start..b.body_end], "--desegnos-unit").is_some()
     })
+}
+
+pub(crate) fn has_generated_boundary(css: &str) -> bool {
+    let blocks = scan_blocks(css);
+    generated_boundary(css, &blocks).is_some()
 }
 
 fn generated_viewport(css: &str, blocks: &[CssBlock]) -> Option<usize> {
@@ -1580,9 +1860,7 @@ fn shared_token_usage<'a>(
     (defined, referenced)
 }
 
-/// Refresh the generated project tokens in emitted CSS without rewriting
-/// authored declarations. New tokens get defaults only where referenced and
-/// not yet defined by either the generator or the author.
+#[cfg(test)]
 pub(crate) fn refresh_generated_style_tokens(css: &mut String, generated: &str, html: &str, editor_palette: bool) {
     refresh_generated_style_tokens_except(css,generated,html,editor_palette,&BTreeSet::new());
 }
@@ -1629,10 +1907,6 @@ pub(crate) fn refresh_generated_style_tokens_except(css:&mut String,generated:&s
         });
     }
     let (defined, referenced) = shared_token_usage(css, &tokens);
-    // Inline rich runs and authored style tags reference the same project
-    // tokens as external CSS. Parse real style content, not visible text,
-    // scripts or quoted attribute strings; only emit referenced colour/text
-    // defaults at render time, never mutate stored layout CSS.
     let mut inline_references=HashSet::new();
     if html.as_bytes().windows(4).any(|w|w.eq_ignore_ascii_case(b"var(")){
         let document=dom_query::Document::from(html);
@@ -1663,8 +1937,6 @@ pub(crate) fn refresh_generated_style_tokens_except(css:&mut String,generated:&s
             defaults.push(';');
         }
     }
-    // A new shared font variant may need its bundled face, already prepared by
-    // the same generator. Keep existing face rules, including author overrides.
     let font_face = |css: &str, b: &CssBlock| css[b.header_start..b.header_end].trim_end() == "@font-face";
     let face_values = |body: &str| {
         ["font-family", "font-weight", "font-style"]
@@ -1723,8 +1995,6 @@ pub(crate) fn refresh_generated_style_tokens_except(css:&mut String,generated:&s
     }
 } 
 
-/// Old generator-owned media block immediately following its root and before
-/// the common layer scaffold. Never rewrite an arbitrary authored dark rule.
 fn strip_legacy_generated_dark_tokens(css:&mut String){
     let blocks=scan_blocks(css);
     let Some(root)=generated_root(css,&blocks)else{return};
@@ -1744,15 +2014,10 @@ fn strip_legacy_generated_dark_tokens(css:&mut String){
     }
 }
 
-/// Optional palette variants live in the lowest-priority author layer, so
-/// authored definitions win even with author layers or inline declarations.
-/// Remove the base token only from the proven generator-owned root.
 pub(crate) fn materialize_colour_modes(css:&mut String,html:&str,styles:&crate::ProjectStyles,fixed:Option<bool>,include_all:bool){
     strip_legacy_generated_dark_tokens(css);
     let keys=colour_mode_keys(styles);
     if keys.is_empty(){return}
-    // Website output keeps its existing used-only UUID defaults. Aliases are
-    // the public named palette; editor and scripts can reference any swatch.
     let declarations=keys.iter().map(|key|(key.clone(),0..0)).collect::<BTreeMap<_,_>>();
     let mut used=shared_token_usage(css,&declarations).1.into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
     if html.as_bytes().windows(4).any(|w|w.eq_ignore_ascii_case(b"var(")){
@@ -1773,7 +2038,6 @@ pub(crate) fn materialize_colour_modes(css:&mut String,html:&str,styles:&crate::
         });
         for span in spans.into_iter().rev(){css.replace_range(span,"");}
     }
-    // A layer order statement may precede @import, but charset stays first.
     let offset=if css.as_bytes().starts_with(&[0xef,0xbb,0xbf]){3}else{0};
     let at=if css[offset..].starts_with("@charset "){css[offset..].find(';').map_or(offset,|n|offset+n+1)}else{offset};
     css.insert_str(at,"@layer desegnos-project-colour-defaults;\n");
@@ -1805,7 +2069,6 @@ fn colour_mode_declarations(styles:&crate::ProjectStyles,usage:Option<(&BTreeSet
             }
         }
     }
-    // Old dark-only named tokens have no Light owner; preserve them.
     for variant in &styles.tokens.dark_colours{
         if styles.colours.iter().any(|c|styles.dark_colour_style(c.id).is_some_and(|d|d.id==variant.id)){continue}
         let key=format!("--token-{}",crate::web_codegen::token_slug(&variant.name));
@@ -1815,11 +2078,6 @@ fn colour_mode_declarations(styles:&crate::ProjectStyles,usage:Option<(&BTreeSet
     ((light,dark,ordinary),keys)
 }
 
-/// A token-like literal is not necessarily a CSS dependency. Do not reject
-/// deletion solely because an inert string or JS comment spells var(--...).
-/// When the script actually contains that token, require a narrow positive
-/// proof before freezing the document's CSS; unknown executable contexts can
-/// apply the literal later and cannot be safely rewritten by detach.
 fn script_token_context_unsafe(source:&str,property:&str)->bool{
     use swc_common::{FileName,SourceMap};
     use swc_ecma_ast::{AssignOp,AssignTarget,Expr,Lit,MemberProp,Pat,SimpleAssignTarget,Stmt};
@@ -1831,8 +2089,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
     let mut errors=Vec::new();
     let Ok(program)=swc_ecma_parser::parse_file_as_program(&file,swc_ecma_parser::Syntax::Es(Default::default()),swc_ecma_ast::EsVersion::latest(),None,&mut errors)else{return mentions(source)};
     if !errors.is_empty(){return mentions(source);}
-    // Comments never reach the AST. Escaped or literal occurrences in
-    // executable values are handled by the positive storage proof below.
     #[derive(Default)]
     struct Bindings{counts:BTreeMap<String,usize>,lexical:HashSet<String>}
     impl Visit for Bindings{
@@ -1868,9 +2124,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
     fn global_member(member:&swc_ecma_ast::MemberExpr)->bool{
         member.obj.as_ident().is_some_and(|i|matches!(i.sym.as_ref(),"window"|"globalThis"|"self"))
     }
-    // Prove storage is unread in the complete provided program, not that
-    // unrelated handlers are absent. A dynamic global lookup/reference escape
-    // or eval can read unknown names, so deny the proof in that case.
     #[derive(Default)]
     struct Reads{
         identifiers:BTreeMap<String,usize>,members:BTreeMap<String,usize>,strings:BTreeMap<String,usize>,
@@ -1890,8 +2143,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
         }
         fn visit_member_expr(&mut self,m:&swc_ecma_ast::MemberExpr){
             if global_member(m){self.direct_globals+=1;}
-            // Count a read through *any* receiver. document.defaultView.foo,
-            // parent.foo, an alias or reflective key can read window.foo.
             if let Some(name)=member_key(m){
                 *self.members.entry(name.to_owned()).or_default()+=1;
                 if matches!(name,"defaultView"|"parentWindow"){self.uncertain_global=true;}
@@ -1922,8 +2173,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
             c.visit_children_with(self);
         }
         fn visit_module_decl(&mut self,d:&swc_ecma_ast::ModuleDecl){
-            // An imported/exported binding can be consumed outside this
-            // supplied program. Do not claim it is unread.
             self.dynamic_execution=true;
             d.visit_children_with(self);
         }
@@ -1950,8 +2199,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
                 if storage&&self.bindings.counts.get(name)==Some(&1)
                     &&self.reads.count(name)==1
                     &&d.init.as_deref().and_then(|e|script_static_string(e,self.constants,32)).is_some(){
-                    // No statement reads this binding. It is only literal
-                    // storage, including concatenations or templates.
                     return;
                 }
             }
@@ -1964,8 +2211,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
                 &&self.reads.member_count(name)==1&&self.reads.count(name)==0
                 &&self.reads.string_count(name)==usize::from(matches!(member.prop,MemberProp::Computed(_)))
                 &&script_static_string(&a.right,self.constants,32).is_some(){
-                // Exact global storage written once and never read, with no
-                // escaped global reference or dynamic member access.
                 return;
             }
             a.visit_children_with(self);
@@ -1995,8 +2240,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
         },
         _=>false,
     };
-    // The entire program is literal storage, with no reads, calls, style/DOM
-    // assignments or CSSOM writes. Nothing in it can apply the token.
     !match &program{
         swc_ecma_ast::Program::Script(s)=>s.body.iter().all(&inert),
         swc_ecma_ast::Program::Module(m)=>m.body.iter().all(|i|i.as_stmt().is_some_and(&inert)),
@@ -2004,12 +2247,6 @@ fn script_token_context_unsafe(source:&str,property:&str)->bool{
 }
 
 
-/// For a destructive colour detach, prove all supplied execution is closed
-/// over inspectable source. Unknown calls, dynamic executable markup/URL
-/// writes, modules and reflective evaluation are not a proof of non-use.
-/// Ordinary local callbacks that only change literal paint/text/data remain
-/// usable; this is deliberately a positive subset rather than a denylist of
-/// ever-growing ways to load or construct JavaScript.
 fn script_execution_is_closed(source:&str)->bool{
     script_execution_is_closed_for(source,false)
 }
@@ -2045,8 +2282,6 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
         }
     }
     fn callback(e:&Expr)->bool{matches!(e,Expr::Fn(_)|Expr::Arrow(_))}
-    // A literal query for a different CSS property is inspectable and
-    // does not become opaque merely because it feeds another paint control.
     fn style_read(e:&Expr)->bool{
         matches!(e,Expr::Call(c) if style_read_call(c))
     }
@@ -2059,9 +2294,6 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
         }
         false
     }
-    // Only a single literal dataset assignment on the registered event's
-    // currentTarget is transparent here. Arbitrary callbacks, computed keys
-    // or receiver aliases are not inferred from their spelling.
     fn static_event_dataset_callback(e:&Expr)->bool{
         use swc_ecma_ast::{ArrowFunctionBody,Pat,Stmt};
         let Expr::Arrow(arrow)=e else{return false};
@@ -2100,8 +2332,6 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
         fn visit_new_expr(&mut self,_:&swc_ecma_ast::NewExpr){self.opaque=true;}
         fn visit_tagged_tpl(&mut self,_:&swc_ecma_ast::TaggedTpl){self.opaque=true;}
         fn visit_opt_chain_expr(&mut self,chain:&swc_ecma_ast::OptChainExpr){
-            // A checked optional event registration is the same operation as
-            // a non-optional registration, or a no-op for a missing element.
             fn event_member(expr:&Expr)->Option<&swc_ecma_ast::MemberExpr>{
                 match expr{
                     Expr::Member(m)=>Some(m),
@@ -2141,10 +2371,7 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
                             Some("setTimeout"|"setInterval") if matches!(receiver,Some("window"|"globalThis"|"self"))=>
                                 matches!(args.as_slice(),[f] if callback(f))||matches!(args.as_slice(),[f,t] if callback(f)&&literal(t)),
                             Some("log"|"info"|"warn"|"error"|"debug") if receiver==Some("console")=>args.iter().all(|a|literal(a)),
-                            // Known style accessor with a specific literal
-                            // property is already checked by dependency AST.
                             Some("getPropertyValue"|"getPropertyPriority"|"trim")=>style_read_call(c),
-                            // These callbacks do not evaluate their arguments.
                             Some("toggleAttribute"|"removeAttribute") if document_element(&m.obj)=>
                                 matches!(args.as_slice(),[a] if matches!(a.as_lit().and_then(Lit::as_str).and_then(|s|s.value.as_str()),Some("hidden"|"disabled"|"open"))),
                             Some("setAttribute") if document_element(&m.obj)=>
@@ -2163,17 +2390,12 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
             let allowed=a.op==AssignOp::Assign&&match &a.left{
                 AssignTarget::Simple(SimpleAssignTarget::Ident(id))=>self.locals.lexical.contains(id.id.sym.as_ref())&&literal(&a.right),
                 AssignTarget::Simple(SimpleAssignTarget::Member(m))=>{
-                    // Literal global storage can be proved unread by the
-                    // separate token dataflow pass. Do not accept replacement
-                    // of browser globals as a safe storage operation.
                     if matches!(name(&m.obj),Some("window"|"globalThis"|"self")){
                         key(m).is_some_and(|k|!matches!(k,"location"|"document"|"window"|"self"|"globalThis"|"top"|"parent"|"frames"|"eval"|"Function"|"setTimeout"|"setInterval"|"getComputedStyle"))&&literal(&a.right)
                     }else if document_element(&m.obj){
                         key(m).is_some_and(|k|matches!(k,"textContent"|"innerText"|"className"|"id"|"title"|"hidden"|"disabled"|"value"|"checked")&&literal(&a.right)
                             ||k.starts_with("on")&&callback(&a.right))
                     }else if let Expr::Member(owner)=&*m.obj{
-                        // Only literal CSS/text data writes, not src/href,
-                        // HTML sinks or arbitrary members that could run code.
                         document_element(&owner.obj)&&matches!(key(owner),Some("style"|"dataset"))&&key(m).is_some()&&(literal(&a.right)||style_read(&a.right))
                     }else{false}
                 }
@@ -2183,8 +2405,6 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
             if allowed{a.visit_children_with(self);}
         }
         fn visit_member_expr(&mut self,m:&swc_ecma_ast::MemberExpr){
-            // Unknown computed dispatch/reflective reads cannot prove the
-            // origin of a callback or a generated CSS property name.
             if key(m).is_none(){self.opaque=true;}
             m.visit_children_with(self);
         }
@@ -2194,9 +2414,6 @@ fn script_execution_is_closed_for(source:&str,cleanup:bool)->bool{
     program.visit_with(&mut proof);!proof.opaque
 }
 
-/// Inventory of browser-executable source, shared by the palette publisher and
-/// the destructive detach proof. An unresolved source is not evidence of
-/// non-use. The inventory never fetches remote code.
 #[derive(Default)]
 struct PaletteScripts {
     scripts: Vec<String>,
@@ -2209,8 +2426,6 @@ impl PaletteScripts {
     }
 }
 
-// HTML parsing already decodes character references. URL processing strips
-// surrounding C0/space and removes ASCII TAB/LF/CR even within the scheme.
 fn normalized_script_url(raw: &str) -> String {
     raw.trim_matches(|c:char|c.is_ascii_control()||c==' ')
         .chars().filter(|c|!matches!(c,'\r'|'\n'|'\t')).collect()
@@ -2231,9 +2446,7 @@ fn data_script_source(url:&str)->Option<String>{
     use base64::Engine;
     let (scheme,body)=url.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("data"){return None;}
-    // A fragment is URL metadata, not the executable bytes.
     let (header,payload)=body.split('#').next()?.split_once(',')?;
-    // Unknown legacy charsets are not safely interpreted as UTF-8.
     if header.split(';').filter_map(|v|v.split_once('=')).any(|(k,v)|
         k.trim().eq_ignore_ascii_case("charset")&&!matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(),"utf-8"|"utf8"|"us-ascii"|"ascii")){
         return None;
@@ -2291,7 +2504,6 @@ impl PaletteScripts {
             let name=name.as_deref().unwrap_or("");
             let attrs=node.attrs();
             if name=="script"&&executable_js_script(&node){
-                // SVG script uses href/xlink:href rather than HTML src.
                 let sources=attrs.iter().filter(|a|matches!(a.name.local.as_ref(),"src"|"href"|"xlink:href")).collect::<Vec<_>>();
                 if sources.is_empty(){self.scripts.push(node.text().to_string());}
                 else{for source in sources{self.add_source_url(&source.value);}}
@@ -2306,32 +2518,19 @@ impl PaletteScripts {
 
                     let url=normalized_script_url(&attr.value);
                     if let Some(decoded)=javascript_url_source(&url){
-                        // A Javascript URL can return HTML that the browser
-                        // installs as a new document. Keep this source in the
-                        // execution proof instead of treating it as a literal.
                         if let Some(source)=decoded{
-                            // Navigation scripts returning a string can install
-                            // a new executable HTML document. Only an exact
-                            // void completion (or an empty source) proves
-                            // there is no second HTML execution context.
                             self.opaque|=!javascript_url_non_document_result(&source);
                             self.handlers.push(source);
                         }else{self.opaque=true;}
                     }
                 }
             }
-            // A child browsing context can access parent styles or send
-            // messages that change them. Do not assume unknown child code is
-            // inert, nor combine different realms into one lexical scope.
             if matches!(name,"iframe"|"frame"){
                 let scripts_allowed=node.attr("sandbox").is_none_or(|s|s.split_ascii_whitespace().any(|p|p.eq_ignore_ascii_case("allow-scripts")));
                 if scripts_allowed{
                     if let Some(html)=node.attr("srcdoc"){
                         let mut child=PaletteScripts::default();
                         child.inspect(&Document::from(html.as_ref()),depth-1);
-                        // A source statically proved inert in its own realm
-                        // may be read through the parent; keep that boundary
-                        // opaque whenever the nested page actually executes.
                         self.opaque|=child.present();
                     }else if node.attr("src").is_some_and(|s|!s.trim().is_empty()&&!s.trim().eq_ignore_ascii_case("about:blank")) {
                         self.opaque=true;
@@ -2340,12 +2539,9 @@ impl PaletteScripts {
                     }
                 }
             }
-            // These instantiate their own external document/plugin, rather
-            // than an inert image resource. Their execution is unverifiable.
             if name=="object"&&node.has_attr("data")||name=="embed"&&node.has_attr("src"){
                 self.opaque=true;
             }
-            // SVG animation can replace a navigation attribute dynamically.
             if matches!(name,"animate"|"set")&&node.attr("attributeName").is_some_and(|a|
                 matches!(a.to_ascii_lowercase().as_str(),"href"|"xlink:href"|"src"|"action"|"formaction")){
                 self.opaque=true;
@@ -2360,8 +2556,6 @@ pub(crate) fn html_has_palette_script(html:&str)->bool{
     scripts.present()
 }
 
-/// Source evidence for safe dead-rule cleanup. Opaque execution must retain
-/// all potential runtime hooks, not merely the names visible in source.
 pub(crate) fn cleanup_script_references(html:&str,js:&str)->Option<String>{
     use swc_common::{SourceMap,FileName};
     use swc_ecma_visit::{Visit,VisitWith};
@@ -2399,9 +2593,6 @@ pub(crate) fn cleanup_script_references(html:&str,js:&str)->Option<String>{
     Some(references.0)
 }
 
-/// Actual authored dependencies for deleting a project colour. This differs
-/// from the deliberately conservative AI-lock query: visible text, comments,
-/// arbitrary HTML attributes and proven inert script literals are not paint.
 #[derive(Default)]
 pub(crate) struct ColourDeleteUsage{
     pub alias:bool,
@@ -2420,8 +2611,6 @@ pub(crate) fn document_colour_delete_usage(code:&PageCode,id:Uuid,alias:&str,the
     let property=format!("--colour-{id}");
     let doc=Document::from(code.html.as_str());
     let mut usage=ColourDeleteUsage::default();
-    // Ignore the generator-owned palette defaults when detecting a scoped
-    // author override. Never strip a normal authored root or !important.
     let mut css=code.css.clone();
     strip_legacy_generated_dark_tokens(&mut css);
     let blocks=scan_blocks(&css);
@@ -2435,12 +2624,6 @@ pub(crate) fn document_colour_delete_usage(code:&PageCode,id:Uuid,alias:&str,the
     {
         let mut references=HashSet::new();
         let mut context=false;
-        // The cascade index intentionally skips unsupported @supports and
-        // @starting-style in inspector reads. Their real authored var()
-        // syntax still belongs to the document on deletion. Supplement the
-        // declaration AST with the existing CSS token scanner, only in CSS
-        // and inline styles (never arbitrary HTML or JavaScript). It skips
-        // comments and quoted strings, so inert code examples remain inert.
         let keys=BTreeMap::from([(property.clone(),0..0),(alias.to_owned(),0..0)]);
         let mut inspect_css_tokens=|s:&str|{
             let (defined,used)=shared_token_usage(s,&keys);
@@ -2459,15 +2642,11 @@ pub(crate) fn document_colour_delete_usage(code:&PageCode,id:Uuid,alias:&str,the
             for r in &parsed.rules{for d in &r.declarations{inspect(d);}}
             for ds in parsed.keyframes.values(){for d in ds{inspect(d);}}
         };
-        // Inspect every authored declaration, including dormant selectors,
-        // media, aliases and animations. A future state still owns its token.
         sheet(&css);
         for node in doc.select("style").nodes(){sheet(&node.text());}
         for node in doc.select("[style]").nodes(){if let Some(value)=node.attr("style"){
             for d in parse_inline_style_declarations(&value){inspect(&d);}
         }}
-        // Presentation attributes share the same contract as the canonical
-        // detach writer. Don't misinterpret arbitrary metadata/title/text.
         for attr in ["fill","stroke","color","stop-color","flood-color","lighting-color","data-d-inactive-tint"]{
             for node in doc.select(&format!("[{attr}]")).nodes(){if let Some(value)=node.attr(attr){
                 let raw=if attr=="data-d-inactive-tint"{value.split('|').next().unwrap_or("")}else{value.as_ref()};
@@ -2478,13 +2657,10 @@ pub(crate) fn document_colour_delete_usage(code:&PageCode,id:Uuid,alias:&str,the
         usage.paint=references.contains(&property);
         usage.contextual=context||(themed&&!doc.select("[data-theme]").nodes().is_empty());
     }
-    // A real pinned SVG filter definition is a binding. A string spelling its
-    // ID in a comment, code sample or unrelated URL is not.
     usage.pinned_tint=doc.select("svg[data-desegnos-tint-defs] filter[data-desegnos-pinned-tint]").nodes().iter().any(|n|
         n.attr("id").and_then(|raw|raw.strip_prefix("desegnos-tint-pin-").and_then(|tail|tail.rsplit_once('-'))
             .map(|(owner,bits)|(owner.to_owned(),bits.to_owned())))
             .is_some_and(|(owner,bits)|Uuid::parse_str(&owner).ok()==Some(id)&&u64::from_str_radix(&bits,16).is_ok()));
-    // The literal detach transaction cannot rewrite executable script access.
     let mut used=HashSet::new();
     let mut inventory=PaletteScripts::default();
     inventory.inspect(&doc,16);
@@ -2513,8 +2689,6 @@ fn set_declaration(css: &mut String, block: &mut CssBlock, name: &str, value: &s
     block.body_end = css.len() - (old_len - old_end);
 }
 
-/// Update only the scaffolding generated for this layout, not any authored
-/// wrapper, media rule, or element declaration.
 pub(crate) fn resize_generated_boundary(
     code: &mut PageCode,
     width: Option<u32>,
@@ -2557,7 +2731,7 @@ pub(crate) fn set_generated_appearance(code: &mut PageCode, scheme: &str) {
     let was_dark = match &body[scheme_range] {
         "dark" => true,
         "light" => false,
-        _ => return, // Leave authored choices such as `light dark` untouched.
+        _ => return,
     };
     let foreground = |dark| if dark { "#ffffff" } else { "#111111" };
     let rule = &mut blocks[boundary];
@@ -2569,9 +2743,6 @@ pub(crate) fn set_generated_appearance(code: &mut PageCode, scheme: &str) {
     crate::code_index::set_generated_scheme_meta(&mut code.html, scheme);
 }
 
-/// Code mode stores a copy of the generated boundary rule. Keep that rule in
-/// sync on an explicit background edit without rewriting authored selectors,
-/// conditional rules, or background images.
 pub(crate) fn set_generated_background(code: &mut PageCode, colour: &str) {
     let css = &mut code.css;
     let mut blocks = scan_blocks(css);
@@ -2665,7 +2836,23 @@ pub(crate) fn is_wrapped_control_visual_property(property: &str) -> bool {
             | "border-right"
             | "border-bottom"
             | "border-left"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
             | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
             | "box-shadow"
             | "filter"
             | "backdrop-filter"
@@ -2688,11 +2875,18 @@ pub(crate) fn is_wrapped_control_visual_property(property: &str) -> bool {
             | "text-decoration-line"
             | "text-transform"
             | "text-shadow"
+            | "white-space"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "object-fit"
+            | "object-position"
     )
 }
 
 pub(crate) const WRAPPED_CONTROL_CHILD_SUFFIX: &str =
     " > :is(button, a, input, select, textarea):only-child";
+pub(crate) const SVG_PAINT_LEAF_SUFFIX: &str =
+    " :is(path,circle,ellipse,rect,polygon,polyline,line,text)";
 const WRAPPED_CONTROL_CHILD: &str = "> :is(button, a, input, select, textarea):only-child";
 
 fn inspector_outer_selector(id: Uuid) -> String {
@@ -2708,9 +2902,6 @@ fn inspector_visual_selector(id: Uuid) -> String {
     )
 }
 
-/// Extract the layer UUID from an inspector visual-target selector emitted by
-/// `patch_inspector_css`, so CSS read-back resolves declarations without
-/// needing `:has()` support in the static DOM selector engine.
 pub(crate) fn inspector_visual_selector_id(header: &str) -> Option<Uuid> {
     let trimmed = header.trim();
     let rest = trimmed.strip_prefix("[data-desegnos-id=\"")?;
@@ -2720,8 +2911,6 @@ pub(crate) fn inspector_visual_selector_id(header: &str) -> Option<Uuid> {
 }
 
 fn format_inspector_block(selector: &str, declarations: &[(String, String)]) -> String {
-    // A border shorthand resets its individual colors. Keep a separately
-    // edited border color after the shorthand regardless of edit order.
     let mut rule = format!("{selector} {{\n");
     for (property, value) in declarations {
         if property != "border-color" {
@@ -2738,9 +2927,6 @@ fn format_inspector_block(selector: &str, declarations: &[(String, String)]) -> 
     rule
 }
 
-/// Apply inspector CSS property changes to a layout's code and fold them into
-/// the element's unique `.class` rule whenever no higher-specificity or later
-/// competing rule can override them.
 pub fn patch_inspector_code(
     code: &mut PageCode,
     id: Uuid,
@@ -2758,8 +2944,6 @@ pub fn patch_inspector_code(
     }
 }
 
-/// Remove a single CSS property from any inspector-managed block (`INSPECTOR_MARKER`) for `id`,
-/// deleting the block (and marker) if it becomes empty.
 pub(crate) fn remove_inspector_css_property(css: &mut String, id: Uuid, property: &str) {
     let mut changes = BTreeMap::new();
     changes.insert(property.to_ascii_lowercase(), None);
@@ -2767,8 +2951,17 @@ pub(crate) fn remove_inspector_css_property(css: &mut String, id: Uuid, property
     *css = crate::css_ast::remove_rest_priority_override(css, id, property);
 }
 
-/// Returns true when the element with `data-d="{id}"` (or `data-desegnos-id="{id}"`)
-/// wraps a single native form/link control (`button`, `a`, `input`, `select`, `textarea`).
+pub(crate) fn is_picture_wrapper_html(html: &str, id: Uuid) -> bool {
+    if html.trim().is_empty() {
+        return false;
+    }
+    let doc = dom_query::Document::from(html);
+    let sel = format!(
+        r#"picture[data-d="{id}"] > img:not([data-d]):not([data-desegnos-id]), picture[data-desegnos-id="{id}"] > img:not([data-d]):not([data-desegnos-id])"#
+    );
+    doc.select(&sel).length() > 0
+}
+
 pub(crate) fn is_wrapped_control_html(html: &str, id: Uuid) -> bool {
     if html.trim().is_empty() {
         return false;
@@ -2780,9 +2973,6 @@ pub(crate) fn is_wrapped_control_html(html: &str, id: Uuid) -> bool {
     doc.select(&sel).length() > 0
 }
 
-/// Store explicit inspector changes in the authored stylesheet. An owned rule
-/// can be edited or removed in Code; normal author declarations, media rules
-/// and keyframes are never rewritten as a side effect of dragging a slider.
 pub(crate) fn patch_inspector_css(css: &mut String, id: Uuid, changes: BTreeMap<String, Option<String>>) {
     if changes.is_empty() {
         return;
@@ -2905,8 +3095,6 @@ fn patch_selector_in_scope(
     }
 }
 
-/// Enable or disable an authored `::before` or `::after` decorative pseudo-element
-/// on `id` without modifying the authored pseudo-element rules themselves.
 pub fn patch_pseudo_decoration_enabled(
     css: &str,
     id: Uuid,
@@ -2948,8 +3136,6 @@ fn ensure_override_layer_statement(css: &str) -> String {
     prepend_layer_declaration(css, OVERRIDE_LAYER_DECL)
 }
 
-/// Important declarations in the first layer must win over author layers.
-/// Retain an existing encoding directive at the start of the file.
 pub(crate) fn prepend_layer_declaration(css: &str, declaration: &str) -> String {
     let trimmed = css.trim_start();
     if trimmed.to_ascii_lowercase().starts_with("@charset")
@@ -2982,10 +3168,198 @@ pub(crate) fn strip_override_layer_statement_if_unused(css: &str) -> String {
     css.to_owned()
 }
 
-/// Deterministically patches a managed `[data-d="<selector_id>"]` CSS rule (either at the
-/// top level, inside `@layer desegnos-override` for high-specificity `!important` overrides,
-/// or inside `@media (max-width: <w>px)`), leaving all custom CSS, `@keyframes`,
-/// `:hover` rules, comments, and unrelated blocks untouched.
+pub(crate) fn is_single_simple_class_selector(selector: &str) -> Option<&str> {
+    let trimmed = selector.trim();
+    let cls = trimmed.strip_prefix('.')?;
+    if cls.is_empty() || cls.starts_with("desegnos-") {
+        return None;
+    }
+    let first = cls.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'-') {
+        return None;
+    }
+    if !cls
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(cls)
+}
+
+pub(crate) fn block_has_declaration(css: &str, block: &CssBlock, prop: &str) -> bool {
+    let body = &css[block.body_start..block.body_end];
+    let is_custom = prop.starts_with("--");
+    let mut found = false;
+    visit_declarations(body, |name, _| {
+        let matched = if is_custom {
+            name == prop
+        } else {
+            name.eq_ignore_ascii_case(prop)
+        };
+        if matched {
+            found = true;
+        }
+    });
+    found
+}
+
+pub(crate) fn find_single_owner_class_block(
+    html: &str,
+    css: &str,
+    id: Uuid,
+    preferred_prop: Option<&str>,
+) -> Option<(CssBlock, String)> {
+    if html.trim().is_empty() || css.trim().is_empty() {
+        return None;
+    }
+    let doc = dom_query::Document::from(html);
+    let target_sel = format!(r#"[data-d="{id}"], [data-desegnos-id="{id}"]"#);
+    let matched = doc.select(&target_sel);
+    let [target] = matched.nodes() else {
+        return None;
+    };
+    let class_attr = target.attr("class")?.to_string();
+    let target_classes: HashSet<&str> = class_attr.split_whitespace().collect();
+    if target_classes.is_empty() {
+        return None;
+    }
+    let mut unique_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut last_any: Option<(CssBlock, String)> = None;
+    let mut last_with_prop: Option<(CssBlock, String)> = None;
+    for block in scan_blocks(css) {
+        let header = css[block.header_start..block.header_end].trim();
+        let Some(cls) = is_single_simple_class_selector(header) else {
+            continue;
+        };
+        if !target_classes.contains(cls) {
+            continue;
+        }
+        let is_unique = *unique_cache.entry(cls.to_owned()).or_insert_with(|| {
+            let sel = format!(".{cls}");
+            let nodes = doc.select(&sel);
+            let list = nodes.nodes();
+            list.len() == 1 && list[0].id == target.id
+        });
+        if !is_unique {
+            continue;
+        }
+        let selector = format!(".{cls}");
+        if let Some(prop) = preferred_prop
+            && block_has_declaration(css, &block, prop)
+        {
+            last_with_prop = Some((block.clone(), selector.clone()));
+        }
+        last_any = Some((block, selector));
+    }
+    last_with_prop.or(last_any)
+}
+
+pub(crate) fn patch_block_declaration(
+    css: &str,
+    block: &CssBlock,
+    prop: &str,
+    value: Option<&str>,
+    move_to_end: bool,
+) -> String {
+    let body = &css[block.body_start..block.body_end];
+    let is_custom = prop.starts_with("--");
+    let mut matches: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    visit_declaration_chunks(body, |name, val_range, decl_range| {
+        let matched = if is_custom {
+            name == prop
+        } else {
+            name.eq_ignore_ascii_case(prop)
+        };
+        if matched {
+            matches.push((val_range, decl_range));
+        }
+    });
+    let mut new_body = body.to_owned();
+    let delete_decl_span = |buf: &mut String, range: std::ops::Range<usize>| {
+        let mut start = range.start;
+        let mut end = range.end;
+        let bytes = buf.as_bytes();
+        while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+            start -= 1;
+        }
+        let line_start = start == 0 || bytes[start - 1] == b'\n';
+        if line_start {
+            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'\r' {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'\n' {
+                end += 1;
+            }
+        }
+        buf.replace_range(start..end, "");
+    };
+    match (value, move_to_end, matches.is_empty()) {
+        (Some(val), false, false) => {
+            let (last_val, _) = matches.pop().unwrap();
+            new_body.replace_range(last_val, val);
+            for (_, decl_range) in matches.into_iter().rev() {
+                delete_decl_span(&mut new_body, decl_range);
+            }
+        }
+        (val_opt, _, _) => {
+            for (_, decl_range) in matches.into_iter().rev() {
+                delete_decl_span(&mut new_body, decl_range);
+            }
+            if let Some(val) = val_opt {
+                let multiline = new_body.contains('\n');
+                if multiline {
+                    let indent = new_body
+                        .lines()
+                        .find_map(|line| {
+                            let trimmed = line.trim_start();
+                            if trimmed.is_empty() || trimmed.starts_with("/*") {
+                                None
+                            } else {
+                                Some(&line[..line.len() - trimmed.len()])
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("  ")
+                        .to_owned();
+                    let trimmed_end = new_body.trim_end();
+                    let insert_at = trimmed_end.len();
+                    let need_semi = !trimmed_end.is_empty() && !trimmed_end.ends_with(';');
+                    let semi = if need_semi { ";" } else { "" };
+                    let suffix_nl = if new_body[insert_at..].contains('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    new_body.insert_str(
+                        insert_at,
+                        &format!("{semi}\n{indent}{prop}: {val};{suffix_nl}"),
+                    );
+                } else {
+                    let trimmed_end = new_body.trim_end();
+                    let insert_at = trimmed_end.len();
+                    let need_semi = !trimmed_end.is_empty() && !trimmed_end.ends_with(';');
+                    let semi = if need_semi { ";" } else { "" };
+                    let space = if trimmed_end.is_empty() { " " } else { " " };
+                    new_body.insert_str(insert_at, &format!("{semi}{space}{prop}: {val};"));
+                }
+            }
+        }
+    }
+    if new_body.trim().is_empty() {
+        return remove_rule(css, block);
+    }
+    format!(
+        "{}{}{}",
+        &css[..block.body_start],
+        new_body,
+        &css[block.body_end..]
+    )
+}
+
 pub fn patch_managed_css(
     css: &str,
     selector_id: &str,
@@ -3144,12 +3518,15 @@ fn is_dual_id_selector(header: &str, base: &str) -> bool {
         || header == format!("[data-desegnos-id=\"{base}\"],[data-d=\"{base}\"]")
 }
 
-/// Reads the managed `[data-d="<selector_id>"]` declarations for a base or breakpoint scope.
 pub fn read_managed_css(
     css: &str,
     selector_id: &str,
     breakpoint_max_width: Option<u32>,
 ) -> BTreeMap<String, String> {
+    let (base, suffix) = split_selector_state(selector_id);
+    if !css.contains(base) {
+        return BTreeMap::new();
+    }
     let scope = if let Some(max_width) = breakpoint_max_width {
         let blocks = scan_blocks(css);
         let Some(media) = blocks
@@ -3163,7 +3540,6 @@ pub fn read_managed_css(
         css
     };
 
-    let (base, suffix) = split_selector_state(selector_id);
     let blocks = scan_blocks(scope);
     let mut out = BTreeMap::new();
     for block in &blocks {
@@ -3222,7 +3598,6 @@ fn add_data_d_attributes(html: &str) -> String {
     out
 }
 
-/// Generates real HTML, CSS, and JS for a single page from the current project using `web_codegen`.
 pub fn generate_layout_code(project: &Project, page_id: Uuid, size_id: Uuid) -> Result<PageCode> {
     let page = project.page(page_id)?;
     let size = page.size(size_id)
@@ -3437,8 +3812,6 @@ fn state_selector_key(selector_id: &str, state: &str) -> String {
     }
 }
 
-/// Patches managed CSS declarations for a pseudo-state (`hover`, `focus`, `active`)
-/// or the default rule (`default` / empty), preserving all other rules.
 pub fn patch_state_css(
     css: &str,
     selector_id: &str,
@@ -3450,8 +3823,6 @@ pub fn patch_state_css(
     patch_managed_css(css, &key, breakpoint_max_width, declarations)
 }
 
-/// Replaces all managed CSS declarations for a pseudo-state (`hover`, `focus`, `active`)
-/// from raw CSS declaration lines (`prop: value;`). Empty input removes the state rule.
 pub fn replace_state_css_declarations(
     css: &str,
     selector_id: &str,
@@ -3474,8 +3845,6 @@ pub fn replace_state_css_declarations(
     patch_managed_css(css, &key, None, &patch)
 }
 
-/// Reads managed CSS declarations for a pseudo-state (`hover`, `focus`, `active`)
-/// or the default rule.
 pub fn read_state_css(
     css: &str,
     selector_id: &str,
@@ -3486,9 +3855,6 @@ pub fn read_state_css(
     read_managed_css(css, &key, breakpoint_max_width)
 }
 
-/// Builds a temporary `!important` preview stylesheet that forces the given
-/// pseudo-state's authored declarations onto the canvas elements so designers
-/// can preview `:hover`, `:focus`, or `:active` live.
 pub fn state_preview_css(selector_ids: &[String], css: &str, state: &str) -> Option<String> {
     if selector_ids.is_empty() {
         return None;
@@ -3520,7 +3886,6 @@ pub fn state_preview_css(selector_ids: &[String], css: &str, state: &str) -> Opt
     (!out.is_empty()).then_some(out)
 }
 
-/// Patches CSS positioning (`auto` / `sticky` / `fixed`), vertical offsets, and `z-index`.
 pub fn patch_position_css(
     css: &str,
     selector_id: &str,
@@ -3554,7 +3919,6 @@ pub fn patch_position_css(
     patch_managed_css(css, selector_id, None, &decls)
 }
 
-/// Reads managed CSS positioning `(mode, top, bottom, z_index)` for an element.
 pub fn read_position_css(
     css: &str,
     selector_id: &str,
@@ -3573,7 +3937,6 @@ pub fn read_position_css(
     (mode, top, bottom, z_index)
 }
 
-/// Patches image framing (`object-fit`, `object-position`, `clip-path`) on a managed element rule.
 pub fn patch_image_framing_css(
     css: &str,
     selector_id: &str,
@@ -3600,7 +3963,6 @@ pub fn patch_image_framing_css(
     patch_managed_css(css, selector_id, None, &decls)
 }
 
-/// Reads managed image framing `(object_fit, object_position, clip_path)`.
 pub fn read_image_framing_css(
     css: &str,
     selector_id: &str,
@@ -3613,7 +3975,6 @@ pub fn read_image_framing_css(
     )
 }
 
-/// Patches text-transform, text-shadow, and list styling declarations on a managed element rule.
 pub fn patch_text_format_css(
     css: &str,
     selector_id: &str,
@@ -3651,7 +4012,6 @@ pub fn patch_text_format_css(
     patch_managed_css(css, selector_id, None, &decls)
 }
 
-/// Reads managed text format extras `(text_transform, text_shadow, list_style_type)`.
 pub fn read_text_format_css(
     css: &str,
     selector_id: &str,
@@ -3670,8 +4030,6 @@ fn escape_html_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Converts a `[data-d="<id>"]` element's inner lines between plain text and a
-/// semantic `<ul>`/`<ol>` list in authored HTML.
 pub fn toggle_html_list(html: &str, selector_id: &str, list_kind: Option<&str>) -> String {
     if html.trim().is_empty() {
         return html.to_owned();
@@ -3909,7 +4267,6 @@ mod tests {
         assert!(css.contains("background-color: #2563eb!important"));
         assert!(css.contains("min-width: 160px!important"));
 
-        // Patching again updates in place without duplicating the marker.
         let mut second = BTreeMap::new();
         second.insert("background-color".into(), Some("#16a34a".into()));
         patch_inspector_css(&mut css, id, second);
@@ -3917,7 +4274,6 @@ mod tests {
         assert!(css.contains("background-color: #16a34a!important"));
         assert!(!css.contains("#2563eb"));
 
-        // Clearing all properties removes the entire inspector section cleanly.
         let mut clear = BTreeMap::new();
         clear.insert("background-color".into(), None);
         clear.insert("min-width".into(), None);
@@ -3959,7 +4315,6 @@ mod tests {
                 .map(String::as_str),
             Some("#2563eb")
         );
-        // Base rule remains untouched.
         assert_eq!(
             read_managed_css(&with_hover, "cta", None)
                 .get("background-color")
@@ -4091,8 +4446,6 @@ Second item</div>"#;
         assert!(!css.contains("--colour-text-only"));
         assert!(!css.contains("--colour-script-only"));
         assert!(css.starts_with("p{font-size:20px}"));
-        // Canvas editing must also expose unused project pins before the
-        // new inline span exists in source; website output stays lean.
         let mut canvas="p{font-size:20px}".to_owned();
         refresh_generated_style_tokens(&mut canvas,generated,"",true);
         assert!(canvas.contains("--colour-pin:#ac27da;"));
@@ -4107,7 +4460,6 @@ Second item</div>"#;
             "@media (prefers-color-scheme: dark){:root{--token-brand:#93c5fd;}}\n",
             ".desegnos-page{--desegnos-unit:1px;}\n",
         );
-        // Generated :root updates existing tokens in place and injects new tokens + dark mode.
         let mut generated_css = String::from(concat!(
             ".desegnos-viewport{container-type:inline-size;}\n",
             ":root{color-scheme:light;--token-brand:#111111;}\n",
@@ -4122,7 +4474,6 @@ Second item</div>"#;
         assert!(!generated_css.contains("@media (prefers-color-scheme: dark)"));
         assert!(generated_css.contains(".hero{padding:var(--token-space-md);color:var(--token-brand);}"));
 
-        // Hand-authored :root overrides are preserved while undefined project tokens are injected.
         let mut authored = String::from(":root{--token-brand:#111111;}\n.hero{padding:var(--token-space-md);}");
         refresh_generated_style_tokens(&mut authored, generated, "", false);
         assert!(authored.contains(":root{--token-brand:#111111;}"));
@@ -4185,5 +4536,83 @@ Second item</div>"#;
         let hover_pos = with_both.find(&format!("[data-d=\"{id}\"]:hover")).expect("hover rule");
         let active_pos = with_both.find(&format!("[data-d=\"{id}\"]:active")).expect("active rule");
         assert!(hover_pos < active_pos, ":active must come after :hover so press wins");
+    }
+
+    #[test]
+    fn shared_page_code_inspector_reads_perform_zero_dom_reparses_after_warmup() {
+        let mut html = String::from(
+            r#"<div class="desegnos-viewport"><main class="desegnos-page">"#,
+        );
+        let mut css = String::from(
+            ".desegnos-viewport { container-type: inline-size; }\n.desegnos-page { --desegnos-unit: 1px; }\n",
+        );
+        let target = Uuid::new_v4();
+        html.push_str(&format!(
+            r#"<div class="dot-card" data-d="{target}" data-desegnos-id="{target}"><span>Target</span></div>"#
+        ));
+        css.push_str(
+            ".dot-card { background-color: #112233; background-image: radial-gradient(circle, rgba(255,255,255,1) calc(1.5 * var(--desegnos-unit)), transparent calc(1.5 * var(--desegnos-unit))); border: 1px solid #445566; }\n.dot-card:hover { opacity: 0.85; }\n",
+        );
+        for i in 0..200 {
+            let id = Uuid::new_v4();
+            html.push_str(&format!(
+                r#"<div class="item-{i}" data-d="{id}" data-desegnos-id="{id}"><span>Item {i}</span></div>"#
+            ));
+            css.push_str(&format!(".item-{i} {{ padding: 8px; color: #222; }}\n"));
+        }
+        html.push_str("</main></div>");
+        let code = SharedPageCode::new(PageCode {
+            html,
+            css,
+            js: String::new(),
+        });
+        let styles = crate::ProjectStyles::default();
+        let containers = crate::BrowserLayerContainers {
+            outer: vec![crate::BrowserContainer {
+                names: Vec::new(),
+                width: 1440.0,
+            }],
+            child: None,
+        };
+        let run_once = || {
+            let lens = crate::CascadeLens::from_shared(&code, 1440.0)
+                .with_project_styles(&styles)
+                .with_container_geometry(&containers);
+            let bg = lens
+                .get(target, crate::CascadeState::Default, "background-image")
+                .expect("bg-img");
+            let _ = crate::extract_css_dot_pattern_color_for_background(
+                &bg.raw_value,
+                &bg.resolved_value,
+            );
+            let _ = crate::plan_css_dot_pattern_edit_for_element(
+                &code,
+                target,
+                &bg.raw_value,
+                &bg.resolved_value,
+                "#ff0000",
+            );
+            let _ = crate::document_icon_ownership(&code, target);
+            let _ = crate::document_stroke_geometry_for_width(&code, target, 1440.0);
+            let _ = crate::read_appear_on_scroll(&code, target);
+            let _ = crate::element_html_control_capabilities(&code.html, target);
+            let _ = crate::read_pseudo_decorations(&code.html, &code.css, target);
+        };
+        run_once();
+        let before_parses = dom_parse_count();
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            run_once();
+        }
+        let after_parses = dom_parse_count();
+        assert_eq!(
+            after_parses, before_parses,
+            "100 inspector read cycles must perform 0 DOM reparses after warmup"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "100 inspector read cycles took {:?}",
+            started.elapsed()
+        );
     }
 }

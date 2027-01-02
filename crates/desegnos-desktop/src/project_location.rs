@@ -317,8 +317,6 @@ fn read_request_drafts(path: &Path) -> Result<ElementRequestDrafts, String> {
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
-    // The old file used a bare hook UUID and stored its layout in the value.
-    // Convert it in memory; do not rewrite the user's file simply by opening it.
     let raw: ElementRequestDrafts = read_json(path, SMALL_RECORD_BYTES, "request drafts file")?;
     let mut drafts = ElementRequestDrafts::new();
     for (key, draft) in raw {
@@ -330,7 +328,6 @@ fn read_request_drafts(path: &Path) -> Result<ElementRequestDrafts, String> {
         } else {
             Uuid::parse_str(&key)
         }.map_err(|_| "Invalid saved request draft identity.".to_string())?;
-        // Prefer the explicit composite entry if both formats coexist.
         let qualified = request_draft_key(draft.size, id);
         if key == qualified || !drafts.contains_key(&qualified) {
             drafts.insert(qualified, draft);
@@ -348,8 +345,6 @@ fn element_drafts_path(
     if state.project()?.id != project_id || owner_id.is_some_and(|expected| expected != owner) {
         return Err("The active project file or alternative changed.".into());
     }
-    // Old request-drafts-{projectId}.json has no way to identify its file or
-    // alternative. Keep it intact rather than choosing an owner silently.
     Ok(state.directory().join(format!("request-drafts-{project_id}-{owner}.json")))
 }
 
@@ -411,6 +406,19 @@ pub fn set_paste_mode(
     value: PasteMode,
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
     update_app_settings(state, |settings| settings.paste_mode = Some(value))
+}
+
+pub(crate) fn set_paste_mode_option(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: Option<PasteMode>,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    update_app_settings(state, |settings| settings.paste_mode = value)
+}
+
+impl AppSettingsView {
+    pub(crate) fn paste_mode(&self) -> Option<PasteMode> {
+        self.paste_mode
+    }
 }
 
 pub fn set_export_folders(

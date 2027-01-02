@@ -19,13 +19,24 @@ use uuid::Uuid;
 
 pub struct WebSearchState {
     searches: Mutex<BTreeMap<Uuid, CancellationToken>>,
+    setup_cancel: Mutex<Option<CancellationToken>>,
     credentials: Arc<CredentialManager>,
 }
 impl Default for WebSearchState {
     fn default() -> Self {
         Self {
             searches: Mutex::default(),
+            setup_cancel: Mutex::default(),
             credentials: Arc::new(CredentialManager::for_web_search()),
+        }
+    }
+}
+impl Drop for WebSearchState {
+    fn drop(&mut self) {
+        if let Ok(slot) = self.setup_cancel.lock()
+            && let Some(cancel) = slot.as_ref()
+        {
+            cancel.cancel();
         }
     }
 }
@@ -40,11 +51,18 @@ enum SearchProvider {
     Firecrawl,
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SearchPreferences {
     provider: SearchProvider,
     searxng_url: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemporarySetupOutcome {
+    kind: crate::temporary_searxng::TemporarySetupOutcomeKind,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -54,27 +72,45 @@ pub struct SearchSettingsView {
     key_saved: bool,
     vault_error: Option<String>,
     automatic_provider: Option<SearchProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_error: Option<String>,
     environment_firecrawl_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temporary_status: Option<crate::temporary_searxng::TemporarySearchStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temporary_setup_outcome: Option<TemporarySetupOutcome>,
 }
 
 fn settings_view(
     preferences: SearchPreferences,
     credentials: &CredentialManager,
+    probe_temporary: bool,
 ) -> SearchSettingsView {
     let status = credentials.status();
     let url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
     let key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
-    let automatic_provider = match automatic_backend(&url, &key) {
-        Some(Backend::Searxng(_)) => Some(SearchProvider::Searxng),
-        Some(Backend::Firecrawl(_)) => Some(SearchProvider::Firecrawl),
-        Some(Backend::Temporary) | None => None,
+    let (automatic_provider, automatic_error) = match resolve_automatic_env(&url, &key) {
+        AutomaticResolution::Searxng(_) => (Some(SearchProvider::Searxng), None),
+        AutomaticResolution::Firecrawl(_) => (Some(SearchProvider::Firecrawl), None),
+        AutomaticResolution::InvalidSearxng(err) | AutomaticResolution::InvalidFirecrawl(err) => {
+            (None, Some(err))
+        }
+        AutomaticResolution::Unconfigured => (None, None),
+    };
+    let temporary_status = if probe_temporary || preferences.provider == SearchProvider::Temporary {
+        Some(crate::temporary_searxng::probe_status(None))
+    } else {
+        None
     };
     SearchSettingsView {
         preferences,
         key_saved: status.configured,
         vault_error: status.vault_error,
         automatic_provider,
+        automatic_error,
         environment_firecrawl_key: !key.trim().is_empty(),
+        temporary_status,
+        temporary_setup_outcome: None,
     }
 }
 
@@ -88,7 +124,7 @@ pub async fn get_web_search_settings(
         .run_async(async move {
             crate::host::async_runtime::spawn_blocking(move || {
                 let preferences = project_location::read_web_search(&directory)?;
-                Ok(settings_view(preferences, &credentials))
+                Ok(settings_view(preferences, &credentials, false))
             })
             .await
             .map_err(|_| "Could not read Web Search preferences.")?
@@ -127,7 +163,7 @@ pub(crate) async fn set_web_search_settings(
                     return Err("Choose Firecrawl before saving a Firecrawl API key.".into());
                 }
                 project_location::write_web_search(&directory, preferences.clone())?;
-                Ok(settings_view(preferences, &credentials))
+                Ok(settings_view(preferences, &credentials, false))
             })
             .await
             .map_err(|_| "Could not save Web Search preferences.")?
@@ -178,12 +214,125 @@ pub async fn remove_web_search_key(
                 credentials
                     .remove_key()
                     .map_err(|error| error.message().to_owned())?;
-                Ok(settings_view(preferences, &credentials))
+                Ok(settings_view(preferences, &credentials, false))
             })
             .await
             .map_err(|_| "Could not remove the Firecrawl key.")?
         })
         .await
+}
+
+struct SetupCancelGuard<'a>(&'a WebSearchState);
+impl Drop for SetupCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.setup_cancel.lock() {
+            *slot = None;
+        }
+    }
+}
+
+pub async fn check_temporary_web_search(
+    state: State<'_, WebSearchState>,
+    workspace: State<'_, Mutex<Workspace>>,
+) -> Result<SearchSettingsView, NativeFailure> {
+    let directory = workspace.locked().directory().to_owned();
+    let credentials = state.credentials.clone();
+    NativeErrorKind::Command
+        .run_async(async move {
+            crate::host::async_runtime::spawn_blocking(move || {
+                let preferences = project_location::read_web_search(&directory)?;
+                Ok(settings_view(preferences, &credentials, true))
+            })
+            .await
+            .map_err(|_| "Could not check temporary web search availability.")?
+        })
+        .await
+}
+
+pub async fn pull_temporary_web_search_image(
+    state: State<'_, WebSearchState>,
+    workspace: State<'_, Mutex<Workspace>>,
+) -> Result<SearchSettingsView, NativeFailure> {
+    let directory = workspace.locked().directory().to_owned();
+    let credentials = state.credentials.clone();
+    NativeErrorKind::Command
+        .run_async(async {
+            let cancel = CancellationToken::new();
+            {
+                let mut slot = state
+                    .setup_cancel
+                    .lock()
+                    .map_err(|_| "Search setup state is unavailable.")?;
+                if slot.is_some() {
+                    return Err("Another Temporary SearXNG setup action is already running.".into());
+                }
+                *slot = Some(cancel.clone());
+            }
+            let _guard = SetupCancelGuard(&state);
+            crate::host::async_runtime::spawn_blocking(move || {
+                let temporary_status = crate::temporary_searxng::pull_image(&cancel)?;
+                let preferences = project_location::read_web_search(&directory)?;
+                let mut view = settings_view(preferences, &credentials, false);
+                view.temporary_status = Some(temporary_status);
+                Ok(view)
+            })
+            .await
+            .map_err(|_| "Could not finish downloading the SearXNG image.")?
+        })
+        .await
+}
+
+pub async fn run_temporary_web_search_setup(
+    state: State<'_, WebSearchState>,
+    workspace: State<'_, Mutex<Workspace>>,
+    action: crate::temporary_searxng::TemporarySetupActionId,
+) -> Result<SearchSettingsView, NativeFailure> {
+    let directory = workspace.locked().directory().to_owned();
+    let credentials = state.credentials.clone();
+    NativeErrorKind::Command
+        .run_async(async {
+            let cancel = CancellationToken::new();
+            {
+                let mut slot = state
+                    .setup_cancel
+                    .lock()
+                    .map_err(|_| "Search setup state is unavailable.")?;
+                if slot.is_some() {
+                    return Err("Another Temporary SearXNG setup action is already running.".into());
+                }
+                *slot = Some(cancel.clone());
+            }
+            let _guard = SetupCancelGuard(&state);
+            crate::host::async_runtime::spawn_blocking(move || {
+                let result = crate::temporary_searxng::run_setup_action(action, &cancel)?;
+                let preferences = project_location::read_web_search(&directory)?;
+                let mut view = settings_view(preferences, &credentials, false);
+                view.temporary_status = Some(result.status);
+                view.temporary_setup_outcome = Some(TemporarySetupOutcome {
+                    kind: result.outcome,
+                    message: result.message,
+                });
+                Ok(view)
+            })
+            .await
+            .map_err(|_| "Could not finish Temporary SearXNG setup.")?
+        })
+        .await
+}
+
+pub fn cancel_temporary_web_search_setup(
+    state: State<'_, WebSearchState>,
+) -> Result<(), NativeFailure> {
+    NativeErrorKind::Command.run(|| -> Result<(), String> {
+        let slot = state
+            .setup_cancel
+            .lock()
+            .map_err(|_| "Search setup state is unavailable.")?;
+        if let Some(cancel) = slot.as_ref() {
+            cancel.cancel();
+        }
+        Ok(())
+    })
 }
 
 struct SearchGuard<'a>(&'a WebSearchState, Uuid);
@@ -203,40 +352,150 @@ pub enum SearchReply {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Backend<'a> {
-    Searxng(&'a str),
-    Firecrawl(&'a str),
-    Temporary,
+enum AutomaticResolution {
+    Searxng(String),
+    InvalidSearxng(String),
+    Firecrawl(String),
+    InvalidFirecrawl(String),
+    Unconfigured,
 }
 
-fn automatic_backend<'a>(searxng: &'a str, key: &'a str) -> Option<Backend<'a>> {
+fn resolve_automatic_env(searxng: &str, key: &str) -> AutomaticResolution {
     let url = searxng.trim();
     let key = key.trim();
     if !url.is_empty() {
-        Some(Backend::Searxng(url))
+        match validate_saved_endpoint(Some(url)) {
+            Ok(Some(valid)) => AutomaticResolution::Searxng(valid),
+            _ => AutomaticResolution::InvalidSearxng(
+                "DESEGNOS_SEARXNG_URL is not a valid SearXNG address. Fix or unset it, or choose My SearXNG, Firecrawl, or Temporary SearXNG in Settings → Web Search.".into(),
+            ),
+        }
     } else if !key.is_empty() {
-        Some(Backend::Firecrawl(key))
+        match ApiKey::new(key.to_owned()) {
+            Ok(_) => AutomaticResolution::Firecrawl(key.to_owned()),
+            Err(_) => AutomaticResolution::InvalidFirecrawl(
+                "FIRECRAWL_API_KEY is not a valid API key. Fix or unset it, or choose a provider in Settings → Web Search.".into(),
+            ),
+        }
     } else {
-        None
+        AutomaticResolution::Unconfigured
     }
 }
 
-pub(crate) fn implicit_search_configured(directory: &Path) -> bool {
-    let Ok(pref) = project_location::read_web_search(directory) else { return false; };
-    match pref.provider {
+#[derive(Clone)]
+enum FrozenTarget {
+    Searxng(String),
+    Firecrawl(ApiKey),
+    Temporary(crate::temporary_searxng::PinnedEngine),
+}
+
+#[derive(Clone)]
+pub(crate) struct FrozenSearchConfig {
+    preferences: SearchPreferences,
+    target: FrozenTarget,
+}
+
+pub(crate) async fn resolve_inline_search_config(
+    state: &WebSearchState,
+    directory: std::path::PathBuf,
+    cancel: &CancellationToken,
+) -> Option<FrozenSearchConfig> {
+    let pref = project_location::read_web_search(&directory).ok()?;
+    let target = match pref.provider {
         SearchProvider::Automatic => {
             let url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
             let key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
-            automatic_backend(&url, &key).is_some()
+            match resolve_automatic_env(&url, &key) {
+                AutomaticResolution::Searxng(valid) => FrozenTarget::Searxng(valid),
+                AutomaticResolution::Firecrawl(valid) => {
+                    FrozenTarget::Firecrawl(ApiKey::new(valid).ok()?)
+                }
+                AutomaticResolution::InvalidSearxng(_)
+                | AutomaticResolution::InvalidFirecrawl(_)
+                | AutomaticResolution::Unconfigured => return None,
+            }
         }
-        SearchProvider::Temporary => cfg!(target_os = "linux"),
-        SearchProvider::Searxng | SearchProvider::Firecrawl => true,
-    }
+        SearchProvider::Searxng => {
+            let valid = validate_saved_endpoint(pref.searxng_url.as_deref())
+                .ok()
+                .flatten()?;
+            FrozenTarget::Searxng(valid)
+        }
+        SearchProvider::Firecrawl => {
+            let credentials = state.credentials.clone();
+            let key = crate::host::async_runtime::spawn_blocking(move || firecrawl_key(&credentials))
+                .await
+                .ok()?
+                .ok()?;
+            FrozenTarget::Firecrawl(key)
+        }
+        SearchProvider::Temporary => {
+            let cancel = cancel.clone();
+            let engine = crate::host::async_runtime::spawn_blocking(move || {
+                crate::temporary_searxng::probe_ready_engine(Some(&cancel))
+            })
+            .await
+            .ok()??;
+            FrozenTarget::Temporary(engine)
+        }
+    };
+    Some(FrozenSearchConfig {
+        preferences: pref,
+        target,
+    })
 }
 
 pub(crate) enum ConfiguredSearch {
     Results(Vec<WebSearchResult>),
     NeedsImage,
+}
+
+pub(crate) async fn search_with_frozen_config(
+    frozen: &FrozenSearchConfig,
+    directory: &Path,
+    query: &str,
+    cancel: &CancellationToken,
+) -> Result<ConfiguredSearch, String> {
+    let query = web_reference::validate_search_query(query)?;
+    let current = project_location::read_web_search(directory)?;
+    if current != frozen.preferences {
+        return Err(
+            "Web search settings changed while this request was running. Start a new request to use the updated provider.".into(),
+        );
+    }
+    match &frozen.target {
+        FrozenTarget::Searxng(url) => {
+            let results = web_reference::search_searxng(url, query, cancel).await?;
+            Ok(ConfiguredSearch::Results(results))
+        }
+        FrozenTarget::Firecrawl(key) => {
+            let results = cancel
+                .run_until_cancelled(web_reference::search_web_with_key(query, key))
+                .await
+                .ok_or("Search canceled.")??;
+            Ok(ConfiguredSearch::Results(results))
+        }
+        FrozenTarget::Temporary(engine) => {
+            use crate::temporary_searxng::{self, Preparation};
+            let engine = engine.clone();
+            let cancellation = cancel.clone();
+            let prepared = crate::host::async_runtime::spawn_blocking(move || {
+                temporary_searxng::start_pinned(engine, &cancellation)
+            })
+            .await
+            .map_err(|_| "Temporary search could not start.")??;
+            match prepared {
+                Preparation::NeedsImage => Ok(ConfiguredSearch::NeedsImage),
+                Preparation::Ready(instance) => {
+                    let result = instance.search(query, cancel).await;
+                    crate::host::async_runtime::spawn_blocking(move || instance.finish())
+                        .await
+                        .map_err(|_| "Temporary search cleanup was interrupted.")??;
+                    Ok(ConfiguredSearch::Results(result?))
+                }
+            }
+        }
+    }
 }
 
 pub(crate) async fn search_configured(
@@ -250,16 +509,32 @@ pub(crate) async fn search_configured(
     let preferences = project_location::read_web_search(directory)?;
     let automatic_url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
     let automatic_key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
-    let provider = match preferences.provider {
-        SearchProvider::Automatic => automatic_backend(&automatic_url, &automatic_key).ok_or(
-            "No web search provider is configured. Choose My SearXNG, Firecrawl, or Temporary SearXNG in Settings → Web Search.",
-        )?,
-        SearchProvider::Searxng => Backend::Searxng(
-            preferences
-                .searxng_url
-                .as_deref()
-                .ok_or("Enter your SearXNG URL in Settings → Web Search.")?,
-        ),
+    match preferences.provider {
+        SearchProvider::Automatic => match resolve_automatic_env(&automatic_url, &automatic_key) {
+            AutomaticResolution::Searxng(url) => {
+                let results = web_reference::search_searxng(&url, query, cancel).await?;
+                Ok(ConfiguredSearch::Results(results))
+            }
+            AutomaticResolution::Firecrawl(key) => {
+                let results = cancel
+                    .run_until_cancelled(web_reference::search_web(query, &key))
+                    .await
+                    .ok_or("Search canceled.")??;
+                Ok(ConfiguredSearch::Results(results))
+            }
+            AutomaticResolution::InvalidSearxng(err) | AutomaticResolution::InvalidFirecrawl(err) => {
+                Err(err)
+            }
+            AutomaticResolution::Unconfigured => Err(
+                "No web search provider is configured. Choose My SearXNG, Firecrawl, or Temporary SearXNG in Settings → Web Search.".into(),
+            ),
+        },
+        SearchProvider::Searxng => {
+            let url = validate_saved_endpoint(preferences.searxng_url.as_deref())?
+                .ok_or("Enter your SearXNG URL in Settings → Web Search.")?;
+            let results = web_reference::search_searxng(&url, query, cancel).await?;
+            Ok(ConfiguredSearch::Results(results))
+        }
         SearchProvider::Firecrawl => {
             let credentials = state.credentials.clone();
             let saved_key =
@@ -270,45 +545,28 @@ pub(crate) async fn search_configured(
                 .run_until_cancelled(web_reference::search_web_with_key(query, &saved_key))
                 .await
                 .ok_or("Search canceled.")??;
-            return Ok(ConfiguredSearch::Results(results));
+            Ok(ConfiguredSearch::Results(results))
         }
-        SearchProvider::Temporary => Backend::Temporary,
-    };
-    let results = match provider {
-        Backend::Searxng(url) => web_reference::search_searxng(url, query, cancel).await?,
-        Backend::Firecrawl(key) => cancel
-            .run_until_cancelled(web_reference::search_web(query, key))
+        SearchProvider::Temporary => {
+            use crate::temporary_searxng::{self, Preparation};
+            let cancellation = cancel.clone();
+            let prepared = crate::host::async_runtime::spawn_blocking(move || {
+                temporary_searxng::prepare(allow_image_download, &cancellation)
+            })
             .await
-            .ok_or("Search canceled.")??,
-        Backend::Temporary => {
-            #[cfg(target_os = "linux")]
-            {
-                use crate::temporary_searxng::{self, Preparation};
-                let cancellation = cancel.clone();
-                let prepared = crate::host::async_runtime::spawn_blocking(move || {
-                    temporary_searxng::prepare(allow_image_download, &cancellation)
-                })
-                .await
-                .map_err(|_| "Temporary search could not start.")??;
-                match prepared {
-                    Preparation::NeedsImage => return Ok(ConfiguredSearch::NeedsImage),
-                    Preparation::Ready(instance) => {
-                        let result = instance.search(query, cancel).await;
-                        crate::host::async_runtime::spawn_blocking(move || instance.finish())
-                            .await
-                            .map_err(|_| "Temporary search cleanup was interrupted.")??;
-                        result?
-                    }
+            .map_err(|_| "Temporary search could not start.")??;
+            match prepared {
+                Preparation::NeedsImage => Ok(ConfiguredSearch::NeedsImage),
+                Preparation::Ready(instance) => {
+                    let result = instance.search(query, cancel).await;
+                    crate::host::async_runtime::spawn_blocking(move || instance.finish())
+                        .await
+                        .map_err(|_| "Temporary search cleanup was interrupted.")??;
+                    Ok(ConfiguredSearch::Results(result?))
                 }
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = allow_image_download;
-                return Err("Temporary SearXNG requires Linux with rootless Podman. Choose Firecrawl or your own SearXNG in Settings → Web Search instead.".into());
-            }
         }
-    };
-    Ok(ConfiguredSearch::Results(results))
+    }
 }
 
 pub async fn search_web_reference(
@@ -371,22 +629,87 @@ include!(concat!(env!("OUT_DIR"), "/gpui_rpc_web_reference.rs"));
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, automatic_backend};
+    use super::{
+        AutomaticResolution, FrozenSearchConfig, FrozenTarget, SearchPreferences, SearchProvider,
+        resolve_automatic_env, search_with_frozen_config,
+    };
+    use desegnos_ai::CancellationToken;
+
     #[test]
-    fn automatic_backend_is_none_until_launch_environment_configures_one() {
-        assert_eq!(automatic_backend(" ", " "), None);
-        assert_eq!(automatic_backend(" ", "key"), Some(Backend::Firecrawl("key")));
+    fn automatic_resolver_validates_urls_and_never_silently_falls_back_to_firecrawl() {
+        assert_eq!(resolve_automatic_env(" ", " "), AutomaticResolution::Unconfigured);
         assert_eq!(
-            automatic_backend("https://search.example", ""),
-            Some(Backend::Searxng("https://search.example"))
+            resolve_automatic_env(" ", "fc-key-123"),
+            AutomaticResolution::Firecrawl("fc-key-123".into())
         );
         assert_eq!(
-            automatic_backend("https://search.example", "key"),
-            Some(Backend::Searxng("https://search.example"))
+            resolve_automatic_env("https://search.example", ""),
+            AutomaticResolution::Searxng("https://search.example".into())
         );
         assert_eq!(
-            automatic_backend("invalid-config-is-not-empty", ""),
-            Some(Backend::Searxng("invalid-config-is-not-empty"))
+            resolve_automatic_env("https://search.example", "fc-key-123"),
+            AutomaticResolution::Searxng("https://search.example".into())
         );
+        assert!(matches!(
+            resolve_automatic_env("not-a-url", ""),
+            AutomaticResolution::InvalidSearxng(_)
+        ));
+        assert!(matches!(
+            resolve_automatic_env("not-a-url", "fc-key-123"),
+            AutomaticResolution::InvalidSearxng(_)
+        ));
+    }
+
+    #[test]
+    fn mid_run_settings_change_refuses_silently_routing_to_new_provider() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "desegnos-midrun-search-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let initial = SearchPreferences {
+                provider: SearchProvider::Searxng,
+                searxng_url: Some("http://127.0.0.1:18080".into()),
+            };
+            crate::project_location::write_web_search(&dir, initial.clone()).unwrap();
+            let frozen = FrozenSearchConfig {
+                preferences: initial,
+                target: FrozenTarget::Searxng("http://127.0.0.1:18080".into()),
+            };
+            crate::project_location::write_web_search(
+                &dir,
+                SearchPreferences {
+                    provider: SearchProvider::Automatic,
+                    searxng_url: None,
+                },
+            )
+            .unwrap();
+            let err = search_with_frozen_config(
+                &frozen,
+                &dir,
+                "st louis museum",
+                &CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("mid-run provider switch must refuse");
+            assert!(err.contains("changed while this request was running"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn web_search_state_drop_cancels_active_setup_token() {
+        let cancel = CancellationToken::new();
+        let state = super::WebSearchState::default();
+        *state.setup_cancel.lock().unwrap() = Some(cancel.clone());
+        assert!(!cancel.is_cancelled());
+        drop(state);
+        assert!(cancel.is_cancelled(), "dropping WebSearchState must cancel active setup");
     }
 }

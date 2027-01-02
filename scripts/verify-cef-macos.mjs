@@ -1,5 +1,3 @@
-// Validate CEF's versioned framework layout both before bundling and after
-// moving/extracting the final Mac application. This never modifies signatures.
 import { lstat, readlink, readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +22,6 @@ export async function verifyMacCefRuntime(workerApp, { arch, signed = false, run
   const contents = join(root, 'Contents');
   const frameworks = join(contents, 'Frameworks');
   const framework = join(frameworks, `${frameworkName}.framework`);
-  // These exact relative links are created by COPY_MAC_FRAMEWORK in the
-  // pinned CEF SDK. Regular copies and absolute links may load at staging
-  // time but do not make a relocatable, sealable versioned framework.
   const expectedLinks = [
     [frameworkName, `Versions/A/${frameworkName}`],
     ['Libraries', 'Versions/A/Libraries'],

@@ -157,7 +157,18 @@ fn legacy_projection_validates_mixed_slots_and_preserves_actual_canvas_artwork()
             .exists()
     );
     assert_eq!(prepared.code.html, live.html);
-    assert_eq!(prepared.code.css, live.css);
+    assert!(
+        live.css.contains("@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}"),
+        "live canvas CSS must materialize default white page background: {}",
+        live.css
+    );
+    let live_without_bg_layer = live
+        .css
+        .strip_prefix("@layer desegnos-page-background;\n")
+        .unwrap_or(&live.css)
+        .strip_suffix("\n@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}\n")
+        .unwrap_or(&live.css);
+    assert_eq!(prepared.code.css, live_without_bg_layer);
     assert!(prepared.code.css.starts_with(css));
     assert!(!prepared.code.html.contains("data-desegnos-model>"));
     assert!(
@@ -586,7 +597,7 @@ fn document_placement_commits_one_layout_and_one_undo_without_an_element_tree() 
         "{background:linear-gradient(var(--token), red), radial-gradient(circle, yellow, blue);animation:keep 1.2s steps(2,end)} } }\n",
     );
     let code = PageCode {
-        html: format!("<main><div class='first' data-d='{first}'>Café</div><div data-desegnos-id='{second}'>Second</div><section data-d='{locked}' data-d-locked='true'>Locked</section><div data-d='{translated}'>Translated by author</div></main>"),
+        html: format!("<main><section data-d='{locked}' data-d-locked='true'>Locked</section><div class='first' data-d='{first}'>Café</div><div data-desegnos-id='{second}'>Second</div><div data-d='{translated}'>Translated by author</div></main>"),
         css: format!("{unrelated}.first {{ width:100px; height:40px; }}\n.first:hover {{ translate: 0 -2px; }}\n[data-d='{translated}'] {{ translate: 9px 5px; }}\n"),
         js: "document.querySelector('.first').dataset.loaded = 'yes';".into(),
     };
@@ -612,8 +623,6 @@ fn document_placement_commits_one_layout_and_one_undo_without_an_element_tree() 
     assert!(session.execute(revision, place(vec![placement(first), placement(locked)])).is_err());
     assert!(session.execute(revision, place(vec![placement(first), placement(id(104))])).is_err());
     assert!(session.execute(revision, place(vec![placement(first), placement(first)])).is_err());
-    // The first draft movement must not publish if the second encounters
-    // authored translate, even if that rule uses a pure data-d selector.
     let error = session.execute(revision, place(vec![placement(first), placement(translated)])).unwrap_err();
     assert!(error.to_string().contains("uses CSS translate"), "{error}");
     assert_eq!(layout_code(&session), original);
@@ -885,8 +894,6 @@ fn insert_routes_to_the_owning_layout_and_external_edits_cannot_stage_a_shadow()
     session.undo().unwrap();
     assert_eq!(session.project().pages, project.pages);
     let mut session = Session::new(project.clone()).unwrap();
-    // A directly proposed snapshot must obey the same per-layout boundary
-    // even though it did not pass through the command writer.
     let mut shadow = project.clone();
     shadow.pages[0].size_mut(desktop).unwrap().legacy_elements_mut().push(element.clone());
     assert!(session.commit_external_edit_with_checkpoint(project.revision, shadow, "Blocked shadow", |_,_| {
@@ -1086,8 +1093,6 @@ fn migration_preserves_author_visibility_in_selectors_scripts_and_alias_collisio
         assert_eq!(hook.attr("data-desegnos-editor-visible").as_deref(), Some("false"));
         assert_eq!(document.js, js);
         assert_eq!(project, original);
-        // When both names are authored, take the editor-only visibility
-        // from document metadata rather than introducing either HTML marker.
         project.pages[0].sizes[0].code_mut().unwrap().css
             .push_str(" [data-desegnos-editor-visible='false'] + b { padding: 6px }");
         let original = project.clone();
@@ -1102,7 +1107,6 @@ fn migration_preserves_author_visibility_in_selectors_scripts_and_alias_collisio
         assert_eq!(project, original);
     }
     project.pages[0].sizes[0].replace_file_code(Some(source));
-    // Already-authored metadata is not a migration change, even if CSS uses it.
     project.pages[0].sizes[0].code_mut().unwrap().html =
         raw_html.replace(" style=", " data-d-visible='false' style=");
     let candidate = desegnos_core::prepare_document_projects(&project).unwrap();
@@ -1140,7 +1144,6 @@ fn migration_must_not_silently_ungroup_an_existing_legacy_layer() {
     assert_eq!(dom.select("main > div + div").attr("data-d").as_deref(), Some(child.to_string().as_str()));
     assert_eq!(project, original);
 
-    // Nearest tagged parents can agree despite different real DOM parents.
     project.pages[0].sizes[0].code_mut().unwrap().html =
         format!("<main><div data-d='{parent}'></div><aside><div data-d='{child}'></div></aside></main>");
     let split = project.clone();
@@ -1153,8 +1156,6 @@ fn migration_must_not_silently_ungroup_an_existing_legacy_layer() {
     assert_eq!(code.css,split.pages[0].sizes[0].code().unwrap().css);
     assert_eq!(project, split);
 
-    // A missing group hook also cannot be reconstructed without guessing
-    // where to place an authored wrapper and what it would change.
     project.pages[0].sizes[0].code_mut().unwrap().html =
         format!("<main><div data-d='{child}'></div></main>");
     let missing = project.clone();
@@ -1162,7 +1163,6 @@ fn migration_must_not_silently_ungroup_an_existing_legacy_layer() {
     assert!(error.contains("Legacy group") && error.contains("no corresponding editable document layer"), "{error}");
     assert_eq!(project, missing);
 
-    // Correctly nested source remains migratable, including hidden nodes.
     project.pages[0].sizes[0].code_mut().unwrap().html =
         format!("<main><div data-d='{parent}'><div data-d='{child}' hidden></div></div></main>");
     let ready = desegnos_core::prepare_document_projects(&project).unwrap();
@@ -1199,7 +1199,6 @@ fn migration_rejects_an_authored_reparent_of_legacy_siblings() {
     let error = desegnos_core::prepare_document_projects(&original).unwrap_err().to_string();
     assert!(error.contains("Independent badge") && error.contains("Outer"), "{error}");
     assert_eq!(project, original);
-    // An untagged presentation wrapper doesn't change the editor parent.
     project.pages[0].sizes[0].code_mut().unwrap().html =
         format!("<main><div data-d='{outer_id}'><div data-d='{group_id}'></div>{authored_wrapper}{authored_label}</section></div></main>");
     let migrated = desegnos_core::prepare_document_projects(&project).unwrap();
@@ -1282,8 +1281,6 @@ fn document_clipboard_carries_selected_picture_bytes_across_projects() {
     assert_eq!(destination.project().pages, blank.pages);
     assert!(destination.project().pictures.is_empty());
 
-    // Exact same-layout cut/restore cannot rely on the live picture table:
-    // the cut may remove the last reference to the selected image.
     let restore = source.capture_authored_cut(source.pages[0].id, source.pages[0].base_size_id(), &[layer]).unwrap().unwrap();
     let mut cut = Session::new(source.clone()).unwrap();
     cut.execute(source.revision, Command::RemoveElements { page_id: source.pages[0].id, ids: vec![layer] }).unwrap();
@@ -1492,19 +1489,19 @@ fn logical_membership_rejects_corrupt_edges_and_source_replacement_cannot_drop_i
     }
     let mut different_parent = plain.clone();
     different_parent.html = html.replace(&format!("<i data-d='{b}'></i>"),&format!("<section><i data-d='{b}'></i></section>"));
-    // Untagged wrappers are independent containing blocks, not other
-    // editor layers. Logical membership does not move their DOM nodes.
     let separate=different_parent.clone().with_logical_groups(BTreeMap::from([(group,vec![a,b])])).unwrap();
     assert!(separate.layer_index().unwrap().locked_by_ancestry(b));
     assert!(dom_query::Document::from(separate.html.as_str()).select(&format!("section > [data-d='{b}']")).exists());
-    // A different tagged ancestor is still a genuine ownership conflict.
     different_parent.html=different_parent.html.replace("<section>",&format!("<section data-d='{}'>",id(1054)));
     assert!(different_parent.with_logical_groups(BTreeMap::from([(group,vec![a,b])])).is_err());
     let exact = plain.with_logical_groups(BTreeMap::from([(group,vec![a,b])])).unwrap();
     assert!(exact.layer_index().unwrap().locked_by_ancestry(a));
     project.pages[0].sizes[0].replace_file_code(Some(exact.clone()));
     let mut session = Session::new(project).unwrap();
-    let surviving = PageCode {html:html.clone(), css:"i{color:mintcream}".into(),js:"// safe".into()};
+    let blocked_css = PageCode {html:html.clone(), css:"i{color:mintcream}".into(),js:"// safe".into()};
+    assert!(session.execute(0, Command::SetLayoutCode {page_id:page,size_id:size,code:blocked_css}).is_err());
+    assert_eq!(session.project().revision, 0);
+    let surviving = PageCode {html:html.clone(), css:".unrelated{color:mintcream}".into(),js:"// safe".into()};
     session.execute(0, Command::SetLayoutCode {page_id:page,size_id:size,code:surviving.clone()}).unwrap();
     let accepted = session.project().pages[0].sizes[0].code().cloned().unwrap();
     assert_eq!(accepted.logical_groups(), exact.logical_groups());
@@ -1548,8 +1545,6 @@ fn flat_group_clipboard_remaps_members_css_and_listener_references_and_cuts_atom
     assert_eq!(Project::authored_clipboard_selection(&bundle), [group]);
     let mut unsafe_context = project.clone();
     let changed = unsafe_context.pages[0].sizes[0].code_mut().unwrap();
-    // A significant nonselected paint dependency on the selected siblings.
-    // Refuse insertion instead of silently repainting this untagged node.
     changed.html = author.html.replace("<button id='peer'", "<span id='untagged-target'></span><button id='peer'");
     changed.css.push_str("#second + #untagged-target{color:green}");
     let unsafe_bundle=unsafe_context.capture_authored_copy(&[(page,size,group)]).unwrap().unwrap();
@@ -1708,7 +1703,6 @@ fn logical_group_painted_anchor_follows_members_through_move_copy_and_cut() {
             id, before, after: Rect { x: 45., y: 21., ..before },
         }).collect();
         let duplicate = drag.command(session.project(), placements).unwrap().unwrap();
-        // Keep membership through the actual command/RPC wire type too.
         let duplicate = serde_json::from_value(serde_json::to_value(duplicate).unwrap()).unwrap();
         session.execute(session.project().revision, duplicate).unwrap();
         let alt_copied = current(&session);
@@ -1778,7 +1772,6 @@ fn old_unhooked_clipboard_slots_archive_without_shifting_authored_siblings() {
     assert_eq!(desegnos_core::resolve_element_css_property_from_shared_code_for_width(
         current,kept_id,"color",900.).as_deref(),Some("#833aa1"));
 
-    // Authored uses of the obsolete attribute cannot be silently removed.
     let mut observed=raw;
     observed.css.push_str("template[data-desegnos-model] + button { color:red; }");
     project.pages[0].sizes[0].replace_file_code(Some(observed.clone().into()));
@@ -1791,7 +1784,6 @@ fn old_unhooked_clipboard_slots_archive_without_shifting_authored_siblings() {
     assert!(document.dormant_layers()[&lost_id].html.contains("Unpainted previous clipboard text"));
     assert_eq!(project.pages[0].sizes[0].code().map(|source| source.as_ref()),Some(&observed));
     let mut session=desegnos_core::Session::new(ready).unwrap();
-    // A new active editor hook must *not* be accepted as an inert template.
     let mut unsafe_source=(*session.project().pages[0].sizes[0].document_source().unwrap().as_ref()).clone();
     unsafe_source.html.push_str(&format!(r#"<template data-d="{lost_id}" data-desegnos-model></template>"#));
     assert!(session.execute(session.project().revision,desegnos_core::Command::SetLayoutCode {

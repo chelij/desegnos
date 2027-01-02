@@ -1,8 +1,6 @@
-// Matched cold/warm editor canvas compilation on a deterministic offline fixture.
-// Run in the normal editor dev profile: cargo run --locked -p desegnos-core --example canvas_compile_benchmark -- 20
 use desegnos_core::{
     Appearance, BoundaryKind, CanvasDocument, EditorCanvasCompiler, ElementKind, OutputType, Page,
-    PageCode, PageSize, Project, Rect, ReferenceItem, ReferenceKind, Viewport, empty_element,
+    PageCode, Project, Rect, ReferenceItem, ReferenceKind, Viewport, empty_element,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

@@ -1,4 +1,3 @@
-// Exercised through gpui-editor.mjs on its guarded private X11 session.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {readFile, writeFile} from 'node:fs/promises';
@@ -217,13 +216,12 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await align([true,true,false]);
   await key('f',['Control']);
   await text('querySelectorAll');
-  await align([false,false,false]); // Search field gets focus; typing there must not edit JS.
+  await align([false,false,false]);
   await key('Escape');
   assert.equal(await readBuffer(),js);
   await delay(200);
   await shot("code-editor-after-find");
 
-  // Real key events against gpui-component, not synthesized buffer mutations.
   await text('if (true) {');
   await key('Return');
   await key('Tab');
@@ -234,7 +232,6 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await wait(async()=> (await readBuffer())===indented,
     'Tab inserts two spaces and Enter inherits line indentation');
   await shot("code-editor-after-tab");
-  // Move the caret to the end again (reading used Ctrl+A).
   await key('End',['Control']);
   await key('Tab',['Shift']);
   await text('}');
@@ -245,7 +242,7 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await key('Tab',['Shift']);
   assert.equal(await readBuffer(), expected, 'Shift+Tab outdents all selected lines');
   await key('End',['Control']);
-  await delay(1200); // gpui-component groups typing within one second.
+  await delay(1200);
   await text(' // local');
   const edited = await readBuffer();
   assert.equal(edited, expected+' // local');
@@ -259,7 +256,6 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await wait(async()=> (await pixels()).rects[3] !== null,'Ctrl+Enter must update the running CEF canvas');
   await shot('code-js-applied');
 
-  // The split changes the artwork aperture and stores its preferred width in user settings.
   assert.ok(reference.rects[0][0] > x && center(reference.rects[2]).x < edge);
   await input({action:'drag',from:{x:edge+3,y:y+320},to:{x:edge-67,y:y+320}});
   edge -= 70;
@@ -268,8 +264,6 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
     'Dragging the split must save its width');
   await shot('code-split-resized');
 
-  // Change only editor-local text, then switch to another layout of the same
-  // page. Neither the CEF document nor the draft may stick to the page ID.
   await click(edge+111,y+64);
   await key('s',['Control']);
   const savedTitle = 'Code pane fixture — Desegnos';
@@ -318,12 +312,9 @@ print(json.dumps(sum(1 for pixel in im.getdata() if pixel==(r,g,b))>300))
   assert.equal(await readBuffer(),desktopDraft,'Returning to Desktop did not restore its unapplied draft');
   await shot('code-desktop-draft-restored');
 
-  // Closing a project with no applied edits must still protect unapplied Code.
   await input({action:'close'});
   await delay(400);
   await shot('code-quit-protects-draft');
-  // Isolate the modal's first body line so the dimmed editor behind it
-  // doesn't wash out or confuse OCR in the dark theme.
   const quitBody = {
     left:x+width/2-207,top:y+height/2-23,right:x+width/2+209,bottom:y+height/2-5,
   };

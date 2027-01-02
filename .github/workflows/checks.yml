@@ -29,8 +29,55 @@ jobs:
       - run: node scripts/prepare-gpui.mjs
       - name: Check all-platform dependency boundaries and editor build settings
         run: cargo metadata --locked --all-features --format-version=1 | python3 scripts/check-repo-policy.py metadata
+      - name: Install lightweight Linux desktop check headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev
+      - name: Reject first-party compiler warnings across workspace targets
+        run: |
+          set -o pipefail
+          cargo check --locked --workspace --all-targets --message-format=json \
+            | python3 scripts/check-repo-policy.py warnings
       - name: Require exact-byte storage, recovery, and editor transition regressions
         run: |
-          cargo test --locked --color never -p desegnos-core -p desegnos-storage \
-            | tee "$RUNNER_TEMP/desegnos-test-results.txt"
+          set -o pipefail
+          {
+            cargo test --locked --color never -p desegnos-core -p desegnos-storage -p desegnos-ui
+            cargo test --locked --color never -p desegnos-desktop --lib des350_inflight_and_untitled_desktop_rpc_lifecycle_matrix -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des347_presenter_notes_manifest_uses_worker_file_contract -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des347_local_site_root_relative_referer_and_same_origin_local_image -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des347_import_website_pages_decodes_case_insensitive_png_and_percent_svg_and_warns_on_invalid -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des337_podman_named_machine_resolution_and_guards -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des337_podman_endpoint_uri_precedence_and_no_default_guidance -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des349_alternatives_preserve_ready_variations_across_switch_and_other_run -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des349_pin_and_untitled_save_preserve_ready_variations -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des349_pin_undo_delete_rename_conflict_and_history_reconciliation -- --test-threads=1
+            cargo test --locked --color never -p desegnos-desktop --lib des349_v5_pin_redo_inflight_history_sweep_and_replay_conflicts -- --test-threads=1
+          } | tee "$RUNNER_TEMP/desegnos-test-results.txt"
           python3 scripts/check-repo-policy.py test-results < "$RUNNER_TEMP/desegnos-test-results.txt"
+
+  cef-oracle:
+    name: Headless CEF shift-left oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install
+      - name: Install Linux CEF and headless display packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config xvfb libasound2t64 libatk1.0-0 libatk-bridge2.0-0 libcups2t64 libdbus-1-dev libdrm2 libgbm1 libnspr4 libnss3 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxkbcommon-x11-dev libxrandr2 libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev
+      - run: node scripts/prepare-gpui.mjs
+      - run: node scripts/prepare-cef.mjs --fetch --dest target/debug/cef
+      - run: cargo build --locked -p desegnos-desktop --bin desegnos
+      - name: Run 7-suite real-backend Chromium shift-left oracle
+        run: xvfb-run -a python3 tests/native/cef_shift_left_oracle.py

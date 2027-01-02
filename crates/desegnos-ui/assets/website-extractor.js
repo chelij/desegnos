@@ -90,6 +90,14 @@
       name: element.getAttribute('name')
     };
   }
+  function backgroundImageUrl(value) {
+    if (!value || value === 'none') return '';
+    var match = value.match(/url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)'"\s]+))\s*\)/i);
+    if (!match) return '';
+    var raw = match[1] !== undefined ? match[1] : (match[2] !== undefined ? match[2] : match[3]);
+    if (!raw) return '';
+    return raw.replace(/\\(.)/g, '$1').trim();
+  }
   function stylesOf(element, rect) {
     var style = (element.ownerDocument.defaultView || window).getComputedStyle(element);
     var fontSize = number(style.fontSize) || 16;
@@ -98,6 +106,28 @@
     var padding = Math.max(number(style.paddingTop), number(style.paddingRight), number(style.paddingBottom), number(style.paddingLeft));
     return {
       background: colour(style.backgroundColor),
+      backgroundImage: (style.backgroundImage && style.backgroundImage !== 'none') ? style.backgroundImage : '',
+      backgroundSize: style.backgroundSize || '',
+      backgroundPosition: style.backgroundPosition || '',
+      backgroundRepeat: style.backgroundRepeat || '',
+      backgroundOrigin: style.backgroundOrigin || '',
+      backgroundClip: style.backgroundClip || '',
+      backgroundBlendMode: style.backgroundBlendMode || '',
+      objectFit: style.objectFit || '',
+      objectPosition: style.objectPosition || '',
+      boxShadow: (style.boxShadow && style.boxShadow !== 'none') ? style.boxShadow : '',
+      borderRadiusCss: style.borderRadius || '',
+      borderStyle: style.borderTopStyle || '',
+      textTransform: (style.textTransform && style.textTransform !== 'none') ? style.textTransform : '',
+      textDecoration: style.textDecorationLine && style.textDecorationLine !== 'none' ? style.textDecoration : '',
+      overflow: (style.overflow && style.overflow !== 'visible') ? style.overflow : '',
+      mixBlendMode: (style.mixBlendMode && style.mixBlendMode !== 'normal') ? style.mixBlendMode : '',
+      filter: (style.filter && style.filter !== 'none') ? style.filter : '',
+      backdropFilter: (style.backdropFilter && style.backdropFilter !== 'none') ? style.backdropFilter : '',
+      paddingTop: number(style.paddingTop),
+      paddingRight: number(style.paddingRight),
+      paddingBottom: number(style.paddingBottom),
+      paddingLeft: number(style.paddingLeft),
       color: style.color || '',
       borderColor: style.borderTopColor || '',
       borderWidth: number(style.borderTopWidth),

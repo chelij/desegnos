@@ -1,7 +1,3 @@
-// Real GPUI + CEF private-Xvfb verification for DES-299 ("Scroll to section"
-// via Pointer tool composer AND Properties Behaviour -> Add modifier -> Actions,
-// locked_by_ancestry atomic zero-mutation refusal + read-only UI, 1-step Undo/Redo,
-// raw PageCode & Phone layout isolation, and live PreviewCef / Play scrolling).
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -30,7 +26,6 @@ const css =
   rule('marker', 'position:absolute;left:40px;top:40px;width:100px;height:80px;background:#a51fe5') +
   rule('cta', 'position:absolute;left:200px;top:80px;width:220px;height:90px;background:#1d48a5;color:#fff;border:0;font-size:24px') +
   rule('secondCta', 'position:absolute;left:460px;top:80px;width:220px;height:90px;background:#204177;color:#fff;border:0;font-size:24px') +
-  // Target section visible on canvas for Pointer tool click AND tall scroll destination in Preview/Play:
   rule('pricing', 'position:absolute;left:200px;top:1150px;width:480px;height:260px;background:#13b69a;color:#fff;font-size:28px') +
   rule('faq', 'position:absolute;left:740px;top:240px;width:360px;height:200px;background:#ef521c;color:#fff;font-size:28px') +
   rule('peer', 'position:absolute;left:1140px;top:80px;width:140px;height:90px;background:#2493ff');
@@ -136,7 +131,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   const phase = process.env.GPUI_EDITOR_SCROLL_PHASE ?? 'behaviour';
 
   if (phase === 'pointer') {
-    // Route A: Pointer tool -> click Secondary CTA (570, 125) -> click FAQ Section (920, 340) -> click "Scroll to section"
     await click(window.x + Math.round(50 * dpi), window.y + Math.round(398 * dpi));
     await delay(200);
     await cw(570, 125);
@@ -155,7 +149,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     assert.equal(pointers(st)[0].to.elementId, ids.faq);
     onlyPointersChanged(base, st);
 
-    // Delete pointer + 1-step Undo restores exact ScrollToSection pointer:
     await key('Delete');
     await delay(450);
     const removed = await save();
@@ -168,7 +161,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     return;
   }
 
-  // Route B: Properties Behaviour -> Add modifier -> Actions -> Scroll to section -> Pricing Section
   await cw(310, 125);
   await delay(450);
   await scrollDock('down', 10);
@@ -200,7 +192,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.equal(pointers(configured)[0].to.elementId, ids.pricing);
   onlyPointersChanged(base, configured);
 
-  // Lock preflight (Ctrl+Shift+L): shows read-only summary, clicking remove x produces 0 mutation; unlock restores!
   await key('l', ['Control', 'Shift']);
   await delay(400);
   const lockedState = await save();
@@ -214,7 +205,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   await delay(400);
   const unlockedState = await save();
 
-  // Live PreviewCef (Ctrl+Return) AND Play (Shift+Space): clicking Hero CTA scrolls emerald Pricing Section (#13b69a) into view!
   const waitPaint = async (rgb, filter, region = all) => {
     const until = Date.now() + 9000;
     while (Date.now() < until) {
@@ -236,7 +226,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
       right: frame.x + frame.width,
       bottom: frame.y + frame.height,
     };
-    // Click Hero CTA at world (310, 125) inside live PreviewCef / Play surface:
     await click(frame.x + 310 * ps, frame.y + 125 * ps);
     const scrolledPricing = await waitPaint([19, 182, 154], r => r.width > Math.round(200 * ps) && r.y < frameRegion.top + frame.height * 0.65, frameRegion);
     assert.ok(scrolledPricing, `${surface}: emerald Pricing Section scrolled into upper viewport`);
@@ -245,7 +234,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     await delay(650);
   }
 
-  // Behaviour removal atomically deletes owned pointer; 1-step Undo restores it!
   await cw(310, 125);
   await delay(400);
   await scrollDock('down', 10);

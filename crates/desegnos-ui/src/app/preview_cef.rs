@@ -178,8 +178,8 @@ impl PreviewCef {
         }));
     }
 
-    pub(super) fn send_key(&self, key: &Keystroke, up: bool) {
-        super::canvas_pane::send_cef_key(&self.worker, key, up);
+    pub(super) fn send_key(&self, key: &Keystroke, up: bool, capslock: bool) {
+        super::canvas_pane::send_cef_key(&self.worker, key, up, capslock);
     }
 
     pub(super) fn release_button_if_pressed(
@@ -210,25 +210,29 @@ pub(super) fn loopback_origin(url: &str) -> Option<String> {
 
 const MAX_PREVIEW_PIXELS: f64 = 3_700_000.0;
 
-/// Computes the CEF CSS viewport for Preview.
-/// Wide desktop pages whose authored document height is taller than the preview
-/// canvas aspect ratio use a browser-like viewport height so they fill the full
-/// preview width and scroll vertically instead of shrinking into a narrow strip.
 pub(super) fn preview_viewport(limits: [u32; 2], avail_w: f64, avail_h: f64) -> [u32; 2] {
     let vw = limits[0].max(1);
     let vh = limits[1].max(1);
-    if vw >= 900 && avail_w > 1.0 && avail_h > 1.0 {
-        let aspect_h = (f64::from(vw) * (avail_h / avail_w)).round().max(600.0) as u32;
+    if vw < 900 {
+        return [
+            vw,
+            desegnos_core::device_fold_height(desegnos_core::OutputType::Webpage, vw, vh),
+        ];
+    }
+    if avail_w > 1.0 && avail_h > 1.0 {
+        let aspect_h = (f64::from(vw) * (avail_h / avail_w))
+            .round()
+            .clamp(600.0, 1080.0) as u32;
         if vh > aspect_h {
             return [vw, aspect_h];
         }
     }
-    [vw, vh]
+    [
+        vw,
+        desegnos_core::device_fold_height(desegnos_core::OutputType::Webpage, vw, vh),
+    ]
 }
 
-/// Computes a safe device-pixel ratio for CEF OSR preview so backing-store
-/// pixels match the displayed preview size and never exceed `MAX_PREVIEW_PIXELS`,
-/// while keeping CSS `innerWidth × innerHeight` equal to `viewport`.
 pub(super) fn preview_dpr(
     viewport: [u32; 2],
     disp_w: f32,
@@ -243,7 +247,6 @@ pub(super) fn preview_dpr(
     let target = (display_scale * win_dpr).clamp(0.5, win_dpr.max(display_scale * win_dpr).min(4.0));
     let budget_cap = (MAX_PREVIEW_PIXELS / (vw * vh)).sqrt();
     let dpr = target.min(budget_cap).max(0.25);
-    // Floor slightly so ceil(vw * dpr) * ceil(vh * dpr) stays within budget.
     let mut candidate = dpr as f32;
     while ((vw * f64::from(candidate)).ceil() * (vh * f64::from(candidate)).ceil())
         > MAX_PREVIEW_PIXELS
@@ -268,8 +271,6 @@ pub(super) async fn yield_to_event_loop() {
     .await;
 }
 
-/// Computes `(display_width, display_height)` scaling `viewport` to fill
-/// `(avail_w, avail_h)` while preserving aspect ratio.
 pub(super) fn fit_preview_size(viewport: [u32; 2], avail_w: f64, avail_h: f64) -> (f32, f32) {
     let vw = f64::from(viewport[0]).max(1.);
     let vh = f64::from(viewport[1]).max(1.);
@@ -377,8 +378,6 @@ impl AppView {
                 if !keep {
                     break;
                 }
-                // Always yield back to GPUI's event loop so high-rate OSR paints
-                // cannot starve X11/Wayland pointer and keyboard dispatch.
                 yield_to_event_loop().await;
             }
             let _ = entity.update_in(cx, |app, _, cx| {
@@ -588,6 +587,14 @@ impl AppView {
         )
         .size_full();
 
+        let is_transparent_page = self
+            .active_layout_in(self.canvas_project())
+            .is_some_and(|(p, _)| p.background.trim().eq_ignore_ascii_case("transparent"));
+        let frame_matte = if is_transparent_page {
+            t.surface_raised
+        } else {
+            gpui::rgb(0xffffff)
+        };
         let preview_focus = preview.focus.clone();
         let viewport_box = div()
             .id("cef-preview-frame")
@@ -597,7 +604,7 @@ impl AppView {
             .flex_none()
             .border_1()
             .border_color(t.border)
-            .bg(crate::theme::tokens(cx).surface_raised)
+            .bg(frame_matte)
             .overflow_hidden()
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let mods = e.keystroke.modifiers;
@@ -612,13 +619,13 @@ impl AppView {
                     return;
                 }
                 if let Some(p) = &s.preview_cef {
-                    p.send_key(&e.keystroke, false);
+                    p.send_key(&e.keystroke, false, window.capslock().on);
                 }
                 cx.stop_propagation();
             }))
-            .on_key_up(cx.listener(|s, e: &KeyUpEvent, _, cx| {
+            .on_key_up(cx.listener(|s, e: &KeyUpEvent, window, cx| {
                 if let Some(p) = &s.preview_cef {
-                    p.send_key(&e.keystroke, true);
+                    p.send_key(&e.keystroke, true, window.capslock().on);
                 }
                 cx.stop_propagation();
             }))
@@ -723,7 +730,9 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_preview_size, loopback_origin, preview_dpr, preview_viewport};
+    use super::{
+        fit_preview_size, loopback_origin, preview_dpr, preview_viewport,
+    };
 
     #[test]
     fn loopback_origin_accepts_only_local_http_ports() {
@@ -748,6 +757,16 @@ mod tests {
         assert_eq!(preview_viewport([1440, 900], 1200., 750.), [1440, 900]);
         assert_eq!(preview_viewport([620, 440], 1200., 750.), [620, 440]);
         assert_eq!(preview_viewport([390, 844], 1200., 750.), [390, 844]);
+        // DES-389: Tall Phone & Tablet pages use device fold viewports rather than shrunk full-strip viewports.
+        let phone_vp = preview_viewport([390, 3500], 1200., 800.);
+        assert_eq!(phone_vp, [390, 844]);
+        assert_eq!(preview_viewport([768, 3500], 1200., 800.), [768, 1024]);
+        let (disp_w, disp_h) = fit_preview_size(phone_vp, 1200., 800.);
+        let phone_dpr = preview_dpr(phone_vp, disp_w, disp_h, 2.0);
+        assert!(
+            phone_dpr >= 1.5,
+            "390x844 phone fold preview on 2x HiDPI must stay crisp (>=1.5 DPR), got {phone_dpr}"
+        );
     }
 
     #[test]

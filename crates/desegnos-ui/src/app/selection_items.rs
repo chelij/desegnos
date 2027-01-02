@@ -73,6 +73,10 @@ impl AppView {
         self.selected = target;
         self.additional.clear();
         self.selected_items.clear();
+        if target.is_some() {
+            self.reference = None;
+            self.pointer = None;
+        }
         if target.is_none() {
             self.transform_bar_hidden_for = None;
             if self.tool == "transform" {
@@ -200,8 +204,6 @@ impl AppView {
         quad.transformed_world(gesture)
     }
 
-    /// Free groups do not own a frame size; their geometry follows their
-    /// visible artwork. CSS flow groups and authored boxes keep their own box.
     pub(super) fn is_auto_fit_group(&self, hit: &Hit) -> bool {
         hit.element.kind == ElementKind::Group
             && !self.is_mask_frame(hit)
@@ -220,8 +222,6 @@ impl AppView {
         let children = hit.element.children.iter().filter_map(|child| {
             let child = self.hit_for_target((hit.page, child.id, hit.size))?;
             if self.is_auto_fit_group(child) {
-                // A nested free group has no paint of its own. Skip it if
-                // none of its descendants actually contribute a visible quad.
                 return self.auto_fit_group_quad(child);
             }
             (child.painted
@@ -233,8 +233,6 @@ impl AppView {
         SceneQuad::union_aabb(own.into_iter().chain(children), PickEligibility::Pickable, 0)
     }
 
-    // Logical groups keep the real box (if any) of their DOM anchor.
-    // A display:contents marker must never produce a model fallback box.
     pub(super) fn painted_logical_group_quad(&self, hit: &Hit) -> Option<super::scene_quad::SceneQuad> {
         let artboard = (hit.page, hit.size);
         let layout = self.session.project().page(hit.page).ok()?.size(hit.size)?;
@@ -252,14 +250,6 @@ impl AppView {
         })
     }
 
-    /// Authoritative `SceneQuad` for `hit` in world coordinates.
-    ///
-    /// - Auto-fit `ElementKind::Group` derives its bounds from surviving visible children
-    ///   in the same layout and revision (DES-273), while fixed-size `Box` frames keep
-    ///   their authored geometry.
-    /// - Browser-backed layers use the exact Blink `SceneQuad` (local layout dimensions
-    ///   + cumulative 2D world matrix) scoped to `(page_id, size_id, revision)`.
-    /// - Native shapes fall back to model rect + visual matrix / rotation.
     pub(super) fn scene_quad_for(&self, hit: &Hit) -> super::scene_quad::SceneQuad {
         let artboard = (hit.page, hit.size);
         let eligibility = if self.cef_canvas.is_hidden_in_dom(artboard, hit.element.id)
@@ -306,18 +296,39 @@ impl AppView {
         )
     }
 
-    /// True unrotated world rect for `hit`, derived directly from its `SceneQuad`.
     pub(super) fn unrotated_world_rect_for(&self, hit: &Hit) -> Rect {
         self.scene_quad_for(hit).unrotated_rect_about_center()
     }
 
-    /// Exact world-space `SceneQuad` for the active selection (preserving sheared/parallelogram
-    /// corners from nested affine transforms without re-orthogonalizing).
-    /// Hidden during vector point / clip-path editing so transform handles do not obscure
-    /// anchor/segment interactions (DES-260).
     pub(super) fn selection_quad(&self) -> Option<super::scene_quad::SceneQuad> {
         if self.vector_edit.is_some() {
             return None;
+        }
+        if let Some(drag) = self.input_router.canvas_drag().filter(|d| {
+            d.modifiers.alt
+                && d.resize.is_none()
+                && !d.pan
+                && !d.zoom
+                && !d.marquee
+                && d.item.is_none()
+                && transform::drag_moved_past_slop(self.camera, d, 2.)
+        }) && let Some(DocumentDragCopy::Prepared { origins, .. }) = drag.document_copy.as_deref()
+            && !origins.is_empty()
+            && self.selected_references().is_empty()
+        {
+            let ((dx, dy), _) = self.drag_translation(drag);
+            if origins.len() == 1 {
+                return Some(origins[0].1.translated(dx, dy));
+            }
+            if let Some(bounds) = transform::bounds_rects(
+                origins.iter().map(|(_, quad)| quad.translated(dx, dy).aabb()),
+            ) {
+                return Some(super::scene_quad::SceneQuad::from_rect(
+                    bounds,
+                    super::scene_quad::PickEligibility::Pickable,
+                    0,
+                ));
+            }
         }
         if let Some(drag) = self.input_router.canvas_drag()
             && self.has_logical_group_resize(drag)
@@ -340,7 +351,7 @@ impl AppView {
                     && d.origins.len() == 1
                     && d.references.is_empty()
                     && d.origins[0].element.id == hit.element.id
-                    && d.dx.abs() + d.dy.abs() > 2.
+                    && transform::drag_moved_past_slop(self.camera, d, 2.)
             }) {
                 let ((dx, dy), _) = self.drag_translation(drag);
                 if let Some(corner) = drag.resize {
@@ -383,6 +394,29 @@ impl AppView {
     }
 
     pub(super) fn selection_bounds(&self) -> Option<Rect> {
+        if let Some(drag) = self.input_router.canvas_drag().filter(|d| {
+            d.modifiers.alt
+                && d.resize.is_none()
+                && !d.pan
+                && !d.zoom
+                && !d.marquee
+                && d.item.is_none()
+                && transform::drag_moved_past_slop(self.camera, d, 2.)
+        }) && let Some(DocumentDragCopy::Prepared { origins, .. }) = drag.document_copy.as_deref()
+            && !origins.is_empty()
+        {
+            let ((dx, dy), _) = self.drag_translation(drag);
+            return transform::bounds_rects(
+                origins
+                    .iter()
+                    .map(|(_, quad)| quad.translated(dx, dy).aabb())
+                    .chain(
+                        self.selected_references()
+                            .iter()
+                            .map(|r| Rect { x: r.rect.x + dx, y: r.rect.y + dy, ..r.rect }),
+                    ),
+            );
+        }
         if let Some(drag) = self.input_router.canvas_drag()
             && drag.dx.abs() + drag.dy.abs() > 2.
             && let Some(plan) = self.logical_group_resize(drag, drag.dx / drag.camera[2], drag.dy / drag.camera[2])

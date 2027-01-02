@@ -1,5 +1,3 @@
-// Actual compiled Website output, isolated local Chromium, physical click.
-// Inline handler execution is enabled in this synthetic local harness only.
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {mkdir,writeFile} from 'node:fs/promises';

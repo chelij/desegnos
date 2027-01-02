@@ -763,7 +763,6 @@ mod tests {
             }
         });
 
-        // Phase 1: Cancel while the initial /search GET is held in flight -> 0 metadata & 0 image GETs.
         let catalog = LicensedImageCatalog::for_fixture(&origin).unwrap();
         let cancel1 = CancellationToken::new();
         let c1 = cancel1.clone();
@@ -796,7 +795,6 @@ mod tests {
             assert!(p1[0].contains("/public/collection/v1.1/search"));
         }
 
-        // Phase 2: Cancel while /objects/* metadata GETs are in flight -> 0 /images/* and no second /search GET.
         phase.store(2, std::sync::atomic::Ordering::SeqCst);
         let cancel2 = CancellationToken::new();
         let c2 = cancel2.clone();

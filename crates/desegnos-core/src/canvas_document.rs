@@ -28,11 +28,26 @@ impl CanvasDocument {
     }
 
     pub fn for_editor_page(project: &Project, page: Uuid) -> Result<Self> {
-        Self::for_page(project, page)?.for_appearance(project.page(page)?)
+        Self::for_page(project, page)?.for_editor_viewport(project.page(page)?, None)
     }
 
     pub fn for_editor_layout(project: &Project, page: Uuid, size: Uuid) -> Result<Self> {
-        Self::compile(project, page, Some(size), true)?.for_appearance(project.page(page)?)
+        Self::compile(project, page, Some(size), true)?
+            .for_editor_viewport(project.page(page)?, Some(size))
+    }
+
+    fn for_editor_viewport(mut self, page: &Page, size: Option<Uuid>) -> Result<Self> {
+        if page.output == OutputType::Webpage {
+            let active_size = size
+                .and_then(|id| page.size(id))
+                .unwrap_or_else(|| page.base_size());
+            let fold = device_fold_height(page.output, active_size.width, active_size.height);
+            if active_size.height > fold {
+                self.css = rewrite_css_viewport_heights(&self.css, fold);
+                self.html = rewrite_html_viewport_heights(&self.html, fold);
+            }
+        }
+        self.for_appearance(page)
     }
 
     fn for_appearance(mut self, page: &Page) -> Result<Self> {
@@ -68,7 +83,6 @@ impl CanvasDocument {
     }
 
     fn compile(project: &Project, page: Uuid, size: Option<Uuid>, linked_pages: bool) -> Result<Self> {
-        // Static boundaries are compiled as Webpages, without changing the caller.
         let mut working = project.clone();
         let (_, files) = export_canvas(&mut working, page, size, linked_pages)?;
         let mut doc = Self::from_files(&page_file(working.page(page)?).to_lowercase(), files)?;
@@ -107,7 +121,6 @@ impl CanvasDocument {
         })
     }
 
-    /// Shared origin and policy for the sandboxed editor and static capture.
     pub const SCHEME: &str = "desegnos-canvas";
     pub const ORIGIN: &str = "desegnos-canvas://editor";
     pub const CSP: &str = "default-src 'none'; style-src desegnos-canvas: 'unsafe-inline'; script-src desegnos-canvas: 'unsafe-inline'; img-src desegnos-canvas: data: blob:; font-src desegnos-canvas: data:; frame-src desegnos-canvas:; form-action 'none'; base-uri 'none'";
@@ -134,8 +147,6 @@ impl CanvasDocument {
         format!("scripts/{}.js", page.simple())
     }
 
-    // WebKit executes the linked files on first load. The editor uses the same
-    // programs when its in-place HTML patch replaces nodes with listeners.
     pub fn patch_script(&self, page: Uuid) -> String {
         let mut code = self.js.clone();
         if let Some(script) = self.assets.get(&Self::page_script(page)) {
@@ -160,9 +171,6 @@ impl CanvasDocument {
     }
 }
 
-/// Assemble the initial canonical source of an empty artboard. In
-/// particular, do not run compatibility projection or persist generated
-/// pointer JavaScript as if it were the new layout's authored program.
 pub(crate) fn new_document_source(
     project: &Project, page: Uuid, size: Uuid,
 ) -> Result<crate::SharedPageCode> {
@@ -213,8 +221,6 @@ pub(crate) fn export_canvas_with_style_tokens(
             );
         }
         let plan = plan_canvas_export(project, &pages, Uuid::new_v4())?;
-        // Standalone Code source comes through the unlinked path. Only
-        // real browser documents need the generated SVG definitions.
         let files = canvas_export_bundle_from_plan(
             project, &plan, WebTarget::Canvas { page, size, render_tints: linked, materialize_style_tokens },
         )?.files;
@@ -238,9 +244,6 @@ fn body_inner_html(html: &str) -> &str {
 }
 
 fn scope_master_slide_css(css: &str) -> String {
-    // Keep @font-face rules at top-level (CSS @scope ignores nested @font-face),
-    // and wrap all other master slide rules inside @scope (.desegnos-slide-master)
-    // so master classes like `.stamp` cannot leak onto the destination slide.
     let mut top_level = String::new();
     let mut scoped = String::new();
     let bytes = css.as_bytes();
@@ -320,13 +323,20 @@ fn apply_slide_deck_chrome(project: &Project, page_id: Uuid, doc: &mut CanvasDoc
                 let scoped_master = scope_master_slide_css(&master_doc.css);
                 doc.css = format!("{scoped_master}\n{}", doc.css);
             }
-            let bg = if page.background.trim().is_empty() {
+            let raw_bg = if page.background.trim().is_empty() {
                 "#ffffff"
             } else {
                 page.background.trim()
             };
+            let bg = if let Some(&pin_id) = project.styles.page_backgrounds.get(&page.id)
+                && project.styles.colours.iter().any(|c| c.id == pin_id)
+            {
+                format!("var(--colour-{pin_id}, {raw_bg})")
+            } else {
+                raw_bg.to_owned()
+            };
             doc.css.push_str(&format!(
-                "\n/* desegnos-slide-master-layering */\nhtml{{background:{bg};}}\nbody{{background:transparent!important;isolation:isolate;}}\n.desegnos-slide-master .desegnos-viewport{{margin:0!important;width:{master_w}px!important;max-width:{master_w}px!important;background:transparent!important;}}\n.desegnos-slide-master .desegnos-page{{background:transparent!important;min-height:{master_h}px!important;}}\nbody > .desegnos-viewport,body > .desegnos-viewport > .desegnos-page{{background:transparent!important;}}\n"
+                "\n/* desegnos-slide-master-layering */\n@layer desegnos-page-background{{:where(:root){{background-color:{bg};}}}}\nbody{{background:transparent!important;isolation:isolate;}}\n.desegnos-slide-master .desegnos-viewport{{margin:0!important;width:{master_w}px!important;max-width:{master_w}px!important;background:transparent!important;}}\n.desegnos-slide-master .desegnos-page{{background:transparent!important;min-height:{master_h}px!important;}}\nbody > .desegnos-viewport,body > .desegnos-viewport > .desegnos-page{{background:transparent!important;}}\n"
             ));
             for (path, bytes) in master_doc.assets {
                 doc.assets.entry(path).or_insert(bytes);
@@ -351,8 +361,6 @@ fn apply_slide_deck_chrome(project: &Project, page_id: Uuid, doc: &mut CanvasDoc
     }
 }
 
-// Font and picture dependencies must not change when retaining a byte-for-byte
-// identical shared asset table. Anything less constrained takes the full path.
 #[derive(Default, PartialEq, Eq)]
 struct PageAssets {
     pictures: BTreeSet<Uuid>,
@@ -517,8 +525,6 @@ impl EditorSnapshot {
     }
 }
 
-/// One previous editor bundle. Non-web exports and static captures still use
-/// the ordinary compiler. Moving the caller's snapshot avoids cloning it again.
 #[derive(Default)]
 pub struct EditorCanvasCompiler {
     previous: Option<EditorSnapshot>,
@@ -586,7 +592,7 @@ impl EditorCanvasCompiler {
             previous.active_artwork = active_page_witnesses(page);
             document.assets = assets;
             apply_slide_deck_chrome(&project, id, &mut document);
-            return document.for_appearance(project.page(id)?);
+            return document.for_editor_viewport(project.page(id)?, Some(layout));
         }
 
         self.previous = None;
@@ -597,13 +603,11 @@ impl EditorCanvasCompiler {
         let behaviours_js =
             (!document.js.is_empty()).then(|| Arc::new(document.js.as_bytes().to_vec()));
 
-        // Retain the linked pages, not an extra version of the active page's
-        // potentially large source or element tree.
         let page_assets = PageAssets::collect(&project, page);
         let active_artwork = active_page_witnesses(page);
         let assets = document.assets.clone();
         apply_slide_deck_chrome(&project, id, &mut document);
-        document = document.for_appearance(project.page(id)?)?;
+        document = document.for_editor_viewport(project.page(id)?, Some(layout))?;
         let active_page = project.page_mut(id)?;
         active_page.sizes.clear();
         plan.markdown = String::new();
@@ -740,8 +744,6 @@ mod tests {
         assert_ne!(current(&initial, &ids[0]), current(&recoloured, &ids[0]));
         for id in &ids[1..] { assert_eq!(current(&initial, id), current(&recoloured, id)); }
 
-        // The explicit removal path must freeze the active value, not the
-        // swatch value present when the document was first converted.
         session.execute(session.project().revision, crate::Command::RemoveColourStyle { id: first }).unwrap();
         let detached_doc = CanvasDocument::for_editor_layout(session.project(), page, layout).unwrap();
         for id in &ids {
@@ -813,8 +815,6 @@ mod tests {
         phone.legacy_elements_mut()[0].id = Uuid::new_v4();
         let phone_id = phone.id;
         project.pages[0].sizes.push(phone);
-        // A same-looking author-owned declaration is intentional and must
-        // never be refreshed or scrubbed along with the generated fallback.
         let authored = format!(
             ":where(:root){{--token-accent:#2e5917;--local-space:13px;}}
              @media (min-width:500px) {{main {{background:var(--colour-{pin},#000);gap:var(--local-space);}}}}"
@@ -999,8 +999,6 @@ mod tests {
         let witnesses = active_page_witnesses(&project.pages[0]);
         assert!(witnesses.iter().all(|entry| matches!(entry.source, AssetSourceWitness::Document)));
         project.pages[0].sizes[0].code_mut().unwrap().css.push_str("\nmain{background:navy}");
-        // CSS changes are rendered separately; the unchanged asset table can
-        // still be reused without consulting a parallel element tree.
         assert!(active_page_matches_witnesses(&project.pages[0], &witnesses));
 
         let image = Uuid::new_v4();
@@ -1092,7 +1090,6 @@ mod tests {
         let mut compiler = EditorCanvasCompiler::default();
         let first = equal_to_full(&mut compiler, &project, active);
 
-        // The same revision/preview can arrive as a different snapshot.
         project.pages[1].sizes[0].code_mut().unwrap().html = "<body>Changed other route</body>".into();
         let second = equal_to_full(&mut compiler, &project, active);
         assert_ne!(first.assets[&linked_path], second.assets[&linked_path]);
@@ -1288,7 +1285,6 @@ mod tests {
         assert!(first.js.contains("window.__desegnosToggle = 1;"));
         assert!(compiler.previous.is_some());
 
-        // Moving an unrelated element preserves behaviour_fingerprint and hits cache.
         project.pages[0].sizes[0].legacy_elements_mut()[1].rect.x += 25.;
         let second = equal_to_full(&mut compiler, &project, active);
         assert_eq!(second.js, first.js);
@@ -1297,7 +1293,6 @@ mod tests {
             &second.assets[&linked_path]
         ));
 
-        // Updating cached behaviour JS invalidates the snapshot.
         project
             .last_export
             .as_mut()
@@ -1313,7 +1308,6 @@ mod tests {
             &third.assets[&linked_path]
         ));
 
-        // Changing the pointer element's kind alters behaviour_fingerprint, dropping the behaviour.
         project.pages[0].sizes[0].legacy_elements_mut()[0].kind = crate::ElementKind::Button;
         let fourth = equal_to_full(&mut compiler, &project, active);
         assert!(fourth.js.is_empty());
@@ -1328,7 +1322,6 @@ mod tests {
         let (mut project, active, linked, _, _) = fixture();
         let linked_path = page_file(project.page(linked).unwrap()).to_lowercase();
 
-        // Store a second picture that is not yet referenced by any layout.
         let sibling_pic = Uuid::new_v4();
         let sibling_svg =
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="3" fill="teal"/></svg>"#;
@@ -1339,7 +1332,6 @@ mod tests {
         );
         let sibling_asset = format!("assets/{}.svg", sibling_pic.simple());
 
-        // Add a sibling mobile layout on the active page, plus imported identity and a behaviour.
         let desktop = project.pages[0].base_size_id();
         let mut mobile = project.pages[0].base_size().clone();
         mobile.id = Uuid::new_v4();
@@ -1421,8 +1413,6 @@ mod tests {
         assert_eq!(warm_first, cold_first);
         assert!(!warm_first.assets.contains_key(&sibling_asset));
 
-        // Using the already-stored picture for the first time in the inactive sibling layout
-        // must invalidate the warm asset plan even though the active desktop layout did not change.
         let mut img = crate::element_edit::empty_element(
             crate::ElementKind::Image,
             crate::Rect {
@@ -1490,7 +1480,6 @@ mod tests {
         assert!(warm1.html.contains("desegnos-slide-number"));
         assert!(warm1.html.contains("2 / 3"));
 
-        // Incremental edit on Slide 2 hits the warm fast-path and preserves master + slide number.
         let mut box_el = crate::element_edit::empty_element(
             crate::ElementKind::Box,
             crate::Rect {
@@ -1510,7 +1499,6 @@ mod tests {
         assert!(warm2.html.contains("desegnos-slide-master"));
         assert!(warm2.html.contains("desegnos-slide-number"));
 
-        // Image output compiles cleanly on both cold and warm passes without slide chrome.
         let mut social = Project::untitled(
             "Social".into(),
             Appearance::Light,
@@ -1541,4 +1529,400 @@ mod tests {
             .unwrap();
         assert_eq!(warm_img2, cold_img2);
     }
+
+    #[test]
+    fn des392_editor_canvas_caps_webpage_viewport_height_units_to_device_fold() {
+        let mut site = Project::untitled(
+            "Fold height hero".into(),
+            Appearance::Light,
+            CanvasTemplate::Website,
+        )
+        .unwrap();
+        let page_id = site.pages[0].id;
+        let desktop_id = site.pages[0].sizes[0].id;
+        let phone_id = site.pages[0].sizes[2].id;
+        site.pages[0].sizes[0].width = 1440;
+        site.pages[0].sizes[0].height = 4200;
+        site.pages[0].sizes[2].width = 390;
+        site.pages[0].sizes[2].height = 3500;
+
+        let authored_html = r#"<main class="desegnos-page"><style>.inline-hero { min-height: 100svh; }</style><section data-d="00000000-0000-0000-0000-000000000392" class="hero-100vh" style="height: calc(100dvh - 72px)"><p>100vh in prose stays untouched</p></section></main>"#;
+        let authored_css = r#"/* keep 100vh in comments */
+:root { --100vh: 50lvh; --hero-100vh: "100vh"; }
+.hero-100vh { min-height: 100vh; background-image: url(hero-100vh.png); margin-top: -10vh; }"#;
+        for idx in [0usize, 2usize] {
+            site.pages[0].sizes[idx].replace_legacy_elements(Vec::new().into());
+            site.pages[0].sizes[idx].replace_file_code(Some(
+                crate::PageCode {
+                    html: authored_html.into(),
+                    css: authored_css.into(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+        }
+
+        let desktop_doc = CanvasDocument::for_editor_layout(&site, page_id, desktop_id).unwrap();
+        assert!(desktop_doc.css.contains("/* keep 100vh in comments */"));
+        assert!(desktop_doc.css.contains("--100vh: 450px;"));
+        assert!(desktop_doc.css.contains("--hero-100vh: \"100vh\";"));
+        assert!(desktop_doc.css.contains(".hero-100vh { min-height: 900px;"));
+        assert!(desktop_doc.css.contains("url(hero-100vh.png)"));
+        assert!(desktop_doc.css.contains("margin-top: -90px;"));
+        assert!(desktop_doc.html.contains(".inline-hero { min-height: 900px; }"));
+        assert!(desktop_doc.html.contains("height: calc(900px - 72px)"));
+        assert!(desktop_doc.html.contains("<p>100vh in prose stays untouched</p>"));
+
+        let mut compiler = EditorCanvasCompiler::default();
+        let warm_phone = compiler
+            .compile_layout(site.clone(), page_id, phone_id)
+            .unwrap();
+        assert!(warm_phone.css.contains("min-height: 844px;"));
+        assert!(warm_phone.css.contains("--100vh: 422px;"));
+        assert!(warm_phone.html.contains("height: calc(844px - 72px)"));
+
+        // Stored PageCode and standalone Website export keep genuine browser vh/svh/dvh/lvh units.
+        assert!(
+            site.pages[0].sizes[0]
+                .document_source()
+                .unwrap()
+                .css
+                .contains("min-height: 100vh;")
+        );
+        let exported = crate::direct_export_bundle(&site, &[]).unwrap();
+        let exported_all = exported
+            .files
+            .values()
+            .map(|b| String::from_utf8_lossy(b))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(exported_all.contains("100vh"), "standalone website export must preserve 100vh");
+    }
+}
+
+pub fn device_fold_height(output: OutputType, width: u32, artboard_height: u32) -> u32 {
+    let height = artboard_height.max(1);
+    match output {
+        OutputType::Webpage => {
+            let nominal = if width < 600 {
+                844
+            } else if width < 900 {
+                1024
+            } else {
+                900
+            };
+            height.min(nominal)
+        }
+        OutputType::Slide | OutputType::Image => height,
+    }
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b >= 0x80
+}
+
+fn format_fold_px(px_val: f64) -> String {
+    let rounded = (px_val * 10_000.0).round() / 10_000.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}px", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}px")
+    }
+}
+
+fn parse_css_number_at(bytes: &[u8], start: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - digits_start;
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+    {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = i - frac_start;
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+            exp_i += 1;
+        }
+        let exp_digits = exp_i;
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits {
+            i = exp_i;
+        }
+    }
+    let raw = std::str::from_utf8(&bytes[start..i]).ok()?;
+    let val = raw.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some((val, i))
+}
+
+fn match_vh_unit_at(bytes: &[u8], start: usize) -> Option<usize> {
+    let rem = &bytes[start..];
+    let unit_len = if rem.len() >= 3
+        && matches!(rem[0].to_ascii_lowercase(), b's' | b'd' | b'l')
+        && rem[1].eq_ignore_ascii_case(&b'v')
+        && rem[2].eq_ignore_ascii_case(&b'h')
+    {
+        3
+    } else if rem.len() >= 2
+        && rem[0].eq_ignore_ascii_case(&b'v')
+        && rem[1].eq_ignore_ascii_case(&b'h')
+    {
+        2
+    } else {
+        return None;
+    };
+    let end = start + unit_len;
+    if end < bytes.len() && is_css_ident_byte(bytes[end]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn contains_ascii_vh(text: &str) -> bool {
+    text.as_bytes()
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case(&b'v') && w[1].eq_ignore_ascii_case(&b'h'))
+}
+
+fn rewrite_css_viewport_heights(css: &str, fold_height: u32) -> String {
+    if !contains_ascii_vh(css) {
+        return css.to_owned();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let fold = f64::from(fold_height);
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 4 <= bytes.len()
+            && (i == 0 || !is_css_ident_byte(bytes[i - 1]))
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+        {
+            i += 4;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'\'' || bytes[i] == b'"') {
+                continue;
+            }
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b')' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (i == 0 || !is_css_ident_byte(bytes[i - 1]))
+            && let Some((num, num_end)) = parse_css_number_at(bytes, i)
+            && let Some(unit_end) = match_vh_unit_at(bytes, num_end)
+        {
+            out.push_str(&css[last_copied..i]);
+            out.push_str(&format_fold_px(num * fold / 100.0));
+            i = unit_end;
+            last_copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    if last_copied == 0 {
+        return css.to_owned();
+    }
+    out.push_str(&css[last_copied..]);
+    out
+}
+
+fn rewrite_html_viewport_heights(html: &str, fold_height: u32) -> String {
+    if !contains_ascii_vh(html) {
+        return html.to_owned();
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel) = html[i + 4..].find("-->") {
+                i += 4 + rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i + 1..].first().is_some_and(|b| *b == b'/' || *b == b'!' || *b == b'?') {
+            if let Some(rel) = html[i..].find('>') {
+                i += rel + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let name_start = i + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || bytes[name_end] == b'-'
+                || bytes[name_end] == b':')
+        {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        let tag_name = &html[name_start..name_end];
+        let mut cursor = name_end;
+        while cursor < bytes.len() && bytes[cursor] != b'>' {
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
+            {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || bytes[cursor] == b'>' {
+                break;
+            }
+            let attr_start = cursor;
+            while cursor < bytes.len()
+                && !bytes[cursor].is_ascii_whitespace()
+                && bytes[cursor] != b'='
+                && bytes[cursor] != b'>'
+                && bytes[cursor] != b'/'
+            {
+                cursor += 1;
+            }
+            let attr_name = &html[attr_start..cursor];
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'=' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                    let quote = bytes[cursor];
+                    cursor += 1;
+                    let val_start = cursor;
+                    while cursor < bytes.len() && bytes[cursor] != quote {
+                        cursor += 1;
+                    }
+                    let val_end = cursor;
+                    if cursor < bytes.len() {
+                        cursor += 1;
+                    }
+                    if attr_name.eq_ignore_ascii_case("style") {
+                        let raw_val = &html[val_start..val_end];
+                        let rewritten = rewrite_css_viewport_heights(raw_val, fold_height);
+                        if rewritten != raw_val {
+                            out.push_str(&html[last_copied..val_start]);
+                            out.push_str(&rewritten);
+                            last_copied = val_end;
+                        }
+                    }
+                } else {
+                    while cursor < bytes.len()
+                        && !bytes[cursor].is_ascii_whitespace()
+                        && bytes[cursor] != b'>'
+                    {
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+        if cursor >= bytes.len() {
+            break;
+        }
+        let tag_close = cursor + 1;
+        if tag_name.eq_ignore_ascii_case("script") {
+            let lower_rest = html[tag_close..].to_ascii_lowercase();
+            if let Some(end_rel) = lower_rest.find("</script") {
+                i = tag_close + end_rel;
+                if let Some(gt) = html[i..].find('>') {
+                    i += gt + 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if tag_name.eq_ignore_ascii_case("style") {
+            let lower_rest = html[tag_close..].to_ascii_lowercase();
+            if let Some(end_rel) = lower_rest.find("</style") {
+                let css_start = tag_close;
+                let css_end = tag_close + end_rel;
+                let raw_css = &html[css_start..css_end];
+                let rewritten = rewrite_css_viewport_heights(raw_css, fold_height);
+                if rewritten != raw_css {
+                    out.push_str(&html[last_copied..css_start]);
+                    out.push_str(&rewritten);
+                    last_copied = css_end;
+                }
+                i = css_end;
+                if let Some(gt) = html[i..].find('>') {
+                    i += gt + 1;
+                }
+                continue;
+            }
+            break;
+        }
+        i = tag_close;
+    }
+    if last_copied == 0 {
+        return html.to_owned();
+    }
+    out.push_str(&html[last_copied..]);
+    out
 }

@@ -110,7 +110,6 @@ const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
 const SAVE = {name: {x: WINDOW.width / 2, y: WINDOW.height / 2 - 36}, submit: {x: WINDOW.width / 2 + 76, y: WINDOW.height / 2 + 86}};
 const RECENT_ROW = {x: 300, y: 392};
 
-// Starting a drag on the horizontal ruler creates a guide, not an artboard.
 const PAGE = {from: {x: 74, y: 86}, to: {x: 554, y: 483}};
 const PAGE_TWO = {from: {x: 810, y: 86}, to: {x: 1090, y: 204}};
 const RECT = {from: {x: 114, y: 290}, to: {x: 374, y: 360}};
@@ -197,8 +196,6 @@ const chunk = (name, path) => new Promise((resolve, reject) => {
 const shot = name => chunk(name, join(shots, name));
 
 async function readInlineRequests() {
-  // The Request toolbar sends an inline request. Successful submission is
-  // durable in per-project Request History, not a pending generation item.
   const script = `import glob,json,os,sys
 records=[]
 for path in glob.glob(os.path.join(sys.argv[1],'generation','*','inline-requests','*.json')):
@@ -328,8 +325,6 @@ async function palette(query, row = 0) {
 }
 
 const goHome = async () => {
-  // Clicking a blank canvas while Request is active opens a text field that
-  // catches Ctrl+N. Dismiss overlays and switch to Select before focusing it.
   await key('Escape');
   await type('v');
   await clickAway();
@@ -429,7 +424,6 @@ try {
   await step('12-Request-picks-two-layers-takes-typed-text-and-queues-a-pendi.png', async () => {
     await type('f');
     await delay(250);
-    // Start with the ellipse: a draft opened at the rectangle covers the ellipse.
     await click(460, 170, {modifiers: ['Shift']});
     await delay(400);
     await click(244, 324, {modifiers: ['Shift']});
@@ -461,7 +455,6 @@ try {
     }
   });
 
-  // The shape shortcut must open an area draft rather than an empty legacy panel.
   await key('Escape');
   await type('v');
   await click(460, 170);

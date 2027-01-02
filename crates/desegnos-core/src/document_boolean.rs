@@ -1,5 +1,3 @@
-//! Boolean operations on the actual canonical SVG contours, using cubic
-//! intersections rather than a raster mask or a second stored shape model.
 use super::*;
 use flo_curves::{Coord2, bezier::path::{BezierPath,SimpleBezierPath,path_add,path_sub,path_intersect,path_full_intersect},geo::Bounds};
 use std::collections::{BTreeMap,BTreeSet};
@@ -81,7 +79,6 @@ fn normalize_curves(curves:&[SimpleBezierPath])->Result<(Rect,Vec<VectorPath>)>{
     if paths.is_empty()||paths.len()>64||paths.iter().map(|p|p.nodes.len()).sum::<usize>()>2048{return Err(failure("The result is empty or has too many vector points."))}
     Ok((rect,paths))
 }
-/// Normalize all contours together; the inputs are in a common local pixel plane.
 pub fn normalize_compound_paths(paths:&[VectorPath])->Result<(Rect,Vec<VectorPath>)>{
     if paths.iter().any(|p|!p.closed||p.nodes.len()<2){return Err(invalid())}
     normalize_curves(&paths.iter().map(|p|cubic(p,|p|p)).collect::<Vec<_>>())
@@ -100,9 +97,6 @@ fn calculate(mut curves:Vec<Vec<SimpleBezierPath>>,op:BooleanCombine)->Result<(R
     }
     normalize_curves(&result)
 }
-// Assign a stable address to each surviving element in the DOM with the
-// operands/result omitted. A positional path in the unfiltered tree is not
-// identity: removing an earlier sibling shifts every later node's address.
 fn excluded_root(node:NodeRef<'_>,excluded:&BTreeSet<Uuid>)->bool{
     ["data-d","data-desegnos-id"].iter().any(|key|node.attr(key).and_then(|v|Uuid::parse_str(&v).ok()).is_some_and(|id|excluded.contains(&id)))
 }
@@ -116,8 +110,6 @@ fn surviving_address(mut node:NodeRef<'_>,excluded:&BTreeSet<Uuid>)->Option<Vec<
     address.reverse();Some(address)
 }
 fn selector_query(base:&str)->&str{
-    // A generated pseudo has no DOM NodeRef of its own; its host is the
-    // surviving address whose paint changes when a pseudo rule starts/stops matching.
     base.split("::").next().unwrap_or(base).trim()
 }
 fn selector_addresses(doc:&Document,rule:&crate::css_ast::CssRuleEntry,query:&str,excluded:&BTreeSet<Uuid>)->Option<BTreeSet<Vec<usize>>>{
@@ -127,18 +119,12 @@ fn structural_selector(query:&str)->bool{
     let lower=query.to_ascii_lowercase();
     [":has(",":nth-",":first-",":last-",":only-",":empty","+","~"].iter().any(|part|lower.contains(part))
 }
-/// Check both the structural match changes and the actual post-cleanup
-/// stylesheet match sets. Comparing only the HTML cannot detect a sibling
-/// being restyled by #removed ~ #peer or a deleted shared selector arm.
 fn verify_surviving_selectors(before:&crate::SharedPageCode,after:&PageCode,removed:&BTreeSet<Uuid>,result_id:Uuid)->Result<()>{
     let first=Document::from(before.html.as_str());let second=Document::from(after.html.as_str());
     let added=BTreeSet::from([result_id]);
     let after_shared=crate::SharedPageCode::from(after.clone());
     let first_ast=before.combined_css_ast();let second_ast=after_shared.combined_css_ast();
     let error=|selector:&str|failure(&format!("Edit structural CSS '{selector}' in Code: unrelated artwork would change."));
-    // Test original structural selectors even if cleanup removed the rule.
-    // Test the actual matching host, including inactive responsive/state rules,
-    // rather than rejecting just because a structural selector exists.
     for rule in first_ast.rules.iter().chain(second_ast.rules.iter()){
         for selector in &rule.selectors{
             let query=selector_query(&selector.base_selector);
@@ -149,10 +135,6 @@ fn verify_surviving_selectors(before:&crate::SharedPageCode,after:&PageCode,remo
             }
         }
     }
-    // Rule signatures intentionally use individual arms, so removing only the
-    // consumed arm of a shared rule doesn't reject its unchanged peer arm.
-    // Preserve declaration order for each surviving address, even if cleanup
-    // rewrites the containing selector list.
     let matches=|ast:&crate::CssDocument,doc:&Document,excluded:&BTreeSet<Uuid>|{
         let mut map:BTreeMap<Vec<usize>,Vec<(String,String)>>=BTreeMap::new();
         for rule in &ast.rules{
@@ -180,9 +162,6 @@ fn verify_surviving_selectors(before:&crate::SharedPageCode,after:&PageCode,remo
     }
     Ok(())
 }
-/// Result wrapper and SVG viewport must not acquire author geometry or paint
-/// that the new SVG does not encode. This is intentionally a pre-commit
-/// refusal, not a broad reset that also destroys editable author semantics.
 fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,base_id:Uuid,rect:Rect,paint:&BooleanPaint,width:f64)->Result<()>{
     let doc=Document::from(after.html.as_str());
     let root=layer(&doc,id)?.ok_or_else(invalid)?;
@@ -190,11 +169,6 @@ fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,bas
     let draft=crate::SharedPageCode::from(after.clone());
     let lens=crate::CascadeLens::from_shared(&draft,width);
     let bad=|prop:&str|failure(&format!("Edit shared CSS '{prop}' in Code: combined paint or bounds would change."));
-    // Compare the exact generated declaration with the actual winning value
-    // through the same CSS parser. Lightning CSS stores lengths as f32, so a
-    // decimal reprint is not bit-identical to the measured f64 Bézier bounds.
-    // A competing declaration still has to canonicalize to the same value;
-    // a tolerance alone would accept a genuine authored override.
     let managed=crate::page_code::read_managed_css(&after.css,&id.to_string(),None);
     let winning=|prop:&str,expected:&str|{
         let generated=managed.get(prop)?;
@@ -206,8 +180,6 @@ fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,bas
     for (prop,expected) in [("left",rect.x),("top",rect.y),("width",rect.width),("height",rect.height),("opacity",paint.opacity),("z-index",f64::from(paint.z_index))]{
         let length=matches!(prop,"left"|"top"|"width"|"height");
         let serialized=if length{format!("{expected}px")}else{expected.to_string()};
-        // Bound any parser normalization to Blink's 1/64 CSS px layout unit.
-        // Unitless opacity and integral z-index retain their own exactness.
         let tolerance=if length{1./64.}else if prop=="opacity"{1e-6}else{0.};
         let correct=winning(prop,&serialized).and_then(|v|v.trim().trim_end_matches("px").parse::<f64>().ok())
             .is_some_and(|n|n.is_finite()&&(n-expected).abs()<=tolerance);
@@ -273,9 +245,6 @@ fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,bas
                         return Err(bad(p))
                     }
                     if !sensitive(p){continue}
-                    // Root placement is the measured managed rule checked above.
-                    // State/media/container variants cannot be proved by that
-                    // one resting cascade, so require neutral behavior there.
                     if node.id==root.id&&matches!(p,"position"|"left"|"top"|"width"|"height"|"opacity"|"z-index")
                         &&!rule.has_responsive_condition()&&!rule.has_scopes()&&selector.states.is_empty()&&!selector.has_non_base_pseudo{continue}
                     if !neutral(p,&decl.value,*node){return Err(bad(p))}
@@ -283,8 +252,6 @@ fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,bas
             }
         }
     }
-    // The result owns its explicit fill/stroke, but a shared custom-property
-    // rule could resolve a pinned token differently on the new wrapper.
     if let Some(context)=draft.cached_vector_paint_contexts(width).get(&id){
         for (prop,expected) in [("fill",Some(paint.fill.as_str())),("stroke",paint.stroke.as_deref())]{
             let binding=context.bindings.get(prop).ok_or_else(invalid)?;
@@ -300,7 +267,6 @@ fn verify_result_style(before:&crate::SharedPageCode,after:&PageCode,id:Uuid,bas
     }
     Ok(())
 }
-/// Operands are ordered back-to-front in the same measured positioning plane.
 pub fn combine_document_vectors(code:&crate::SharedPageCode,operands:&[BooleanOperand],result_id:Uuid,op:BooleanCombine,paint:&BooleanPaint,width:f64)->Result<PageCode>{
     if !(2..=32).contains(&operands.len()){return Err(failure("Select two to 32 closed shapes to combine."))}
     let doc=Document::from(code.html.as_str());
@@ -338,15 +304,11 @@ pub fn combine_document_vectors(code:&crate::SharedPageCode,operands:&[BooleanOp
                 vec![crate::document_mask_rectangle(code,id,width,rect,entry.editor_kind.as_deref()==Some("ellipse"))?]
             }else{return Err(failure("Only closed rectangle, ellipse, polygon, star and Pen paths can be combined."))};
         if contours.iter().any(|p|!p.closed){return Err(failure("Close every path before combining."))}
-        // Compound output is even-odd. Reject arbitrary compound nonzero sources.
         if contours.len()>1&&!owner.has_attr("data-d-compound"){return Err(failure("This authored multi-contour fill rule needs Code."))}
         let map=|[x,y]:[f64;2]|[a*x*w+c*y*h+e,b*x*w+d*y*h+f];
         curves.push(contours.iter().map(|path|cubic(path,map)).collect());
         ranges.push((layer_range(&code.html,id)?,id));
     }
-    // Use the actual SVG path's winning paint, not the wrapper fallback.
-    // Keep global project pin identity; resolve other variables since the
-    // original layer-local declaration is removed with its operand.
     let mut paint=paint.clone();
     let base_id=operands[0].id;
     let geometry=stroke::document_stroke_geometry_for_width(code,base_id,width);
@@ -512,8 +474,6 @@ mod tests{
             let conflict=crate::SharedPageCode::from(PageCode{html:html.clone(),css:format!("{css} div[data-d-kind=path]{{left:1000px!important}}"),js:String::new()});
             assert!(combine_document_vectors(&conflict,&operands[..2],result,BooleanCombine::Union,&paint,1440.).unwrap_err().to_string().contains("'left'"));
         }
-        // A different winner is refused even when its difference is smaller
-        // than the layout tolerance; the canonical declaration must match.
         let code=crate::SharedPageCode::from(PageCode{
             html:format!(r#"<div data-d="{}"></div><div data-d="{}"></div>"#,ids[0],ids[1]),
             css:format!(r#"[data-d="{}"]{{position:absolute;width:100px;height:100px;left:240px;top:0}} [data-d="{}"]{{position:absolute;width:100px;height:100px;left:290px;top:0}} div[data-d-kind=path]{{left:240.005px!important}}"#,ids[0],ids[1]),

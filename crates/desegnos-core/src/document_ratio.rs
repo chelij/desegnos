@@ -1,5 +1,3 @@
-//! Reversible CSS aspect-ratio sizing. This is document state, distinct from
-//! the editor's temporary transform aspect lock.
 use crate::{BrowserLayerContainers, CascadeLens, CascadeState, CascadeWriter, Error, PageCode, Rect, Result, SharedPageCode};
 use crate::cascade::{modifier_source,verify_modifier_value};
 use std::collections::{BTreeMap,BTreeSet};
@@ -121,9 +119,6 @@ fn candidate(source:&str,id:Uuid,driver:RatioDriver,decls:&BTreeMap<&str,String>
 }
 
 pub(crate) fn cleanup_modifier_layer(css:&str)->String {
-    // Independent additive modifiers can share the first-priority editor
-    // layer. Its declaration belongs to the editor only if one introduced
-    // it explicitly. Never remove an authored layer declaration.
     const STACK:&str="/* desegnos-stack-override-layer */";
     const TYPOGRAPHY:&str=crate::document_typography::LAYER_RECEIPT;
     if !css.contains(RECEIPT)&&!css.contains(STACK)&&!css.contains(TYPOGRAPHY){return css.to_owned();}
@@ -135,8 +130,6 @@ pub(crate) fn cleanup_modifier_layer(css:&str)->String {
 }
 
 impl CascadeWriter {
-    /// Persist a ratio and its automatic axis as one source transaction.
-    /// A separate scoped rule keeps the pre-existing dimension intact for ×.
     pub fn set_document_aspect_ratio(code:&mut PageCode,id:Uuid,width:f64,ratio:DocumentRatio,
         driver:RatioDriver,align_override:Option<&str>,geometry:Option<&BrowserLayerContainers>)->Result<()> {
         let ratio=DocumentRatio::new(ratio.width,ratio.height).ok_or_else(||Error("Enter a positive aspect ratio.".into()))?;
@@ -147,10 +140,6 @@ impl CascadeWriter {
         if let Some((_,range))=receipt(&source,id){source.replace_range(range,"");}
         let mut decls=BTreeMap::from([("aspect-ratio",ratio.css()),(driver.derived(),"auto".into())]);
         if let Some(prop @ ("align-self"|"justify-self"))=align_override {decls.insert(prop,"start".into());}
-        // The derived axis belongs to the ratio while it is active. Give
-        // it the editor layer priority, with specificity above the Stack
-        // pin, so Add order never overrides automatic sizing. The hidden
-        // numeric Stack pin is still available when the ratio is removed.
         let mut hi=BTreeSet::from([driver.derived()]);
         let plain=candidate(&source,id,driver,&decls,&BTreeSet::new());
         let plain_shared=modifier_source(code,&plain);
@@ -186,9 +175,6 @@ impl CascadeWriter {
     }
 }
 
-/// A constrained resize writes the driving dimension, never a fixed value
-/// for the automatic axis. If a vertical-only drag reaches the gateway,
-/// preserve the observed proportion by converting it to a driver delta.
 pub(crate) fn constrain_ratio_resize(css:&str,id:Uuid,before:Rect,mut after:Rect)->Rect {
     match document_ratio_driver(css,id) {
         Some(RatioDriver::Width)=>{

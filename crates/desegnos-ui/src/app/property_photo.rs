@@ -1,5 +1,3 @@
-//! Photo adjustments read/write the same ordered CSS filter chain as Preview
-//! and export; only the changed function is scoped to the selected layer.
 use super::*;
 use super::property_fields::{FieldRule, NumberFieldPrefix};
 use desegnos_core::{PhotoFilterChain, PhotoFilterKind as K};
@@ -59,8 +57,6 @@ impl AppView{
         Some((project,None))
     }
 
-    /// Show rows in the actual chain order, adding any kinds found on other
-    /// selected layers afterwards. Mixed values never coerce the source.
     pub(super) fn photo_filter_rows(&mut self,hits:&[Hit],window:&mut Window,cx:&mut Context<Self>)
         ->(Div,Vec<(&'static str,&'static str)>){
         let mut body=div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));

@@ -1,4 +1,3 @@
-//! CSS-only layout selection for public website exports, not editor documents.
 
 use crate::{Error, Page, Result};
 use std::{collections::BTreeMap, fmt::Write as _};
@@ -10,8 +9,6 @@ pub(super) fn navigation_tag() -> String {
     format!("<script src=\"{NAVIGATION_PATH}\"></script>")
 }
 
-/// Generated markup already has correct outgoing links. Insert before its
-/// first script without parsing or reserializing the generated artwork.
 pub(super) fn add_navigation_to_generated_head(mut html: String) -> String {
     if let Some(head_end) = html.find("</head>") {
         let at = html[..head_end].find("<script").unwrap_or(head_end);
@@ -26,8 +23,6 @@ pub(super) struct Breakpoint {
     pub index: usize,
 }
 
-/// Each public layout needs its own width. Equal widths are valid in the
-/// editor but cannot pick between two variants in a browser.
 pub(super) fn check_unique_widths(page: &Page) -> Result<()> {
     let mut by_width = BTreeMap::new();
     for layout in &page.sizes {
@@ -41,8 +36,6 @@ pub(super) fn check_unique_widths(page: &Page) -> Result<()> {
     Ok(())
 }
 
-/// Use the smallest layout below the first width, and otherwise use the
-/// widest layout that fits. Callers have checked that the widths are unique.
 pub(super) fn breakpoints(widths: impl IntoIterator<Item = u32>) -> Vec<Breakpoint> {
     let mut points: Vec<_> = widths
         .into_iter()
@@ -57,8 +50,6 @@ pub(super) fn layout_dom_id(index: usize) -> String {
     format!("desegnos-layout-{index}")
 }
 
-/// Switch one wrapper at a time. Ascending min-width rules keep fractional
-/// viewport widths contiguous without requiring Media Queries Level 4.
 pub(super) fn visibility_css(points: &[Breakpoint]) -> String {
     let Some(first) = points.first() else {
         return String::new();
@@ -84,9 +75,6 @@ pub(super) struct LayoutFiles {
     pub js: String,
 }
 
-/// Siblings keep relative URLs rooted at the public page's directory. The
-/// middle dot-delimited suffix occupies a namespace public page stems cannot
-/// use (`file_stem` keeps only alphanumerics and hyphens).
 pub(super) fn layout_files(public_html: &str, layout_id: u128) -> LayoutFiles {
     let stem = public_html.strip_suffix(".html").unwrap_or(public_html);
     let stem = format!("{stem}.desegnos-layout-{layout_id:032x}");
@@ -100,6 +88,7 @@ pub(super) fn layout_files(public_html: &str, layout_id: u128) -> LayoutFiles {
 pub(super) struct Frame<'a> {
     pub label: &'a str,
     pub file: &'a str,
+    pub scheme_css: String,
 }
 
 pub(super) struct Shell {
@@ -107,8 +96,6 @@ pub(super) struct Shell {
     pub css: String,
 }
 
-/// Authored pages need document isolation for global styles and scripts.
-/// The host has no script or responsive navigation logic.
 pub(super) fn framed_shell(
     title: &str,
     scheme: &str,
@@ -136,6 +123,12 @@ pub(super) fn framed_shell(
     html.push_str("</body></html>\n");
     let mut css = "html,body{width:100%;height:100%;margin:0;overflow:hidden}\n.desegnos-layout{width:100%;height:100%;border:0}\n".to_owned();
     css.push_str(&visibility_css(points));
+    for point in points {
+        let extra = &frames[point.index].scheme_css;
+        if !extra.is_empty() {
+            css.push_str(extra);
+        }
+    }
     Shell { html, css }
 }
 
@@ -152,8 +145,6 @@ fn escape_html(value: &str) -> String {
 mod tests {
     use super::*;
 
-    // Evaluate the emitted ascending min-width rules, including the default
-    // visibility. End-to-end rendering should also test this in a browser.
     fn visible_at(css: &str, width: f64, count: usize) -> Vec<usize> {
         let mut visible = vec![false; count];
         for line in css.lines() {
@@ -220,10 +211,12 @@ mod tests {
                 Frame {
                     label: "Desktop",
                     file: &files.html,
+                    scheme_css: String::new(),
                 },
                 Frame {
                     label: "Phone \"compact\"",
                     file: "phone.html",
+                    scheme_css: String::new(),
                 },
             ],
         );

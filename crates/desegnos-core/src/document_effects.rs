@@ -1,4 +1,3 @@
-//! Resolve generated colour effects from the document rather than a saved model layer.
 use crate::{ColorFilter, ColorFilterKind, Element, Error, PageCode, Project, Result};
 use dom_query::Document;
 use uuid::Uuid;
@@ -37,8 +36,6 @@ fn decode_tint(project: &Project, doc: &Document, id: &str) -> Option<(ColorFilt
         (ColorFilterKind::tint_from_hex(&format!("#{rgba}"))?, None)
     };
     let filter = ColorFilter { kind, strength };
-    // A reused ID with different authored contents is not an editable
-    // generated literal tint.
     if pin.is_none() {
         let values = filter.matrix().iter().map(|value| format!("{value:.4}"))
             .collect::<Vec<_>>().join(" ");
@@ -60,8 +57,6 @@ fn simple_filter(token: &str) -> Option<ColorFilter> {
         _ => return None,
     };
     let strength: f64 = if amount.is_empty() {
-        // CSS canonicalizes full-strength effects, e.g. grayscale(100%),
-        // to the default-argument spelling grayscale().
         1.
     } else if let Some(value) = amount.strip_suffix('%') {
         value.trim().parse::<f64>().ok()? / 100.
@@ -93,8 +88,6 @@ fn read_inactive_tint(project: &Project, html: &str, layer: Uuid) -> Option<(Col
     Some((ColorFilter { kind, strength }, pin))
 }
 
-/// Reads a layer's committed `ColorFilter` and optional pinned colour ID directly
-/// from `PageCode` via `CascadeLens` (never from preview-mutated canvas hits).
 pub fn read_element_document_filter(
     project: &Project,
     code: &crate::SharedPageCode,
@@ -108,8 +101,6 @@ pub fn read_element_document_filter(
     read_document_filter(project, &code.html, layer, &raw)
 }
 
-/// A committed filter chain and the slot owned by the colour effect. A live
-/// picker can replace just that slot without cloning or rewriting PageCode.
 #[derive(Clone, Debug)]
 pub struct DocumentFilterPreview {
     pub filter: Option<ColorFilter>,
@@ -172,8 +163,6 @@ pub(crate) fn read_document_filter(
         .or_else(|| tokens.into_iter().find_map(simple_filter).map(|filter| (filter, None)))
 }
 
-/// Rewrite only the generated effect's function inside the winning filter
-/// chain. Keep author URLs, shadows and existing blur in the same order.
 #[cfg(test)]
 pub(crate) fn patch_document_filter(
     project:&Project,code:&mut PageCode,before:&Element,after:&Element,width:f64,
@@ -184,26 +173,23 @@ pub(crate) fn patch_document_filter_with_geometry(
     project:&Project,code:&mut PageCode,before:&Element,after:&Element,width:f64,
     geometry:Option<&crate::BrowserLayerContainers>,
 )->Result<()>{
-    let shared=crate::SharedPageCode::new(code.clone());
-    let mut parts=read_photo_filter_chain(&shared,after.id,width,geometry)?.parts;
+    let shared = crate::SharedPageCode::new(code.clone());
+    let mut chain = CssFilterChain::parse_for_project(
+        Some(project),
+        &shared,
+        after.id,
+        width,
+        "filter",
+        None,
+        geometry,
+    )?;
     let doc = Document::from(code.html.as_str());
     let adding_tint = after.style.color_filter.is_some_and(|f| matches!(f.kind,ColorFilterKind::Tint(_)))
         && !before.style.color_filter.is_some_and(|f| matches!(f.kind,ColorFilterKind::Tint(_)));
-    // Match the actual expanded function, including one supplied through a
-    // custom property. Only that variable's own expansion is detached.
-    let previous_slot=if adding_tint{None}else{
-        parts.iter().enumerate().find_map(|(i,p)|
-            colour_filter_slot(project,&doc,&p.expanded,before.style.color_filter).map(|j|(i,j)))
-    };
-    let replace_part=|parts:&mut Vec<FilterPart>,(i,j):(usize,usize),desired:Option<String>|{
-        let mut expanded=parts[i].expanded.clone();
-        let replacement=desired.map(|value|filter_list_tokens(&value)).unwrap_or_default();
-        expanded.splice(j..=j,replacement);
-        parts.splice(i..=i,expanded.into_iter().map(|raw|FilterPart{expanded:vec![raw.clone()],raw}));
-    };
-    let add_part=|parts:&mut Vec<FilterPart>,value:String,append:bool|{
-        let part=FilterPart{expanded:filter_list_tokens(&value),raw:value};
-        if append{parts.push(part);}else{parts.insert(0,part);}
+    let previous_slot = if adding_tint {
+        None
+    } else {
+        chain.find_slot(|expanded| colour_filter_slot(project, &doc, expanded, before.style.color_filter))
     };
     let active_change = before.style.color_filter != after.style.color_filter
         || before.style.references.tint != after.style.references.tint;
@@ -246,22 +232,14 @@ pub(crate) fn patch_document_filter_with_geometry(
                     .filter(|v| v != "none");
             }
         }
-        match (previous_slot,desired){
-            (Some(slot),value)=>replace_part(&mut parts,slot,value),
-            (None,Some(value))=>add_part(&mut parts,value,adding_tint),
-            (None,None)=>{}
+        match (previous_slot, desired) {
+            (Some(slot), value) => chain.replace_slot(slot, value),
+            (None, Some(value)) => chain.add_part(value, adding_tint),
+            (None, None) => {}
         }
     }
     if before.style.layer_blur != after.style.layer_blur {
-        let slots:Vec<_>=parts.iter().enumerate().flat_map(|(i,p)|p.expanded.iter().enumerate()
-            .filter_map(move|(j,f)|f.to_ascii_lowercase().starts_with("blur(").then_some((i,j)))).collect();
-        if slots.len() > 1 { return Err(Error("Edit multiple blur functions in CSS.".into())); }
-        let blur = after.style.layer_blur;
-        match (slots.first().copied(),blur>0.001){
-            (Some(slot),active)=>replace_part(&mut parts,slot,active.then(||format!("blur({blur}px)"))),
-            (None,true)=>add_part(&mut parts,format!("blur({blur}px)"),true),
-            (None,false)=>{}
-        }
+        chain.set_blur_px(after.style.layer_blur, VarFilterPolicy::DetachSingleVarExpansion)?;
     }
     let after_delete = crate::CascadeWriter::remove_scoped_property(
         &code.css,
@@ -269,7 +247,7 @@ pub(crate) fn patch_document_filter_with_geometry(
         crate::CascadeState::Default,
         "filter",
     );
-    if parts.is_empty() {
+    if chain.is_empty() {
         let res = crate::CascadeWriter::remove_or_suppress_property_with_geometry(
             &code.html,
             &code.css,
@@ -285,7 +263,7 @@ pub(crate) fn patch_document_filter_with_geometry(
         code.css = res.css;
         return Ok(());
     }
-    let desired=parts.into_iter().map(|p|p.raw).collect::<Vec<_>>().join(" ");
+    let desired = chain.to_css();
     let underlying_source=crate::SharedPageCode::new(PageCode{html:code.html.clone(),css:after_delete.clone(),js:code.js.clone()});
     let lens=crate::CascadeLens::from_shared(&underlying_source,width);
     let lens=if let Some(g)=geometry{lens.with_container_geometry(g)}else{lens};
@@ -314,8 +292,6 @@ pub(crate) fn patch_document_filter_with_geometry(
     Ok(())
 }
 
-/// A CSS filter function independently editable in Appearance. Values use the
-/// inspector units (percent, or degrees for Hue) rather than model fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhotoFilterKind { Brightness, Contrast, Saturation, Hue, Grayscale, Sepia, Invert }
 
@@ -360,13 +336,10 @@ impl PhotoFilterKind {
         }else if let Some(p)=arg.strip_suffix('%') {p.trim().parse().ok()?}
         else {arg.parse::<f64>().ok()?*100.};
         if !v.is_finite() || self.min().is_some_and(|min|v<min){return None;}
-        // The browser clamps the amount for these three functions.
         Some(self.max().map_or(v,|max|v.min(max)))
     }
 }
 
-/// Tokenize a filter list without splitting quoted/escaped URLs or nested
-/// colour functions. CSS parsing/validation remains in CascadeLens/Writer.
 fn filter_list_tokens(raw:&str)->Vec<String>{
     let mut tokens=vec![];
     let (mut depth,mut quote,mut escaped,mut start)=(0usize,None,false,None);
@@ -388,32 +361,200 @@ fn filter_list_tokens(raw:&str)->Vec<String>{
     tokens
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VarFilterPolicy {
+    PreserveTokenOrRefuse,
+    DetachSingleVarExpansion,
+}
+
 #[derive(Debug,Clone)]
 struct FilterPart { raw:String, expanded:Vec<String> }
 
-/// One ordered chain, including non-photo filters. Raw unaffected functions
-/// (including variable expressions) survive edits. A multi-function variable
-/// is detached only in the selected element if a constituent is changed.
 #[derive(Debug,Clone,Default)]
-pub struct PhotoFilterChain { parts:Vec<FilterPart> }
+pub(crate) struct CssFilterChain { parts:Vec<FilterPart> }
+
+impl CssFilterChain {
+    pub(crate) fn is_empty(&self) -> bool { self.parts.is_empty() }
+
+    pub(crate) fn to_css(&self) -> String {
+        if self.parts.is_empty() {
+            "none".into()
+        } else {
+            self.parts.iter().map(|p| p.raw.as_str()).collect::<Vec<_>>().join(" ")
+        }
+    }
+
+    pub(crate) fn find_slot(
+        &self,
+        mut matcher: impl FnMut(&[String]) -> Option<usize>,
+    ) -> Option<(usize, usize)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| matcher(&p.expanded).map(|j| (i, j)))
+    }
+
+    pub(crate) fn replace_slot(&mut self, (i, j): (usize, usize), desired: Option<String>) {
+        let mut expanded = self.parts[i].expanded.clone();
+        let replacement = desired
+            .map(|value| filter_list_tokens(&value))
+            .unwrap_or_default();
+        expanded.splice(j..=j, replacement);
+        self.parts.splice(
+            i..=i,
+            expanded
+                .into_iter()
+                .map(|raw| FilterPart { expanded: vec![raw.clone()], raw }),
+        );
+    }
+
+    pub(crate) fn add_part(&mut self, value: String, append: bool) {
+        let part = FilterPart {
+            expanded: filter_list_tokens(&value),
+            raw: value,
+        };
+        if append {
+            self.parts.push(part);
+        } else {
+            self.parts.insert(0, part);
+        }
+    }
+
+    pub(crate) fn set_blur_px(&mut self, blur_px: f64, policy: VarFilterPolicy) -> Result<()> {
+        let slots: Vec<(usize, usize)> = self
+            .parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.expanded.iter().enumerate().filter_map(move |(j, f)| {
+                    f.to_ascii_lowercase().starts_with("blur(").then_some((i, j))
+                })
+            })
+            .collect();
+        if slots.len() > 1 {
+            return Err(Error("Edit multiple blur functions in CSS.".into()));
+        }
+        let active = blur_px > 0.001;
+        match (slots.first().copied(), active) {
+            (Some((i, j)), active) => {
+                let is_whole_list_var = !self.parts[i]
+                    .raw
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("blur(");
+                if is_whole_list_var && policy == VarFilterPolicy::PreserveTokenOrRefuse {
+                    return Err(Error(
+                        "This filter uses a CSS variable that includes blur(...). Edit it in Code so unrelated tokens stay linked."
+                            .into(),
+                    ));
+                }
+                self.replace_slot((i, j), active.then(|| format!("blur({blur_px}px)")));
+            }
+            (None, true) => self.add_part(format!("blur({blur_px}px)"), true),
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_for_project(
+        project: Option<&Project>,
+        code: &crate::SharedPageCode,
+        id: Uuid,
+        width: f64,
+        property: &str,
+        fallback_property: Option<&str>,
+        geometry: Option<&crate::BrowserLayerContainers>,
+    ) -> Result<Self> {
+        let mut lens = match project {
+            Some(project) => crate::CascadeLens::for_project(project, code, width),
+            None => crate::CascadeLens::from_shared(code, width),
+        };
+        if let Some(g) = geometry {
+            lens = lens.with_container_geometry(g);
+        }
+        let decl = lens
+            .get(id, crate::CascadeState::Default, property)
+            .or_else(|| {
+                fallback_property.and_then(|fb| lens.get(id, crate::CascadeState::Default, fb))
+            });
+        let Some(decl) = decl else {
+            return Ok(Self::default());
+        };
+        let raw = decl.raw_value.trim();
+        let resolved = decl.resolved_value.trim();
+        if matches!(resolved.to_ascii_lowercase().as_str(), "none" | "initial" | "unset" | "") {
+            return Ok(Self::default());
+        }
+        if matches!(resolved.to_ascii_lowercase().as_str(), "inherit" | "revert" | "revert-layer") {
+            return Err(Error("Edit the inherited filter in CSS.".into()));
+        }
+        let vars = if raw.to_ascii_lowercase().contains("var(") {
+            let (_, _, mut vars) = geometry.map_or_else(
+                || crate::authored_geometry::layer_base_declarations_priorities_and_vars(code, width),
+                |g| crate::authored_geometry::measured_layer_declarations(code, id, width, g),
+            );
+            let local = vars.remove(&id).unwrap_or_default();
+            lens.merge_project_vars(local)
+        } else {
+            Default::default()
+        };
+        let parts = filter_list_tokens(raw)
+            .into_iter()
+            .map(|raw| {
+                let expanded = if raw.to_ascii_lowercase().contains("var(") {
+                    crate::authored_geometry::resolve_css_vars(&raw, &vars)
+                } else {
+                    raw.clone()
+                };
+                FilterPart {
+                    raw,
+                    expanded: filter_list_tokens(&expanded),
+                }
+            })
+            .collect::<Vec<_>>();
+        let joined = parts
+            .iter()
+            .flat_map(|p| p.expanded.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let valid_function_token = |t: &str| {
+            if !t.contains('(') {
+                return false;
+            }
+            !t.trim().to_ascii_lowercase().starts_with("var(")
+        };
+        if !crate::css_ast::css_values_equivalent(property, &joined, resolved)
+            || parts.iter().any(|p| {
+                p.expanded.is_empty() || p.expanded.iter().any(|t| !valid_function_token(t))
+            })
+        {
+            return Err(Error("This custom filter chain needs editing in CSS.".into()));
+        }
+        Ok(Self { parts })
+    }
+}
+
+#[derive(Debug,Clone,Default)]
+pub struct PhotoFilterChain { chain:CssFilterChain }
 
 impl PhotoFilterChain {
     pub fn kinds(&self)->Vec<PhotoFilterKind>{
         let mut out=vec![];
-        for kind in self.parts.iter().flat_map(|p|&p.expanded).filter_map(|t|PhotoFilterKind::of_token(t)){
+        for kind in self.chain.parts.iter().flat_map(|p|&p.expanded).filter_map(|t|PhotoFilterKind::of_token(t)){
             if !out.contains(&kind){out.push(kind);}
         }
         out
     }
     pub fn contains(&self,kind:PhotoFilterKind)->bool{self.kinds().contains(&kind)}
     fn matching(&self,kind:PhotoFilterKind)->Vec<(usize,usize)>{
-        self.parts.iter().enumerate().flat_map(|(i,p)|p.expanded.iter().enumerate()
+        self.chain.parts.iter().enumerate().flat_map(|(i,p)|p.expanded.iter().enumerate()
             .filter_map(move |(j,t)|(PhotoFilterKind::of_token(t)==Some(kind)).then_some((i,j)))).collect()
     }
     pub fn value(&self,kind:PhotoFilterKind)->Option<f64>{
         let hits=self.matching(kind);
         let [(i,j)]=hits.as_slice() else{return None;};
-        kind.amount(&self.parts[*i].expanded[*j])
+        kind.amount(&self.chain.parts[*i].expanded[*j])
     }
     pub fn editable(&self,kind:PhotoFilterKind)->bool{
         !self.contains(kind)||self.value(kind).is_some()
@@ -425,54 +566,22 @@ impl PhotoFilterChain {
             return Err(Error(format!("Edit repeated or custom {} functions in CSS.",kind.label())));
         }
         if value.is_some_and(|v|self.value(kind).is_some_and(|old|(old-v).abs()<1e-9)){return Ok(None);}
-        let mut raw:Vec<String>=self.parts.iter().map(|p|p.raw.clone()).collect();
+        let mut next = self.chain.clone();
         match (hits.first().copied(),value){
             (None,None)=>return Ok(None),
-            (None,Some(v))=>raw.push(kind.token(v)),
-            (Some((i,j)),v)=>{
-                let mut expanded=self.parts[i].expanded.clone();
-                if let Some(v)=v{expanded[j]=kind.token(v);}else{expanded.remove(j);}
-                raw.splice(i..=i,expanded);
-            }
+            (None,Some(v))=>next.add_part(kind.token(v), true),
+            (Some(slot),v)=>next.replace_slot(slot, v.map(|v| kind.token(v))),
         }
-        Ok(Some(if raw.is_empty(){"none".into()}else{raw.join(" ")}))
+        Ok(Some(next.to_css()))
     }
 }
 
-/// Read the actual resting declaration at the target layout/container width.
 pub fn read_photo_filter_chain(code:&crate::SharedPageCode,id:Uuid,width:f64,
     geometry:Option<&crate::BrowserLayerContainers>)->Result<PhotoFilterChain>{
-    let lens=crate::CascadeLens::from_shared(code,width);
-    let lens=if let Some(g)=geometry{lens.with_container_geometry(g)}else{lens};
-    let Some(decl)=lens.get(id,crate::CascadeState::Default,"filter") else{return Ok(PhotoFilterChain::default());};
-    let raw=decl.raw_value.trim();
-    let resolved=decl.resolved_value.trim();
-    if matches!(resolved.to_ascii_lowercase().as_str(),"none"|"initial"|"unset"|""){return Ok(PhotoFilterChain::default());}
-    if matches!(resolved.to_ascii_lowercase().as_str(),"inherit"|"revert"|"revert-layer"){
-        return Err(Error("Edit the inherited filter in CSS.".into()));
-    }
-    let vars=if raw.to_ascii_lowercase().contains("var("){
-        let (_,_,mut vars)=geometry.map_or_else(
-            ||crate::authored_geometry::layer_base_declarations_priorities_and_vars(code,width),
-            |g|crate::authored_geometry::measured_layer_declarations(code,id,width,g));
-        vars.remove(&id).unwrap_or_default()
-    }else{Default::default()};
-    let parts=filter_list_tokens(raw).into_iter().map(|raw|{
-        let expanded=if raw.to_ascii_lowercase().contains("var("){
-            crate::authored_geometry::resolve_css_vars(&raw,&vars)
-        }else{raw.clone()};
-        FilterPart{raw,expanded:filter_list_tokens(&expanded)}
-    }).collect::<Vec<_>>();
-    let joined=parts.iter().flat_map(|p|p.expanded.iter()).cloned().collect::<Vec<_>>().join(" ");
-    if !crate::css_ast::css_values_equivalent("filter",&joined,resolved)
-        || parts.iter().any(|p|p.expanded.is_empty()||p.expanded.iter().any(|t|!t.contains('(')||t.to_ascii_lowercase().contains("var("))){
-        return Err(Error("This custom filter chain needs editing in CSS.".into()));
-    }
-    Ok(PhotoFilterChain{parts})
+    let chain = CssFilterChain::parse_for_project(None, code, id, width, "filter", None, geometry)?;
+    Ok(PhotoFilterChain { chain })
 }
 
-/// Change one function and verify the resulting scoped CSS wins the cascade.
-/// The original shared declaration and all unrelated filter tokens remain.
 pub fn patch_photo_filter(code:&mut PageCode,id:Uuid,width:f64,kind:PhotoFilterKind,
     value:Option<f64>,geometry:Option<&crate::BrowserLayerContainers>)->Result<bool>{
     let shared=crate::SharedPageCode::new(code.clone());
@@ -714,5 +823,63 @@ mod tests {
             js: String::new(),
         });
         assert_eq!(read_element_document_filter(&project, &cleared, layer_id, 1440.0), None);
+    }
+
+    #[test]
+    fn unified_css_filter_chain_preserves_order_and_enforces_var_policy() {
+        let id = Uuid::new_v4();
+        let per_item = crate::SharedPageCode::new(PageCode {
+            html: format!(r#"<main><div data-d="{id}"></div></main>"#),
+            css: format!(
+                r#":root {{ --lum: 1.25; --sat: 1.4; }}
+[data-d="{id}"] {{ backdrop-filter: brightness(var(--lum)) blur(10px) saturate(var(--sat)); }}"#
+            ),
+            js: String::new(),
+        });
+        let mut chain = CssFilterChain::parse_for_project(
+            None,
+            &per_item,
+            id,
+            1440.0,
+            "backdrop-filter",
+            Some("-webkit-backdrop-filter"),
+            None,
+        )
+        .expect("parse per-item var backdrop-filter");
+        chain.set_blur_px(4.0, VarFilterPolicy::PreserveTokenOrRefuse).unwrap();
+        assert_eq!(
+            chain.to_css(),
+            "brightness(var(--lum)) blur(4px) saturate(var(--sat))"
+        );
+        chain.set_blur_px(0.0, VarFilterPolicy::PreserveTokenOrRefuse).unwrap();
+        assert_eq!(
+            chain.to_css(),
+            "brightness(var(--lum)) saturate(var(--sat))"
+        );
+
+        let whole_var = crate::SharedPageCode::new(PageCode {
+            html: format!(r#"<main><div data-d="{id}"></div></main>"#),
+            css: format!(
+                r#":root {{ --fx: blur(10px) saturate(1.4); }}
+[data-d="{id}"] {{ backdrop-filter: var(--fx); }}"#
+            ),
+            js: String::new(),
+        });
+        let mut strict = CssFilterChain::parse_for_project(
+            None,
+            &whole_var,
+            id,
+            1440.0,
+            "backdrop-filter",
+            Some("-webkit-backdrop-filter"),
+            None,
+        )
+        .expect("parse whole-list var backdrop-filter");
+        assert!(
+            strict.set_blur_px(6.0, VarFilterPolicy::PreserveTokenOrRefuse).is_err(),
+            "PreserveTokenOrRefuse must refuse flattening whole-list var(--fx)"
+        );
+        strict.set_blur_px(6.0, VarFilterPolicy::DetachSingleVarExpansion).unwrap();
+        assert_eq!(strict.to_css(), "blur(6px) saturate(1.4)");
     }
 }

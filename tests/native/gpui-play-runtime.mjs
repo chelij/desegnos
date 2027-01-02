@@ -1,5 +1,3 @@
-// Physical Play/Preview regression on an isolated synthetic project.
-// The colours encode actual per-click counts, not merely handler presence.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -64,9 +62,6 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
     if(route==='Escape')await key('Escape');
     else{
       await shot('stop-'+route+'-before');
-      // Actual light-theme active control surface, not tiny OCR text.
-      // The pill's right-end inner button is 40px wide at this fixture's
-      // 100% DPI. The toolbar active surface is the Stop button itself.
       const crop=route==='hud'
         ?{left:window.x+180,top:window.y+48,right:window.x+window.width-280,bottom:window.y+105}
         :{left:window.x+window.width-520,top:window.y,right:window.x+window.width,bottom:window.y+48};
@@ -91,7 +86,6 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
    }
    await delay(600);marker=await locate();await expect('counter',colours[0],'fresh Play realm');
  };
- // Editing the same physical counter must not run either pointerdown or click handlers.
  await click(pt('counter'));await delay(250);
  await expect('counter',colours[0],'editor click cannot activate author runtime');
  await key('Escape');await delay(150);
@@ -123,7 +117,6 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
  await click(pt('hide'));await expect('panel','#ece7de','native Hide');
  await click(pt('swap'));await expect('swapped','#d65384','native Swap');
  await expect('counter',colours[3],'Swap preserves independent authored runtime state');
- // Actual CEF form focus, keyboard edits, Tab and Return. No editor shortcuts/history.
  await click(world(250,475));await delay(200);
  await waitForCanvasPixel(world(198,452),rgb('#f5d36a'),'runtime input focus',3000,4);
  await shot('runtime-field-focused');
@@ -141,7 +134,7 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
    await expect('counter',colours[3],'zoom preserves runtime state');
  }
 
- await key('z',['Control']);await delay(100); // no project history while playing
+ await key('z',['Control']);await delay(100);
  if(playTemplate!=='socialImage'){
    await click(pt('cancelLink'));await expect('cancelLink','#39ae72','author preventDefault cancels native link');
    await click(pt('link'));marker=await locate('#e052b8');await shot('runtime-second-page');
@@ -150,8 +143,6 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
  await stop();
  assert.deepEqual(read(),base,'runtime activation/keys/action/scroll/navigation create no saved history or source change before explicit Save');
  await key('s',['Control']);await delay(350);
- // An explicit Save may make an identical checkpoint; its manifest must
- // be exactly unchanged. The pre-Save assertion gates unsolicited history.
  assert.deepEqual(read().parts,base.parts,'runtime cannot alter canonical source in the Save');
  await start();await expect('tally',colours[0],'re-enter resets deterministic and author state');
  await expect('panel','#ece7de','re-enter resets native Toggle');
@@ -161,8 +152,6 @@ print(json.dumps(dict(head=head,parts=m)))`,path],{encoding:'utf8'}));
  await click(pt('counter'));await expect('counter',colours[1],'fresh runtime delivers only one click');
  await stop();
  if(playTemplate==='website'){
-    // Select the authored layer and enter Transform. The restored Properties
-    // title must be the layer (not Page); screenshot geometry/tool is retained.
     await click(pt('counter'));await key('q');await delay(220);await shot('preplay-transform-context');
     const dock={left:window.x+window.width-310,top:window.y+40,right:window.x+window.width,bottom:window.y+190};
     const before=await words(join(folder,'preplay-transform-context.png'),dock);

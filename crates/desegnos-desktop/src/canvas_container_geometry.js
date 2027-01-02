@@ -13,8 +13,6 @@ async function (source, ids) {
             relevant.set(id, el);
         }
         if (relevant.size !== requested.size) return "null";
-        // Measure the resting box, not a transient animation or transition.
-        // Only this private CEF page changes.
         const style = document.createElement("style");
         style.textContent = "*,:before,:after{animation:none!important;transition:none!important}";
         document.head.append(style);
@@ -43,7 +41,6 @@ async function (source, ids) {
             chains.set(id, {outer, child});
             for (const ancestor of [...outer, ...(child ?? [])]) observed.add(ancestor);
         }
-        // Measure each shared content box just once across all layers.
         const contentWidths = new WeakMap();
         if (observed.size && typeof ResizeObserver !== "undefined") {
             await new Promise(resolve => {

@@ -57,13 +57,22 @@ pub fn list_generations(
             truncated: false,
         };
         let data = app.state::<crate::data_location::DataDirectory>();
-        let live = inline.locked().history_record(project_id);
-        let active = live.as_ref().map(|entry| entry.request_id);
+        let live = {
+            let guard = inline.locked();
+            guard.sweep_orphaned_variation_previews(data.path(), project_id);
+            guard.history_record(project_id, owner)
+        };
+        let active = live
+            .as_ref()
+            .filter(|entry| entry.owner == Some(owner))
+            .map(|entry| entry.request_id);
         let mut push = |mut record: crate::request_log::RequestDetail| {
             if record.owner.is_some_and(|record_owner| record_owner != owner) {
                 return;
             }
-            record.reconcile(active);
+            if record.reconcile(active) {
+                let _ = crate::request_log::save(data.path(), &record);
+            }
             let first_request = record
                 .history
                 .iter()
@@ -138,16 +147,20 @@ pub fn get_request_history_entry(
             RequestSource::Inline => {
                 if let Some(record) = inline
                     .locked()
-                    .history_record(project_id)
-                    .filter(|r| r.request_id == request_id)
+                    .history_record_for(project_id, owner, request_id)
                 {
                     record.check_owner(owner)?;
                     return Ok(record);
                 }
                 let data = app.state::<crate::data_location::DataDirectory>();
+                inline
+                    .locked()
+                    .sweep_orphaned_variation_previews(data.path(), project_id);
                 let mut record = crate::request_log::get(data.path(), project_id, request_id)?;
                 record.check_owner(owner)?;
-                record.reconcile(None);
+                if record.reconcile(None) {
+                    let _ = crate::request_log::save(data.path(), &record);
+                }
                 Ok(record)
             }
         }
@@ -168,6 +181,37 @@ pub async fn reply_to_request_history_entry(
     source: crate::request_log::RequestSource,
     prompt: String,
     generation_mode: Option<desegnos_core::GenerationMode>,
+) -> Result<crate::inline_edit::InlineEditView, crate::native_error::NativeFailure> {
+    reply_to_request_history_entry_with_options(
+        app,
+        workspace,
+        inline,
+        settings,
+        project_id,
+        request_id,
+        source,
+        prompt,
+        generation_mode,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal extension of reply_to_request_history_entry with optional variation override"
+)]
+pub(crate) async fn reply_to_request_history_entry_with_options(
+    app: AppHandle,
+    workspace: WorkspaceState<'_>,
+    inline: InlineHistoryState<'_>,
+    settings: State<'_, Mutex<crate::ai_settings::AiSettingsStore>>,
+    project_id: Uuid,
+    request_id: Uuid,
+    source: crate::request_log::RequestSource,
+    prompt: String,
+    generation_mode: Option<desegnos_core::GenerationMode>,
+    variations: Option<u8>,
 ) -> Result<crate::inline_edit::InlineEditView, crate::native_error::NativeFailure> {
     use crate::native_error::NativeErrorKind;
     let mut record = get_request_history_entry(
@@ -259,6 +303,16 @@ pub async fn reply_to_request_history_entry(
         }
         Ok((owner, ws.inline_edit_scope()?))
     })?;
+    let effective_mode = generation_mode.or(record.generation_mode);
+    let inherited_variations = variations
+        .filter(|v| matches!(v, 1 | 3))
+        .or_else(|| record.variation_count.filter(|v| matches!(v, 1 | 3)))
+        .or_else(|| (record.variation_finish_reasons.len() == 3).then_some(3));
+    let effective_variations = if effective_mode == Some(desegnos_core::GenerationMode::Global) {
+        Some(1)
+    } else {
+        inherited_variations
+    };
     let pointer_ids = (!record.pointer_ids.is_empty()).then_some(record.pointer_ids);
     let history = (!record.history.is_empty()).then_some(record.history);
     crate::inline_edit::start_inline_edit_with_id(
@@ -278,8 +332,8 @@ pub async fn reply_to_request_history_entry(
         Some(request_id),
         Some(scope),
         Some(owner),
-        generation_mode,
-        None,
+        effective_mode,
+        effective_variations,
     )
     .await
 }

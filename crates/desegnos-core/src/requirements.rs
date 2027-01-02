@@ -1341,8 +1341,6 @@ impl RequirementsSnapshot {
             "The requirements snapshot has too many targets.",
         )?;
         if self.dossier_context.is_some() {
-            // Old frozen packets retain their original validation. New runs
-            // don't depend on a previous generation's review or outcome.
             let own_record = project.latest_generation.as_ref().is_some_and(|dossier| {
                 dossier.job_id == self.job_id && dossier.requirements_sha256 == self.sha256
             });

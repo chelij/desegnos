@@ -21,10 +21,11 @@ impl AppView {
         let page=hits[0].page;let size=hits[0].size;
         let result_id=Uuid::new_v4();
         let result=(||->std::result::Result<_,String>{
-            let layout=self.session.project().page(page).map_err(|e|e.to_string())?.size(size).ok_or("The layout no longer exists.")?;
+            let project = self.session.project();
+            let layout=project.page(page).map_err(|e|e.to_string())?.size(size).ok_or("The layout no longer exists.")?;
             let code=layout.document_source().ok_or("The shapes need a document layout.")?;
             let width=layout.width as f64;
-            let lens=desegnos_core::CascadeLens::from_shared(code,width);
+            let lens=desegnos_core::CascadeLens::for_project(project,code,width);
             let origin=self.cef_canvas.live_quad((page,size),hits[0].element.id).and_then(|q|q.containing_origin)
                 .ok_or("Combine absolutely positioned sibling shapes in one compatible parent.")?;
             let mut ordered=Vec::new();

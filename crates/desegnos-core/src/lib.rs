@@ -1,3 +1,11 @@
+mod ai_css_normalize;
+pub use ai_css_normalize::{
+    AiCssNormalizeReport, EnsureDataDHooksReport, SidebarEditabilityIssue,
+    audit_sidebar_editability, deterministic_code_draft_hook_seed, ensure_generated_data_d_hooks,
+    ensure_project_document_data_d_hooks, normalize_ai_code_for_sidebar,
+    normalize_ai_code_for_sidebar_with_verifier, resolve_hooked_id_at_body_path,
+    stamp_code_draft_data_d_hooks, touched_element_ids_between,
+};
 mod authored_geometry;
 pub mod cascade;
 pub use cascade::{
@@ -14,11 +22,11 @@ mod dossier;
 mod doc_transaction;
 mod document_effects;
 mod document_mask;
-pub use document_mask::{has_text_clip,set_text_clip,mask_source,is_mask_group,mask_rectangle,document_mask_rectangle,release_shape_mask};
+pub use document_mask::{ClipMaskPreset,has_text_clip,set_text_clip,mask_source,is_mask_group,mask_rectangle,document_mask_rectangle,document_mask_rectangle_for_project,release_shape_mask};
 mod document_motion;
 pub use document_motion::{AppearOnScroll,EntrancePreset,EntranceEasing,read_appear_on_scroll};
 mod document_fills;
-pub use document_fills::{FillOverlay, read_fill_overlays, patch_fill_overlay, read_overlay_base_gradient};
+pub use document_fills::{FillOverlay, read_fill_overlays, read_fill_overlays_for_project, patch_fill_overlay, patch_fill_overlay_for_project, reorder_fill_overlay, read_overlay_base_gradient};
 mod document_layers;
 mod document_stack;
 mod document_ratio;
@@ -54,9 +62,16 @@ pub use document_vector::{
 mod element_edit;
 mod element_style;
 mod elements;
+pub use elements::{
+    extract_css_dot_pattern_color, extract_css_dot_pattern_color_for_background,
+    extract_css_dot_pattern_color_indexed, is_css_dot_pattern, plan_css_dot_pattern_edit,
+    plan_css_dot_pattern_edit_for_element, replace_css_pattern_color,
+};
 mod export;
 mod canvas_document;
-pub use canvas_document::{CanvasDocument, EditorCanvasCompiler, LegacyLayoutProjection};
+pub use canvas_document::{
+    CanvasDocument, EditorCanvasCompiler, LegacyLayoutProjection, device_fold_height,
+};
 pub use canvas_document::{prepare_document_layouts, prepare_document_projects};
 pub use layout_migration::prepare_document_open;
 mod generation;
@@ -79,7 +94,7 @@ mod picture_scaling;
 mod pointer_edit;
 mod pointers;
 mod project_assets;
-pub use project_assets::PictureData;
+pub use project_assets::{PictureData, collect_document_picture_ids};
 mod project_new;
 mod project_styles;
 pub use project_styles::{ExtractedStyles, extract_project_tokens};
@@ -103,6 +118,9 @@ mod website_import;
 pub use web_codegen::{humanize_class_names, materialize_model_slots, sidebar_style, token_slug};
 pub use authored_geometry::{
     BrowserContainer, BrowserLayerContainers,
+    ResolvedBorderSide, classify_border_line_style, classify_border_line_style_from_decls,
+    classify_border_sides_from_decls, resolve_border_sides_from_cascade,
+    resolve_border_sides_from_decls,
     AuthoredButtonCopy, apply_computed_css_layout, apply_computed_css_style,
     authored_element_has_text, read_hover_effect_for_element, read_hover_effect_from_shared_code,
     read_pseudo_decorations,
@@ -115,7 +133,11 @@ pub use authored_geometry::{
     resolve_element_style_from_shared_code_for_width, strip_css_blur_function,
     supports_css_clip_path,
 };
-pub use code_index::{AuthoredTextStatus, authored_editable_text, rich_inline_source, patch_rich_inline_html, clean_document_code, clean_document_code_report, document_cleanup_can_rewrite_hooks, clean_orphaned_code, document_group_play_visibility};
+pub use code_index::{
+    AuthoredTextStatus, authored_editable_text, clean_document_code, clean_document_code_report,
+    clean_orphaned_code, document_cleanup_can_rewrite_hooks, document_group_play_visibility,
+    find_named_document_layers, patch_rich_inline_html, rich_inline_source,
+};
 pub use attachments::{AttachmentKind, RequestAttachment};
 pub use code_index::{
     CodeLayoutMode, FocusedHtml, IndexedCodeElement, PageCodeIndex, code_button_replacement,
@@ -143,7 +165,12 @@ pub use page_code::{
 };
 pub use css_ast::{
     CssDeclaration, CssDocument, HIGH_SPECIFICITY_SELECTOR_SUFFIX, InteractionState,
-    apply_base_css_override, ensure_important, format_animation_declaration, layered_print_paint,
+    apply_base_css_override, css_inline_style_uses_var, css_media_conditions_cover,
+    css_media_conditions_overlap, filter_css_for_media_env,
+    css_properties_overlap, css_selectors_overlap, css_selectors_overlap_for_props,
+    css_subtree_uses_any_var, css_value_references_any_var, css_var_rule_reaches_selector,
+    css_var_source_reaches_consumer_unshadowed,
+    ensure_important, format_animation_declaration, layered_print_paint,
     format_state_transform, format_transition_declaration, is_neutralized_css_value,
     neutral_value_for_state_prop, parse_animation_fields, parse_outline_colour,
     parse_state_transform, parse_transition_custom_easing, parse_transition_fields,
@@ -156,7 +183,7 @@ pub use dossier::{
 };
 pub use elements::{
     PathNode, VectorPath,
-    BlendMode, ColorFilter, ColorFilterKind, ComponentOverrides, CornerRadii, CssGradient, Element,
+    BlendMode, BoxBorderLineStyle, ColorFilter, ColorFilterKind, ComponentOverrides, CornerRadii, CssGradient, Element,
     ElementKind, ElementLayout, ElementMeta, ElementPadding, ElementShadow, ElementSizing,
     ElementStroke, ElementStyle, ElementTextStyle, GradientKind, GradientStop, InputType,
     LinkedDefinition, LinkedPasteInstance, Overflow, RequestRecord, SEMANTIC_HTML_TAGS, SizingMode,
@@ -173,6 +200,7 @@ pub use export::{
     export_schema, file_stem, marked_pointer_code, page_file, parse_comment_reply,
     parse_export_reply, plan_comment, plan_export, plan_snapshot, pointer_fingerprints,
     preview_page_ids, reused_export_behaviour_count, slide_order, validate_export_reply,
+    webpage_stylesheet_file,
 };
 pub use generation::{
     ClassifiedAction, DecisionProposal, DesignCriticism, ElementDraft, ElementOperation,
@@ -192,13 +220,14 @@ pub use json_parse::{complete_truncated_operations, parse_provider_json, parse_s
 pub use model::{
     Appearance, BoundaryKind, Brief, CanvasPlacement, CanvasTemplate, ColourStyle, Decision,
     DesignException, DesignTokens, DocumentReferenceArtwork, ExportRecord, ExportedPage, ExportedPointer, GenerationMode,
+    validate_design_token_value,
     GridKind, GridSettings, GridUnit, LayoutArtwork, LayoutFileMetadata, NamedView, OutputType, Page, PageSeo, PageSize, StoredPageSize,
-    PendingRequest, PlayAction, OverlaySettings, OverlayPlacement, ScrollToSectionSettings, Pointer, PointerKind, PointerSource, PointerTarget, PointerWiring,
+    PendingRequest, PlayAction, OverlaySettings, OverlayPlacement, ScrollToSectionSettings, GoToPageSettings, Pointer, PointerKind, PointerSource, PointerTarget, PointerWiring,
     Project, ProjectStyles, Rect, ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea,
     RequestPoint, RequestShape, RequestTarget, RootElements, RulerGuide, SCHEMA_VERSION,
     SIZE_LABELS, Scope, SharedPages, SharedSizes, SiteSeo, SizePreset, SlideDeckSettings,
     SlideTransition, SlideTransitionKind,
-    TEMPLATE_GAP, TextStyle, TokenEntry, Viewport, size_label,
+    TEMPLATE_GAP, TextStyle, TokenEntry, Viewport, size_label, suggested_page_path,
 };
 
 pub use pointers::{
@@ -265,7 +294,7 @@ pub use layer_affine::LayerAffine;
 mod artwork_transform;
 pub use artwork_transform::ArtworkTransform;
 
-pub use model::DocumentLayerNotes;
+pub use model::{DocumentLayerNotes, is_portable_absolute_path, is_safe_host_absolute_dir};
 
 #[cfg(feature = "legacy-layout-fixtures")]
 pub use website_import::import_website;

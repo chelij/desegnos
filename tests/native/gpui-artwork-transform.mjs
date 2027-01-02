@@ -172,8 +172,6 @@ if groups:
     await click(recent.x,recent.y);
     let before=await until(()=>capture('before'),'The seeded artwork was not painted');
     if (website && before.width<140) {
-      // A website opens fitted to three artboards. Match the image fixture’s
-      // screen scale so the same drag cannot collapse both perspective corners.
       await input({action:'wheel',point:{x:before.cx,y:before.cy},count:6,direction:'up',modifiers:['Control']});
       before=await until(async()=>{
         const view=await capture('website-zoomed');
@@ -234,8 +232,6 @@ if groups:
         const result=await capture('document-redo');
         return result&&Math.abs(result.width-rotated.width)<3&&Math.abs(result.x-rotated.x)<3;
       },'One Redo must restore composed transform paint');
-      // The visible Q pivot is a separate drag: setting a new origin of
-      // already-rotated artwork may not move or double-transform its pixels.
       const pivotEnd={x:Math.round(pivot.x+18),y:Math.round(pivot.y+12)};
       const matchesRotated=result=>result&&Math.abs(result.x-rotated.x)<4
         &&Math.abs(result.y-rotated.y)<4&&Math.abs(result.width-rotated.width)<4&&Math.abs(result.height-rotated.height)<4;
@@ -261,8 +257,6 @@ if groups:
       console.log(JSON.stringify({documentOnly,authoredPivot:true,before,rotated,pivotMoved:true,undoRedo:true,saved:true}));
       break verify;
     }
-    // Undo keeps the object selected, so Cursor mode already exposes its
-    // rotate ring. Capture a genuinely unselected cursor for this control.
     await click(before.cx+180,before.b+150);await wait(420);
     const unselectedCursor = await move(before.r+13,before.y-13);
     await click(before.cx+Math.min(16,before.width/4),before.cy);await wait(420);
@@ -299,8 +293,6 @@ if groups:
     assert.notDeepEqual(rotateHover,unselectedCursor,'Q did not enable the outside-corner rotate target');
     const scaleHover=await move(before.r,before.b);
     assert.notDeepEqual(scaleHover,rotateHover,'Rotation and scale used the same cursor');
-    // The center is now a dedicated pivot handle; drag the artwork body
-    // away from it to exercise normal Q movement.
     const bodyX=before.cx+Math.max(12,before.width*.15), bodyY=before.cy;
     const insideHover=await move(bodyX,bodyY);
     assert.notDeepEqual(insideHover,rotateHover,'Inside the art must move, not rotate');
@@ -375,8 +367,6 @@ if groups:
       const workspace=await call('open_recent_project',{path});
       const page=workspace.project.pages[0];
       const source=page.sizes.find(size=>size.id===layout);
-      // Canonical document migration stores transforms in scoped CSS, not
-      // in the retired element snapshot/style model.
       const matrices = css => {
         const raw=[...css.matchAll(/transform:\s*([^;}]+)/g)].at(-1)?.[1]??'';
         return [...raw.matchAll(/matrix\(([^)]+)\)/g)].map(match=>match[1].split(',').map(Number));

@@ -1,5 +1,3 @@
-// Deliberately recreate the historical double-store state for compatibility tests.
-// This is not a document migration and is never called by the editor.
 pub(crate) fn seed_hybrid_sources(project: &mut desegnos_core::Project) -> desegnos_core::Result<bool> {
     let mut generated = Vec::new();
     for page in &project.pages {

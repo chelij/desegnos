@@ -1,5 +1,3 @@
-// Real compiled output, private loopback Chromium. Generate with
-// DES295_EXPORT_DIR=<dir> cargo test -p desegnos-core --test export colour_modes_preserve_canonical_pins
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {mkdir,writeFile} from 'node:fs/promises';

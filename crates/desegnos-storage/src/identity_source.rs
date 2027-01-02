@@ -2,7 +2,7 @@
 use crate::source_files::{SourcePurpose, excluded as source_excluded};
 use crate::source_files::{
     excessive_expansion, extension, is_image, is_text, open_unchanged, ordinary_zip_mode,
-    portable_name, read_exact_bounded, safe_archive_name,
+    portable_name, read_exact_bounded, safe_zip_entry_name,
 };
 use crate::{io, load_project};
 
@@ -508,7 +508,8 @@ fn collect_zip(path: &Path, metadata: &Metadata, collector: &mut Collector) -> R
             "The website ZIP exceeds the 2 GiB archive limit.".into(),
         ));
     }
-    let mut archive = ZipArchive::new(open_unchanged(path, metadata)?).map_err(io)?;
+    let mut archive = ZipArchive::new(open_unchanged(path, metadata)?)
+        .map_err(|_| Error("This ZIP archive is damaged or uses an unsupported format.".into()))?;
     if archive.len() > MAX_ENTRIES {
         return Err(Error(
             "The website ZIP contains more than 4,096 entries.".into(),
@@ -516,11 +517,15 @@ fn collect_zip(path: &Path, metadata: &Metadata, collector: &mut Collector) -> R
     }
     let mut total = 0_u64;
     let mut names = BTreeSet::new();
+    let normalized_file_names: Vec<String> = archive
+        .file_names()
+        .map(|raw| safe_zip_entry_name(raw).unwrap_or_else(|| raw.to_owned()))
+        .collect();
     collector
         .inventory
-        .extend(archive.file_names().map(str::to_owned));
-    let source_names = archive
-        .file_names()
+        .extend(normalized_file_names.iter().cloned());
+    let source_names = normalized_file_names
+        .iter()
         .filter(|name| {
             !source_excluded(name, SourcePurpose::Identity) && !build_path(name) && relevant(name)
         })
@@ -532,10 +537,12 @@ fn collect_zip(path: &Path, metadata: &Metadata, collector: &mut Collector) -> R
     let has_sources = !source_routes(&collector.inventory, &source_names).is_empty();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(io)?;
-        let name = entry.name().to_owned();
-        if safe_archive_name(&name).is_none()
-            || entry.enclosed_name().is_none()
-            || !names.insert(name.clone())
+        let raw_name = entry.name().to_owned();
+        let is_dir = entry.is_dir() || raw_name.ends_with(['/', '\\']);
+        let Some(name) = safe_zip_entry_name(&raw_name) else {
+            return Err(Error("The website ZIP contains an unsafe, encrypted, symbolic-link, duplicate, or unsupported entry.".into()));
+        };
+        if !names.insert(name.to_ascii_lowercase())
             || entry.encrypted()
             || !ordinary_zip_mode(entry.unix_mode())
         {
@@ -554,7 +561,7 @@ fn collect_zip(path: &Path, metadata: &Metadata, collector: &mut Collector) -> R
                 "The website ZIP has an excessive expansion ratio.".into(),
             ));
         }
-        if entry.is_dir() {
+        if is_dir {
             continue;
         }
         let skip =

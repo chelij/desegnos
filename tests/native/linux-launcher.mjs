@@ -74,7 +74,6 @@ if (process.platform !== 'linux') {
   process.exit(0);
 }
 
-// 1. Default launch is hardware-first
 {
   const { result, calls } = await runCase('hardware-default', {
     args: ['--sample-arg'],
@@ -89,7 +88,6 @@ if (process.platform !== 'linux') {
   assert.ok(calls[0].env.READY_FILE, 'Hardware launch must provide a readiness marker path');
 }
 
-// 2. Explicit --software flag enables software mode and strips --software from forwarded args
 {
   const { result, calls } = await runCase('explicit-software-flag', {
     args: ['--software', 'project.desegnos'],
@@ -103,7 +101,6 @@ if (process.platform !== 'linux') {
   assert.equal(calls[0].env.READY_FILE, null);
 }
 
-// 3. DESEGNOS_SOFTWARE_RENDERING=1 enables software mode; =0 stays hardware-first
 {
   const on = await runCase('env-software-1', {
     env: { DESEGNOS_SOFTWARE_RENDERING: '1' },
@@ -124,7 +121,6 @@ if (process.platform !== 'linux') {
   assert.equal(off.calls[0].env.GALLIUM_DRIVER, null);
 }
 
-// 4. Confirmed GPU startup failure retries once in software mode and succeeds
 {
   const { result, calls } = await runCase('gpu-fallback-once', {
     mockScript: `${recordCall}
@@ -142,7 +138,6 @@ process.exit(0);`,
   assert.match(result.stderr, /Retrying once with software rendering/);
 }
 
-// 5. Persistent GPU failure retries at most once and preserves exit code
 {
   const { result, calls } = await runCase('gpu-fallback-bounded', {
     mockScript: `${recordCall}
@@ -155,7 +150,6 @@ process.exit(42);`,
   assert.equal(calls[1].env.LIBGL_ALWAYS_SOFTWARE, '1');
 }
 
-// 6. Generic X11 failure or unrelated error does NOT retry and preserves exit code
 {
   const { result, calls } = await runCase('x11-error-no-retry', {
     mockScript: `${recordCall}
@@ -166,7 +160,6 @@ process.exit(17);`,
   assert.equal(calls.length, 1);
 }
 
-// 7. Crash after window/session opened does NOT retry even with GPU error text
 {
   const { result, calls } = await runCase('post-open-no-retry', {
     mockScript: `${recordCall}
@@ -180,7 +173,6 @@ process.exit(19);`,
   assert.equal(calls.length, 1);
 }
 
-// 8. Headless --gpui-backend bypasses display/rendering env mutation
 {
   const { result, calls } = await runCase('headless-backend', {
     args: ['--gpui-backend'],
@@ -194,8 +186,6 @@ process.exit(19);`,
   assert.equal(calls[0].env.LIBGL_ALWAYS_SOFTWARE, null);
 }
 
-// 9-12. SIGTERM and SIGINT sent to launcher PID alone (before and after readiness)
-// must forward termination, reap the supervised child, and never trigger software fallback.
 async function runSignalCase(signalName, afterReady) {
   const dir = await mkdtemp(join(tmpdir(), `desegnos-launcher-${signalName}-${afterReady ? 'post' : 'pre'}-`));
   try {
@@ -244,7 +234,6 @@ setInterval(() => {}, 1000);
       await delay(80);
     }
 
-    // Signal the launcher PID alone.
     process.kill(child.pid, signalName);
 
     const exit = await Promise.race([

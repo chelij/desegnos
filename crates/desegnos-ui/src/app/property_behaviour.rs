@@ -43,12 +43,9 @@ fn source_exists(project: &Project, source: &PointerSource) -> bool {
         PointerSource::Element {
             page_id,
             element_id,
-            ..
-        } => project.page(*page_id).is_ok_and(|page| {
-            project
-                .element(*element_id)
-                .is_some_and(|(owner, _)| owner.id == page.id)
-        }),
+            size_id,
+        } => desegnos_core::editor_layer_description(project, Some(*page_id), *size_id, *element_id)
+            .is_some(),
         PointerSource::Boundary { page_id, .. } => project.page(*page_id).is_ok(),
     }
 }
@@ -128,8 +125,6 @@ fn build_state_preview_css_with_geometry<'a>(
             let lens=if let Some(geometry)=measured(*id) {lens.with_container_geometry(geometry)}else{lens};
             lens.state_preview_declarations(*id,state_kind)
         } else {
-            // Native-only compatibility path: managed state CSS may be
-            // available before generated markup has been materialized.
             (desegnos_core::read_state_declarations_for_width(html,css,*id,state,viewport_width_px),Default::default())
         };
         for (decls,is_child) in [(outer,false),(inner,true)] {
@@ -368,8 +363,6 @@ impl AppView {
         }
     }
 
-    /// Collapsible Position mode (`Auto / Sticky / Fixed`) in Layout Properties (DES-128).
-    /// Reveals `Top`, `Bottom`, and `Z-index` only when set to `Sticky` or `Fixed`.
     pub(super) fn position_mode_section(
         &mut self,
         hits: &[Hit],
@@ -380,32 +373,6 @@ impl AppView {
         let Some(first) = hits.first() else {
             return body;
         };
-        let page_id = first.page;
-        let size_id = first.size;
-        let targets: Vec<Uuid> = hits.iter().map(|hit| hit.element.id).collect();
-        let current_css = self
-            .session
-            .project()
-            .page(page_id)
-            .ok()
-            .and_then(|page| page.size(size_id))
-            .and_then(|size| size.code())
-            .map(|code| code.css.as_str())
-            .unwrap_or("");
-        let decls = desegnos_core::read_managed_css(
-            current_css,
-            &first.element.id.to_string(),
-            None,
-        );
-        let mode = match decls
-            .get("position")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("sticky") => "sticky",
-            Some("fixed") => "fixed",
-            _ => "auto",
-        };
         let parse_px = |raw: Option<&String>| -> Option<f64> {
             let s = raw?.trim();
             s.strip_suffix("px")
@@ -415,32 +382,68 @@ impl AppView {
                 .ok()
                 .filter(|v| v.is_finite())
         };
-        let top_px = parse_px(decls.get("top"));
-        let bottom_px = parse_px(decls.get("bottom"));
-        let z_index = decls
-            .get("z-index")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite());
+        let decls_per_hit: Vec<BTreeMap<String, String>> = hits
+            .iter()
+            .map(|hit| self.read_hit_managed_css(hit))
+            .collect();
+        let mode_for = |decls: &BTreeMap<String, String>| -> &'static str {
+            match decls
+                .get("position")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("sticky") => "sticky",
+                Some("fixed") => "fixed",
+                _ => "auto",
+            }
+        };
+        let top_for = |decls: &BTreeMap<String, String>| parse_px(decls.get("top"));
+        let bottom_for = |decls: &BTreeMap<String, String>| parse_px(decls.get("bottom"));
+        let z_for = |decls: &BTreeMap<String, String>| {
+            decls
+                .get("z-index")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let first_decls = &decls_per_hit[0];
+        let first_mode = mode_for(first_decls);
+        let shared_mode = decls_per_hit.iter().all(|d| mode_for(d) == first_mode).then_some(first_mode);
+        let all_auto = shared_mode == Some("auto") || decls_per_hit.iter().all(|d| mode_for(d) == "auto");
+        let first_top = top_for(first_decls);
+        let same_top = decls_per_hit.iter().all(|d| top_for(d) == first_top);
+        let top_px = same_top.then_some(first_top).flatten();
+        let top_placeholder = if same_top { "Auto" } else { "Mixed" };
+        let first_bottom = bottom_for(first_decls);
+        let same_bottom = decls_per_hit.iter().all(|d| bottom_for(d) == first_bottom);
+        let bottom_px = same_bottom.then_some(first_bottom).flatten();
+        let bottom_placeholder = if same_bottom { "Auto" } else { "Mixed" };
+        let first_z = z_for(first_decls);
+        let same_z = decls_per_hit.iter().all(|d| z_for(d) == first_z);
+        let z_index = same_z.then_some(first_z).flatten();
+        let z_placeholder = if same_z { "Auto" } else { "Mixed" };
+        let _ = first;
+        let targets = hits.to_vec();
 
         let position_select = self.field_select(
             property_fields::LabeledText {
                 key: "property-layout-position",
                 label: "Position",
-                value: Some(mode),
-                placeholder: "Auto",
+                value: shared_mode,
+                placeholder: if shared_mode.is_none() { "Mixed" } else { "Auto" },
             },
             &[("auto", "Auto"), ("sticky", "Sticky"), ("fixed", "Fixed")],
             {
                 let targets = targets.clone();
-                let has_vertical_offset = top_px.is_some() || bottom_px.is_some();
                 move |s, value, cx| {
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    let val = value.to_owned();
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, decls| {
+                        let has_offset = parse_px(decls.get("top")).is_some()
+                            || parse_px(decls.get("bottom")).is_some();
                         let mut patch = BTreeMap::new();
-                        match value {
+                        match val.as_str() {
                             "sticky" | "fixed" => {
-                                patch.insert("position".into(), Some(value.to_owned()));
-                                if value == "sticky" && !has_vertical_offset {
+                                patch.insert("position".into(), Some(val.clone()));
+                                if val == "sticky" && !has_offset {
                                     patch.insert("top".into(), Some("0px".into()));
                                 }
                             }
@@ -451,14 +454,8 @@ impl AppView {
                                 patch.insert("z-index".into(), None);
                             }
                         }
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             window,
@@ -466,7 +463,7 @@ impl AppView {
         );
         body = body.child(position_select);
 
-        if mode == "auto" {
+        if all_auto {
             return body;
         }
 
@@ -475,7 +472,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Top", None),
             Some("px"),
             top_px,
-            "Auto",
+            top_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -489,18 +486,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("top".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -513,7 +503,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Bottom", None),
             Some("px"),
             bottom_px,
-            "Auto",
+            bottom_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -527,18 +517,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("bottom".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -551,7 +534,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Z-index", None),
             None,
             z_index,
-            "Auto",
+            z_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -565,18 +548,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("z-index".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -644,6 +620,12 @@ fn default_overlay(owned:bool,previous_kind:PointerKind)->OverlaySettings{
 }
 fn default_scroll_to_section(owned: bool, previous_kind: PointerKind) -> ScrollToSectionSettings {
     ScrollToSectionSettings {
+        owned,
+        previous_kind,
+    }
+}
+fn default_go_to_page(owned: bool, previous_kind: PointerKind) -> desegnos_core::GoToPageSettings {
+    desegnos_core::GoToPageSettings {
         owned,
         previous_kind,
     }
@@ -890,8 +872,8 @@ impl AppView{
             .ok()
             .filter(|p| p.output == desegnos_core::OutputType::Webpage)
             .and_then(|p| p.size(*size))
-            .and_then(|l| Some((f64::from(l.width), l.document_source()?)))
-            .is_some_and(|(width, code)| {
+            .and_then(|l| l.document_source())
+            .is_some_and(|code| {
                 code.layer_index()
                     .ok()
                     .is_some_and(|idx| !idx.locked_by_ancestry(*source))
@@ -1212,6 +1194,155 @@ impl AppView{
                 }),
         )
     }
+
+    pub(super) fn pointer_go_to_page_controls(
+        &mut self,
+        pointer: &Pointer,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if pointer.overlay().is_some() || pointer.scroll_to_section().is_some() {
+            return None;
+        }
+        let PointerSource::Element {
+            page_id: page,
+            element_id: trigger,
+            size_id: Some(size),
+        } = &pointer.from
+        else {
+            return None;
+        };
+        let (page, size, trigger) = (*page, *size, *trigger);
+        if self.session.project().page(page).ok()?.output != desegnos_core::OutputType::Webpage {
+            return None;
+        }
+        let dest_label = match &pointer.to {
+            PointerTarget::Boundary {
+                page_id: dest_page, ..
+            } if *dest_page != page => {
+                let dest = self.session.project().page(*dest_page).ok()?;
+                if dest.output != desegnos_core::OutputType::Webpage {
+                    return None;
+                }
+                format!("{} ({})", dest.name, dest.path)
+            }
+            PointerTarget::Url { url } if desegnos_core::valid_link_url(url) => url.clone(),
+            _ => return None,
+        };
+        let id = pointer.id;
+        let t = crate::theme::tokens(cx);
+        let (locked, valid) = self
+            .session
+            .project()
+            .page(page)
+            .ok()
+            .and_then(|p| p.size(size))
+            .and_then(|l| l.document_source())
+            .and_then(|code| code.layer_index().ok())
+            .map(|idx| {
+                let exists = idx.get(trigger).is_some();
+                let locked = idx.locked_by_ancestry(trigger)
+                    || self.request_locks_layer(page, size, trigger);
+                (locked, exists)
+            })
+            .unwrap_or((false, false));
+        let busy = self.properties_busy() || locked;
+        if pointer.go_to_page().is_some() {
+            let header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child("Go to page")
+                .child(
+                    div()
+                        .id("pointer-goto-remove")
+                        .tooltip(crate::ui::tip("Remove page link action"))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .hover(move |s| s.bg(t.surface_muted))
+                        .child(icon("close", 10., t.muted))
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |s, _, _, cx| {
+                                s.execute(
+                                    Command::SetPointerGoToPage {
+                                        pointer_id: id,
+                                        to: None,
+                                        settings: None,
+                                    },
+                                    cx,
+                                )
+                            }))
+                        }),
+                );
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(header)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted)
+                            .child(format!("Opens {dest_label} directly without AI credits.")),
+                    )
+                    .when(locked, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted)
+                                .child("Locked. Unlock the trigger layer or group to change it."),
+                        )
+                    }),
+            );
+        }
+        let occupied = pointer.play.is_some()
+            || pointer.wiring.is_some()
+            || self.trigger_has_conflicting_play_action(page, size, trigger, Some(id))
+            || (pointer.kind == PointerKind::Change && !pointer.comment.trim().is_empty());
+        let prev_kind = pointer.kind;
+        let action = crate::ui::dock_action("pointer-go-to-page", "Go to page", cx);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(if valid && !occupied && !busy {
+                    action.on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(
+                            Command::SetPointerGoToPage {
+                                pointer_id: id,
+                                to: None,
+                                settings: Some(default_go_to_page(false, prev_kind)),
+                            },
+                            cx,
+                        )
+                    }))
+                } else {
+                    crate::ui::disabled(action)
+                })
+                .when(locked, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted)
+                            .child("Unlock the trigger layer or group to add Go to page."),
+                    )
+                })
+                .when(!locked && valid && occupied, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted)
+                            .child("Remove the current interaction first."),
+                    )
+                }),
+        )
+    }
 }
 
 use desegnos_core::{SlideTransition, SlideTransitionKind};
@@ -1227,7 +1358,7 @@ fn parse_slide_transition_duration(raw: &str) -> Option<f64> {
 
 fn format_slide_transition_summary(t: SlideTransition) -> String {
     let dur = (t.duration * 100.0).round() / 100.0;
-    format!("{} · {dur}s", t.kind.label())
+    format!("{} ({dur}s)", t.kind.label())
 }
 
 impl AppView {
@@ -1602,7 +1733,9 @@ impl AppView {
                     property_fields::FieldRule::new(
                         |raw| parse_slide_transition_duration(raw).is_some(),
                         "Enter a duration from 0.1 to 3.",
-                    ),
+                    )
+                    .range(Some(0.1), Some(3.0))
+                    .step(0.05),
                     window,
                     cx,
                 );
@@ -1734,6 +1867,8 @@ impl AppView {
                 let menu = div()
                     .id("property-slide-behaviour-add-menu")
                     .track_focus(&focus)
+                    .occlude()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .w_full()
                     .flex()
                     .flex_col()

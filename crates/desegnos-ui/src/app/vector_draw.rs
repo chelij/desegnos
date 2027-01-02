@@ -27,7 +27,7 @@ pub(super) struct PenHoverCue {
     pub(super) point: Option<[f64; 2]>,
 }
 
-type AnchorKey=(usize,usize); // contour, anchor index
+type AnchorKey=(usize,usize);
 #[derive(Clone,Debug,Default,PartialEq)]
 pub(super) struct PointSelection {
     pub(super) anchors:BTreeSet<AnchorKey>,
@@ -84,8 +84,6 @@ fn bend_segment(nodes:&mut [PathNode],baseline:&[PathNode],index:usize,t:f64,del
     let w1=3.*(1.-t)*(1.-t)*t;let w2=3.*(1.-t)*t*t;let den=w1*w1+w2*w2;
     if den<1e-10{return}
     let move_by=|h:[f64;2],w:f64|[h[0]+delta[0]*w/den,h[1]+delta[1]*w/den];
-    // Recompute from frozen press geometry on every motion. No cumulative
-    // drift, no insertion, and neighboring tangents obey their coupling.
     nodes[index]=a;nodes[next]=b;
     if delta[0].abs()+delta[1].abs()<1e-9{return}
     apply_coupled_handle(&mut nodes[index],true,move_by(h1,w1),selection.mode((contour,index),&a));
@@ -93,7 +91,6 @@ fn bend_segment(nodes:&mut [PathNode],baseline:&[PathNode],index:usize,t:f64,del
 }
 #[derive(Clone, Debug)]
 pub(super) enum VectorEditMode {
-    /// Drawing a new custom vector shape (Pen tool).
     DrawPen {
         page_id: Option<Uuid>,
         size_id: Option<Uuid>,
@@ -102,12 +99,9 @@ pub(super) enum VectorEditMode {
         history: super::undo_router::DraftHistory<Vec<PathNode>>,
         cursor: Option<(f64, f64)>,
         shift_held: bool,
-        /// Hovered existing Path/Line cue when `nodes` is empty (clicking edits that path).
         hover_target: Option<PenHoverCue>,
-        /// Active snap guide coordinates `[x, y]` for visual feedback while placing points.
         snap_guides: [Option<f64>; 2],
     },
-    /// Drawing a closed clip outline onto a selected element (`Insert → Shape → Clip Shape`).
     DrawClip {
         page_id: Uuid,
         size_id: Uuid,
@@ -119,7 +113,6 @@ pub(super) enum VectorEditMode {
         shift_held: bool,
         snap_guides: [Option<f64>; 2],
     },
-    /// Editing points and Bézier handles of an existing `ElementKind::Path` or `ElementStyle.clip_path`.
     EditNodes {
         project_id: Uuid,
         synced_revision: u64,
@@ -135,15 +128,11 @@ pub(super) enum VectorEditMode {
         flip_x: bool,
         flip_y: bool,
         nodes: Vec<PathNode>,
-        // Other contours are real world-space anchors; active contour lives in nodes.
         compound: Option<(usize,Vec<Vec<PathNode>>)>,
         closed: bool,
         point_selection: PointSelection,
-        /// True when the pointer hovers an anchor or Bézier handle.
         hover_node: bool,
-        /// Hovered point on a segment `(seg_index, t, world_xy)` for click-to-insert.
         hover_segment: Option<(usize, f64, [f64; 2])>,
-        /// Active snap guide coordinates `[x, y]` while dragging an anchor.
         snap_guides: [Option<f64>; 2],
         dirty: bool,
     },
@@ -172,7 +161,6 @@ fn cubic_point(a: [f64; 2], c1: [f64; 2], c2: [f64; 2], b: [f64; 2], t: f64) -> 
     [x, y]
 }
 
-/// Constrains `pt` to the nearest 45° angle from `origin` while preserving distance.
 fn constrain_angle_45(origin: (f64, f64), pt: (f64, f64)) -> (f64, f64) {
     let dx = pt.0 - origin.0;
     let dy = pt.1 - origin.1;
@@ -197,8 +185,6 @@ fn apply_draw_handle_drag(
     } else {
         nodes.last_mut()
     }?;
-    // The anchor may have snapped away from the cursor. The pull starts at the
-    // physical press point and its first eight screen pixels contribute no curve.
     let dx = f64::from(position.x) - f64::from(drag.press_screen_pos.x);
     let dy = f64::from(position.y) - f64::from(drag.press_screen_pos.y);
     let distance = dx.hypot(dy);
@@ -214,13 +200,11 @@ fn apply_draw_handle_drag(
         [point.0, point.1]
     });
     node.out_handle = if drag.was_closing && out.is_none() {
-        // A short close gesture must preserve the curve of the first segment.
         drag.prev_nodes.first().and_then(|node| node.out_handle)
     } else {
         out
     };
     node.in_handle = if modifiers.alt && drag.was_closing {
-        // On closure, an independent pull leaves the existing incoming handle alone.
         drag.prev_nodes.first().and_then(|node| node.in_handle)
     } else if modifiers.alt {
         None
@@ -230,7 +214,6 @@ fn apply_draw_handle_drag(
     Some(out.map(|[x, y]| (x, y)).unwrap_or(anchor))
 }
 
-/// Inserts a new point on segment `seg_idx` at parameter `t` using exact De Casteljau subdivision.
 fn insert_point_on_segment(nodes: &mut Vec<PathNode>, closed: bool, seg_idx: usize, t: f64) -> Option<usize> {
     if nodes.len() < 2 || nodes.len() >= 512 {
         return None;
@@ -285,9 +268,6 @@ fn insert_point_on_segment(nodes: &mut Vec<PathNode>, closed: bool, seg_idx: usi
     Some(insert_at)
 }
 
-/// Hit-tests anchors and visible (non-coincident) Bézier handles in `EditNodes`,
-/// preferring whichever hit target is closest to the pointer so a collapsed or
-/// zero-length handle can never steal a click from its own anchor.
 fn hit_test_edit_nodes(
     nodes: &[PathNode],
     raw_world: (f64, f64),
@@ -325,7 +305,6 @@ fn hit_test_edit_nodes(
     best.map(|(_, target)| target)
 }
 
-/// Converts a sharp corner into a smooth Bézier node (or a curved node back into a sharp corner).
 fn toggle_node_smooth(nodes: &mut [PathNode], idx: usize, closed: bool) {
     let len = nodes.len();
     if idx >= len || len < 2 {
@@ -368,7 +347,6 @@ fn toggle_node_smooth(nodes: &mut [PathNode], idx: usize, closed: bool) {
     }
 }
 
-/// Finds the closest point on any path segment within `max_screen_dist` screen pixels.
 fn closest_point_on_path_within(
     nodes: &[PathNode],
     closed: bool,
@@ -401,8 +379,6 @@ fn closest_point_on_path_within(
         } else {
             let c1 = a.out_handle.unwrap_or([a.x, a.y]);
             let c2 = b.in_handle.unwrap_or([b.x, b.y]);
-            // Adaptive subdivision based on control-polygon length in screen pixels,
-            // testing true point-to-segment distance on each chord so long curves have zero gaps.
             let poly_len = (c1[0] - a.x).hypot(c1[1] - a.y)
                 + (c2[0] - c1[0]).hypot(c2[1] - c1[1])
                 + (b.x - c2[0]).hypot(b.y - c2[1]);
@@ -435,7 +411,6 @@ fn closest_point_on_path_within(
     best.map(|(_, seg, t, pt)| (seg, t, pt))
 }
 
-/// Finds the closest point on any path segment within `SEGMENT_HIT_PX` screen pixels.
 fn closest_point_on_path(
     nodes: &[PathNode],
     closed: bool,
@@ -654,10 +629,6 @@ fn point_in_closed_path(nodes: &[PathNode], pt: (f64, f64)) -> bool {
     inside
 }
 
-/// Geometry-accurate hit test for Pen/Points editing of existing `Path` and `Line` shapes.
-/// Matches nodes or stroke segments within screen tolerance, and only matches the interior of
-/// closed paths that actually have a visible fill (so clicking empty space inside an open V-shaped
-/// or unfilled path starts a new path instead of hijacking into Edit Points).
 fn hit_test_pen_editable_path(
     unrotated_rect: Rect,
     kind: &ElementKind,
@@ -881,9 +852,6 @@ fn document_reframe_rect(
 }
 
 impl AppView {
-    /// Resynchronizes active `EditNodes` point/handle state whenever the project
-    /// revision or undo/redo history position changes so visible handles stay
-    /// accurate and later drags never reapply undone moves.
     fn document_vector_source(&self, page: Uuid, size: Uuid, id: Uuid) -> Option<(desegnos_core::SharedPageCode, f64)> {
         let layout = self.session.project().page(page).ok()?.size(size)?;
         let code = layout.document_source()?;
@@ -1029,6 +997,7 @@ impl AppView {
     }
 
     pub(super) fn begin_point_editor_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");
@@ -1066,8 +1035,6 @@ impl AppView {
                     && (matches!(h.element.kind, ElementKind::Path { .. } | ElementKind::Line)
                         || h.element.style.clip_path.is_some())
                     && if matches!(h.element.kind, ElementKind::Path { .. } | ElementKind::Line) {
-                        // Always enforce zoom-scaled stroke/anchor hit-testing for Path/Line
-                        // even when CEF browser_hit reports the enclosing <svg> bounding box (DES-261).
                         self.hit_test_pen_view(h, world, zoom).is_some()
                     } else {
                         browser_hit.map_or_else(
@@ -1092,7 +1059,6 @@ impl AppView {
                 let (code,_)=self.document_vector_source(hit.page,hit.size,hit.element.id)?;
                 let paths=desegnos_core::document_compound_paths(&code,hit.element.id).ok().flatten()?;
                 let worlds=paths.iter().map(|p|document_vector_world_nodes(p,quad)).collect::<Vec<_>>();
-                // All contour handles/segments take precedence over the even-odd filled region.
                 let mut interior=None;let mut inside=false;
                 for nodes in worlds{
                     let contains=point_in_closed_path(&nodes,world);
@@ -1150,6 +1116,7 @@ impl AppView {
     }
 
     pub(super) fn begin_pen_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");
@@ -1169,6 +1136,7 @@ impl AppView {
     }
 
     pub(super) fn begin_clip_shape_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");
@@ -1674,7 +1642,6 @@ impl AppView {
                 if nodes.len() >= 3
                     && screen_dist(raw_world, (nodes[0].x, nodes[0].y), zoom) <= CLOSE_SNAP_PX
                 {
-                    // Allow click-release to close as a corner, or click-drag to pull closing handles.
                     start_gesture_kind = Some(super::input_router::GestureKind::VectorDrawHandle(
                         VectorDrawHandleDrag {
                             prev_nodes: nodes.clone(),
@@ -1686,12 +1653,9 @@ impl AppView {
                     && screen_dist(raw_world, (last.x, last.y), zoom) <= CLOSE_SNAP_PX)
                 {
                     let before = nodes.clone();
-                    // Clicking the last anchor retracts its outgoing handle (smooth -> straight).
                     nodes.last_mut().expect("checked last node").out_handle = None;
                     history.record(before, nodes);
                 } else {
-                    // Undo-to-empty retains the prior owner for Redo. A fresh
-                    // stroke may instead start in any visible boundary.
                     if nodes.is_empty() {
                         *page_id = None;
                         *size_id = None;
@@ -1819,8 +1783,6 @@ impl AppView {
                     target=Some(NodeDragTarget::Segment{index:i,t,grab});
                     drag_origin=(grab[0],grab[1]);
                 }else{
-                    // Empty press becomes a marquee only after movement.
-                    // An ordinary click still exits Edit Points as before.
                     target=Some(NodeDragTarget::Marquee);
                 }
                 if let Some(target)=target{
@@ -1995,7 +1957,6 @@ impl AppView {
                         if let Some(n)=nodes.get_mut(i){
                             let dest=if shift{constrain_angle_45((n.x,n.y),aimed_world)}else{aimed_world};
                             let anchor=(n.x,n.y);
-                            // Open endpoints only have an adjacent segment on one side.
                             n.out_handle=(*closed||i+1<drag.prev_nodes.len()).then_some([dest.0,dest.1]);
                             n.in_handle=(*closed||i>0).then_some([2.*anchor.0-dest.0,2.*anchor.1-dest.1]);
                             point_selection.modes.insert((contour,i),VectorHandleMode::Mirrored);
@@ -2148,8 +2109,6 @@ impl AppView {
                     let contour=active_contour(compound);
                     if !drag.moved{
                         if release.is_none(){
-                            // No actual click release, no click-to-insert or
-                            // conversion on lost capture.
                             *nodes=drag.prev_nodes;*compound=drag.prev_compound;
                             *point_selection=drag.prev_selection;*dirty=drag.prev_dirty;
                         }else{match drag.target{
@@ -2339,8 +2298,6 @@ impl AppView {
                 if old.in_handle.is_none()&&old.out_handle.is_none(){toggle_node_smooth(list,i,*closed);}
                 let can_pair=*closed||i>0&&i+1<list.len();
                 let n=&mut list[i];let anchor=[n.x,n.y];
-                // Prefer outgoing tangent, preserving opposite length for
-                // Angle only. Endpoints keep their one real segment handle.
                 if let (Some(out),Some(_))=(n.out_handle,n.in_handle){apply_coupled_handle(n,true,out,mode);}
                 else if can_pair{
                     let n=&mut list[i];if let Some(out)=n.out_handle{n.in_handle=Some([2.*anchor[0]-out[0],2.*anchor[1]-out[1]]);}
@@ -2495,7 +2452,6 @@ impl AppView {
                                 }
                             }
                         }
-                        // Snap guide lines for Pen anchor placement and EditNodes anchor drag.
                         if let Some(gx) = snap_guides[0] {
                             let sx = to_screen(gx, 0.0).x;
                             let mut line = PathBuilder::stroke(px(1.0));
@@ -2515,7 +2471,6 @@ impl AppView {
                             }
                         }
 
-                        // Hover cue on an existing Path/Line when Pen is ready to edit it.
                         if nodes.is_empty()
                             && let Some(cue) = hover_pen
                         {
@@ -2532,7 +2487,6 @@ impl AppView {
                                 let mut dot = PathBuilder::fill();
                                 let mut ring = PathBuilder::stroke(px(1.5));
                                 if cue.kind == PenHoverKind::SegmentInsert {
-                                    // Diamond insertion cue on segment hover.
                                     dot.move_to(point(hp.x, hp.y - px(r)));
                                     dot.line_to(point(hp.x + px(r), hp.y));
                                     dot.line_to(point(hp.x, hp.y + px(r)));
@@ -2544,7 +2498,6 @@ impl AppView {
                                     ring.line_to(point(hp.x - px(r), hp.y));
                                     ring.close();
                                 } else {
-                                    // Square anchor cue on anchor hover.
                                     dot.move_to(point(hp.x - px(r), hp.y - px(r)));
                                     dot.line_to(point(hp.x + px(r), hp.y - px(r)));
                                     dot.line_to(point(hp.x + px(r), hp.y + px(r)));
@@ -2566,7 +2519,6 @@ impl AppView {
                         } else if let Some(cur) = cursor
                             && !close_snap
                         {
-                            // Preview anchor marker at the exact (snapped) placement coordinate.
                             let snapped = snap_guides[0].is_some() || snap_guides[1].is_some();
                             let hp = to_screen(cur.0, cur.1);
                             let r = if snapped { 4.5f32 } else { 3.5f32 };
@@ -2590,7 +2542,6 @@ impl AppView {
                             }
                         }
 
-                        // Subtle translucent fill preview when hovering node 0 to close.
                         if close_snap && nodes.len() >= 3 {
                             let mut fill = PathBuilder::fill();
                             append_path_segments(&mut fill, nodes, true, &to_screen);
@@ -2642,7 +2593,6 @@ impl AppView {
                             }
                         }
 
-                        // Hover insert-point indicator (`+` marker) on segment in EditNodes mode.
                         if let Some((_, _, pt)) = hover_seg {
                             let hp = to_screen(pt[0], pt[1]);
                             let r = 5.5f32;
@@ -2675,7 +2625,6 @@ impl AppView {
                             }
                         }
 
-                        // Draw Bézier handles and anchor squares.
                         for (idx, node) in nodes.iter().enumerate() {
                             let anchor = to_screen(node.x, node.y);
                             for handle in [node.in_handle, node.out_handle].into_iter().flatten() {
@@ -2779,7 +2728,6 @@ mod tests {
                 press_screen_pos: press(104.0, 100.0),
                 was_closing: false,
             };
-            // Anchor snapped six screen pixels to the left of the physical press.
             let x = 98.0 / zoom;
             let y = 100.0 / zoom;
             let mut nodes = [PathNode::corner(x, y)];
@@ -2811,7 +2759,6 @@ mod tests {
         first.in_handle = Some([38.0, 43.0]);
         let last = PathNode::corner(97.0, 90.0);
         let mut nodes = [first, PathNode::corner(120.0, 40.0), last];
-        // The close target and press need not coincide.
         let screen = |x, y| point(px(x), px(y));
         let drag = VectorDrawHandleDrag {
             prev_nodes: nodes.to_vec(),
@@ -2908,7 +2855,6 @@ mod tests {
         assert!((nodes[1].x - orig_mid[0]).abs() < 1e-6);
         assert!((nodes[1].y - orig_mid[1]).abs() < 1e-6);
 
-        // Midpoint of the left sub-curve (t=0.5) must match original t=0.25!
         let sub_q = cubic_point(
             [nodes[0].x, nodes[0].y],
             nodes[0].out_handle.unwrap(),
@@ -2919,7 +2865,6 @@ mod tests {
         assert!((sub_q[0] - orig_quarter[0]).abs() < 1e-6);
         assert!((sub_q[1] - orig_quarter[1]).abs() < 1e-6);
 
-        // Corner <-> Smooth toggle adds symmetric handles then clears them back to a corner.
         let mut tri = vec![
             PathNode::corner(0.0, 0.0),
             PathNode::corner(100.0, 0.0),
@@ -2930,7 +2875,6 @@ mod tests {
         toggle_node_smooth(&mut tri, 1, true);
         assert!(tri[1].in_handle.is_none() && tri[1].out_handle.is_none());
 
-        // 45° angle constraint snaps ~43° to exact 45°.
         let snapped = constrain_angle_45((10.0, 10.0), (110.0, 103.0));
         assert!(((snapped.0 - 10.0) - (snapped.1 - 10.0)).abs() < 1e-6);
     }
@@ -2994,7 +2938,6 @@ mod tests {
             dirty: false,
         });
 
-        // 1. Drag top-left point inward to (412, 333) and commit.
         let mut moved_tl = initial_nodes.clone();
         moved_tl[0] = PathNode::corner(412.0, 333.0);
         let (tl_rect, tl_path) = VectorPath::from_world_nodes(&moved_tl, true).unwrap();
@@ -3027,7 +2970,6 @@ mod tests {
             *synced_history_pos = session.history().position;
         }
 
-        // 2. Press Ctrl+Z (Undo) while still in EditNodes mode.
         session.undo().unwrap();
         sync_edit_nodes_from_project(session.project(), session.history().position, false, &mut mode);
 
@@ -3036,7 +2978,6 @@ mod tests {
         };
         assert!((nodes[0].x - 260.0).abs() < 1e-4 && (nodes[0].y - 220.0).abs() < 1e-4);
 
-        // 3. Drag ONLY top-right point to (610, 200) and commit.
         nodes[1] = PathNode::corner(610.0, 200.0);
         let (tr_rect, tr_path) = VectorPath::from_world_nodes(nodes, true).unwrap();
         session
@@ -3071,7 +3012,6 @@ mod tests {
             world[1]
         );
 
-        // 4. Undoing and Redoing again refreshes EditNodes both ways.
         session.undo().unwrap();
         sync_edit_nodes_from_project(session.project(), session.history().position, false, &mut mode);
         let Some(VectorEditMode::EditNodes { nodes, .. }) = mode.as_ref() else {
@@ -3091,7 +3031,6 @@ mod tests {
     fn inserting_point_on_corner_to_smooth_segment_keeps_corner_draggable_without_zero_length_handle()
     {
         for closed in [false, true] {
-            // 4-corner path with top-right (index 1) smoothed via toggle_node_smooth.
             let mut nodes = vec![
                 PathNode::corner(100.0, 100.0),
                 PathNode::corner(300.0, 100.0),
@@ -3102,7 +3041,6 @@ mod tests {
             assert!(nodes[0].out_handle.is_none(), "top-left starts as a corner");
             assert!(nodes[1].in_handle.is_some(), "top-right is now smooth");
 
-            // Sample original top curve at t = 0.25 and t = 0.75 before subdivision.
             let orig_q1 = cubic_point(
                 [nodes[0].x, nodes[0].y],
                 nodes[0].out_handle.unwrap_or([nodes[0].x, nodes[0].y]),
@@ -3121,14 +3059,12 @@ mod tests {
             let inserted = insert_point_on_segment(&mut nodes, closed, 0, 0.5).unwrap();
             assert_eq!(inserted, 1);
 
-            // Original corner must keep out_handle == None (no zero-length hidden handle).
             assert!(
                 nodes[0].out_handle.is_none(),
                 "closed={closed}: corner out_handle should remain None after subdivision, got {:?}",
                 nodes[0].out_handle
             );
 
-            // Curve geometry must remain identical on both halves.
             let new_q1 = cubic_point(
                 [nodes[0].x, nodes[0].y],
                 nodes[0].out_handle.unwrap_or([nodes[0].x, nodes[0].y]),
@@ -3146,17 +3082,14 @@ mod tests {
             assert!((orig_q1[0] - new_q1[0]).abs() < 1e-6 && (orig_q1[1] - new_q1[1]).abs() < 1e-6);
             assert!((orig_q3[0] - new_q3[0]).abs() < 1e-6 && (orig_q3[1] - new_q3[1]).abs() < 1e-6);
 
-            // Clicking the original top-left corner must hit Anchor(0), never OutHandle(0).
             assert_eq!(
                 hit_test_edit_nodes(&nodes, (100.0, 100.0), 1.0),
                 Some(NodeDragTarget::Anchor(0))
             );
-            // Clicking the original top-right anchor must hit Anchor(2).
             assert_eq!(
                 hit_test_edit_nodes(&nodes, (300.0, 100.0), 1.0),
                 Some(NodeDragTarget::Anchor(2))
             );
-            // Clicking an intentional non-zero Bézier handle still grabs that handle.
             let h = nodes[2].in_handle.expect("top-right keeps its incoming handle");
             assert_eq!(
                 hit_test_edit_nodes(&nodes, (h[0], h[1]), 1.0),
@@ -3164,8 +3097,6 @@ mod tests {
             );
         }
 
-        // Even if a persisted path somehow contains a zero-length handle on an anchor,
-        // hit_test_edit_nodes still selects the anchor instead of the collapsed handle.
         let degenerate = vec![
             PathNode {
                 x: 50.0,
@@ -3234,7 +3165,6 @@ mod tests {
         let page_id = session.project().pages[0].id;
         let size_id = session.project().pages[0].sizes[0].id;
 
-        // 1. Add a project colour pin "#f1269b".
         let pin = desegnos_core::ColourStyle {
             id: uuid::Uuid::new_v4(),
             name: "Brand Pink".to_owned(),
@@ -3248,7 +3178,6 @@ mod tests {
             )
             .unwrap();
 
-        // 2. Create a closed, stroke-free path linked to the colour pin.
         let nodes = vec![
             PathNode::corner(40.0, 40.0),
             PathNode::corner(200.0, 40.0),
@@ -3276,7 +3205,6 @@ mod tests {
             )
             .unwrap();
 
-        // 3. Open path: must keep fill, pin reference, and stroke-free state intact.
         let open_patch = patch_for_toggle_vector_path_closed(
             session.project().element(shape_id).unwrap().1,
             size_id,
@@ -3298,7 +3226,6 @@ mod tests {
         assert_eq!(el_open.style.fill.as_deref(), Some("#f1269b"));
         assert!(el_open.style.stroke.color.is_none() && el_open.style.stroke.width == 0.0);
 
-        // 4. Update the colour pin while the path is open.
         session
             .execute(
                 session.project().revision,
@@ -3312,7 +3239,6 @@ mod tests {
             )
             .unwrap();
 
-        // 5. Close path: restores updated pin colour and stays stroke-free.
         let close_patch = patch_for_toggle_vector_path_closed(
             session.project().element(shape_id).unwrap().1,
             size_id,
@@ -3336,13 +3262,11 @@ mod tests {
         assert_eq!(resolved_closed.fill.as_deref(), Some("#22c55e"));
         assert!(el_closed.style.stroke.color.is_none() && el_closed.style.stroke.width == 0.0);
 
-        // 6. One Undo reopens the path cleanly.
         session.undo().unwrap();
         let el_undone = session.project().element(shape_id).unwrap().1;
         assert!(matches!(&el_undone.kind, ElementKind::Path { path } if !path.closed));
         assert_eq!(el_undone.style.references.fill, Some(pin_id));
 
-        // 7. A closed outline-only vector (Fill: None, 6px pink stroke) stays unfilled across Open -> Close.
         let (outline_rect, outline_vp) = VectorPath::from_world_nodes(&nodes, true).unwrap();
         let mut outline_el = empty_element(ElementKind::Path { path: outline_vp }, outline_rect);
         outline_el.style.fill = None;
@@ -3360,14 +3284,12 @@ mod tests {
         );
         assert!(matches!(close_outline.path, Some(p) if p.closed));
 
-        // 8. A path drawn open (Fill: None, 2px #111111 stroke) closes cleanly without overwriting Fill: None.
         let (open_rect, open_vp) = VectorPath::from_world_nodes(&nodes, false).unwrap();
         let open_el = empty_element(ElementKind::Path { path: open_vp }, open_rect);
         let close_drawn_open = patch_for_toggle_vector_path_closed(&open_el, size_id).unwrap();
         assert!(close_drawn_open.style.is_none());
         assert!(matches!(close_drawn_open.path, Some(p) if p.closed));
 
-        // 9. Only a completely unstyled open path (neither fill nor stroke) receives a fallback fill on close.
         let mut invisible_open = open_el;
         invisible_open.style.stroke.color = None;
         invisible_open.style.stroke.width = 0.0;
@@ -3380,7 +3302,6 @@ mod tests {
 
     #[test]
     fn pen_hit_test_ignores_empty_interior_of_open_v_path_and_unfilled_closed_path() {
-        // Open V-shaped path with large empty interior inside its bounding box (DES-261 repro).
         let v_nodes = vec![
             PathNode::corner(200.0, 200.0),
             PathNode::corner(500.0, 500.0),
@@ -3394,26 +3315,22 @@ mod tests {
         let kind = ElementKind::Path { path: v_path };
         let zoom = 0.31;
 
-        // Empty space inside the V's bounding box must NOT hit the open path.
         assert!(
             super::hit_test_pen_editable_path(v_rect, &kind, &style, 0.0, (500.0, 260.0), zoom)
                 .is_none(),
             "clicking empty interior of open V path at 31% zoom must start a new path"
         );
-        // Clicking directly on the left diagonal stroke MUST hit and return a hover point.
         let hit_stroke =
             super::hit_test_pen_editable_path(v_rect, &kind, &style, 0.0, (350.0, 350.0), zoom);
         assert!(
             hit_stroke.as_ref().and_then(|c| c.point).is_some(),
             "clicking on the V stroke must hit with a marker point"
         );
-        // Clicking directly on a vertex MUST hit.
         assert!(
             super::hit_test_pen_editable_path(v_rect, &kind, &style, 0.0, (500.0, 500.0), zoom)
                 .is_some()
         );
 
-        // Closed unfilled path: interior empty space must NOT hit, stroke MUST hit.
         let (closed_rect, closed_path) = VectorPath::from_world_nodes(&v_nodes, true).unwrap();
         let closed_kind = ElementKind::Path { path: closed_path };
         assert!(
@@ -3441,7 +3358,6 @@ mod tests {
             "top closing segment must hit"
         );
 
-        // Closed filled path: interior MUST hit.
         let mut filled_style = style;
         filled_style.fill = Some("#3b82f6".to_owned());
         assert!(

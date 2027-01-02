@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -285,7 +285,7 @@ fn acquire_ownership(directory: &Path) -> NativeResult<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let path_metadata = fs::symlink_metadata(&path).map_err(error)?;
+        let path_metadata = std::fs::symlink_metadata(&path).map_err(error)?;
         require(
             current.nlink() == 1
                 && current.dev() == path_metadata.dev()
@@ -1691,6 +1691,6 @@ mod strict_schema_tests {
         let source = service.sources.get(&retained.id).unwrap();
         assert_eq!(source.sha256, retained.sha256);
         assert_eq!(source.files.len(), retained.files.len());
-        fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

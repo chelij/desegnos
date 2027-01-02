@@ -1,11 +1,9 @@
 use super::scene_quad::SceneQuad;
 use desegnos_core::{GridSettings, Rect};
 
-/// Unified snap configuration shared by Move, Resize, Pen anchors, Guides, and Boundaries.
 #[derive(Clone, Debug)]
 pub(super) struct SnapOptions {
     pub(super) grid: GridSettings,
-    /// `(step_x, step_y, origin_x, origin_y)`
     pub(super) grid_axes: (f64, f64, f64, f64),
     pub(super) tolerance: f64,
     pub(super) bypass: bool,
@@ -17,8 +15,6 @@ impl SnapOptions {
     }
 }
 
-/// Candidate snap lines collected from `SceneQuad`s, page boundaries, ruler guides,
-/// and vector path anchors.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SnapTargets {
     pub(super) x_guides: Vec<f64>,
@@ -27,7 +23,6 @@ pub(super) struct SnapTargets {
     pub(super) y_lines: Vec<f64>,
     pub(super) points: Vec<(f64, f64)>,
     pub(super) segments: Vec<((f64, f64), (f64, f64))>,
-    /// Visible, free-positioned DOM siblings captured at gesture start.
     pub(super) spacing_rects: Vec<Rect>,
 }
 
@@ -74,8 +69,6 @@ impl SnapTargets {
     }
 }
 
-/// Snaps a single coordinate to the nearest grid line only when within `tolerance`
-/// of that line, leaving movement smooth between grid lines.
 pub(super) fn soft_snap_to_grid(
     value: f64,
     step: f64,
@@ -90,8 +83,6 @@ pub(super) fn soft_snap_to_grid(
     ((nearest - value).abs() <= effective_tolerance).then_some(nearest)
 }
 
-/// Returns the smallest delta that soft-snaps either edge (leading or trailing)
-/// of a span `[start, start + length]` to a grid line within `tolerance`.
 pub(super) fn soft_snap_span_to_grid(
     start: f64,
     length: f64,
@@ -117,32 +108,10 @@ pub(super) fn soft_snap_span_to_grid(
     best_adjust
 }
 
-/// Snaps a ruler guide coordinate to a grid step relative to `origin`.
 pub(super) fn solve_ruler_guide(origin: f64, coordinate: f64, step: f64) -> f64 {
     let step = if step > 0. { step } else { 1. };
     let snapped = origin + ((coordinate - origin) / step).round() * step;
     if snapped == 0. { 0. } else { snapped }
-}
-
-fn best_span_snap(
-    start: f64,
-    length: f64,
-    targets: impl Iterator<Item = f64>,
-    tolerance: f64,
-) -> Option<(f64, f64)> {
-    let edges = [start, start + length * 0.5, start + length];
-    let mut best: Option<(f64, f64)> = None;
-    for target in targets {
-        for edge in edges {
-            let diff = target - edge;
-            if diff.abs() <= tolerance
-                && best.is_none_or(|(best_diff, _)| diff.abs() < best_diff.abs())
-            {
-                best = Some((diff, target));
-            }
-        }
-    }
-    best
 }
 
 fn best_edge_snap(
@@ -181,14 +150,10 @@ fn best_points_snap(
     best
 }
 
-/// Two equally sized, measured edge-to-edge gaps. Coordinates are world-space;
-/// the same result drives the held artwork, callouts and committed translation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SpacingGuide {
     pub(super) axis: usize,
     pub(super) cross: f64,
-    /// Union of the three cross-axis extents. Only used to place measurement
-    /// chrome clear of the selected outline and its transform handles.
     pub(super) cross_extent: (f64, f64),
     pub(super) spans: [(f64, f64); 2],
 }
@@ -214,9 +179,6 @@ fn anchors((start, end): (f64, f64)) -> [f64; 3] {
     [start, (start + end) * 0.5, end]
 }
 
-/// Equal gaps only between neighbouring, aligned siblings. Sort once, then
-/// consider the two extensions of each gap and its centered insertion point.
-/// Measure the actual visible edge intervals (not center-to-center distances).
 fn spacing_candidate(
     moving: Rect, rects: &[Rect], axis: usize, tolerance: f64,
 ) -> Option<(f64, SpacingGuide)> {
@@ -241,7 +203,6 @@ fn spacing_candidate(
         if gap <= EPS { continue; }
         let ca = interval(pair[0], 1-axis);
         let cb = interval(pair[1], 1-axis);
-        // Require a shared start, center, or end for the whole row.
         if !anchors(ca).into_iter().zip(anchors(cb)).zip(moving_anchors)
             .any(|((a,b),m)| (a-m).abs() <= EPS && (b-m).abs() <= EPS)
         { continue; }
@@ -259,8 +220,6 @@ fn spacing_candidate(
             if spans[0].1 - spans[0].0 <= EPS || spans[1].1-spans[1].0 <= EPS { continue; }
             let diff = candidate - start;
             if diff.abs() > tolerance || best.is_some_and(|(d,_)| d.abs() <= diff.abs()) { continue; }
-            // An intervening/overlapping sibling must not invent a gap or
-            // indicate a distribution through occupied space. Check all spans.
             let occupied = |r: &Rect| {
                 let (s,e) = interval(*r, axis);
                 let (cs,ce) = interval(*r, 1-axis);
@@ -276,10 +235,6 @@ fn spacing_candidate(
     best
 }
 
-/// Solves snapping for a Move drag on `bounds` with proposed translation `delta` and optional
-/// extra moving anchor coordinates `(extra_x, extra_y)` (e.g. slanted `Path` vertices so
-/// complementary slanted edges snap flush).
-/// Returns `(snapped_delta, [x_guide, y_guide])`.
 pub(super) fn solve_move_result(
     bounds: Rect,
     delta: (f64, f64),
@@ -328,16 +283,12 @@ pub(super) fn solve_move_result(
     }
     let mut spacing = None;
     if options.grid.snap_elements && targets.spacing_rects.len() >= 2 {
-        // Use the already-aligned perpendicular axis, but rank the equal-gap
-        // adjustment against ordinary alignment on the movement axis.
         let horizontal = Rect { x: bounds.x + delta.0, y: bounds.y + dy, ..bounds };
         let vertical = Rect { x: bounds.x + dx, y: bounds.y + delta.1, ..bounds };
         let x = (!locked.0).then(|| spacing_candidate(horizontal, &targets.spacing_rects, 0, options.tolerance))
             .flatten().filter(|(d,_)| guides[0].is_none() || d.abs() <= (dx-delta.0).abs()+1e-6);
         let y = (!locked.1).then(|| spacing_candidate(vertical, &targets.spacing_rects, 1, options.tolerance))
             .flatten().filter(|(d,_)| guides[1].is_none() || d.abs() <= (dy-delta.1).abs()+1e-6);
-        // Choose a single row/column so changing one axis cannot invalidate
-        // the other guide's shared cross alignment.
         let chosen = match (x,y) {
             (Some(a), Some(b)) => Some(if a.0.abs() <= b.0.abs() { a } else { b }),
             (a,b) => a.or(b),
@@ -370,6 +321,7 @@ pub(super) fn solve_move_result(
     MoveSnapResult { delta: (dx,dy), guides, spacing }
 }
 
+#[cfg(test)]
 pub(super) fn solve_move_with_anchors(
     bounds: Rect, delta: (f64,f64), targets: &SnapTargets, options: &SnapOptions,
     locked: (bool,bool), extra_x: &[f64], extra_y: &[f64],
@@ -378,8 +330,7 @@ pub(super) fn solve_move_with_anchors(
     (solved.delta, solved.guides)
 }
 
-/// Solves snapping for a Move drag on `bounds` with proposed translation `delta`.
-/// Returns `(snapped_delta, [x_guide, y_guide])`.
+#[cfg(test)]
 pub(super) fn solve_move(
     bounds: Rect,
     delta: (f64, f64),
@@ -390,8 +341,6 @@ pub(super) fn solve_move(
     solve_move_with_anchors(bounds, delta, targets, options, locked, &[], &[])
 }
 
-/// Solves snapping for a Resize drag on `after` for dragged handle `corner` (`(-1|0|1, -1|0|1)`).
-/// Returns `(snapped_rect, [x_guide, y_guide])`.
 pub(super) fn solve_resize(
     mut after: Rect,
     corner: (i8, i8),
@@ -513,9 +462,6 @@ fn best_segment_snap(
     best
 }
 
-/// Solves snapping for a 1-DOF constrained handle moving along `origin + s * axis`
-/// (e.g. a rotated/sheared side handle) so the handle lands *exactly* on any highlighted
-/// vertical or horizontal target line. Returns `((adj_x, adj_y), [x_guide, y_guide])`.
 pub(super) fn solve_ray_axis(
     origin: (f64, f64),
     axis: (f64, f64),
@@ -573,9 +519,6 @@ pub(super) fn solve_ray_axis(
     best.map(|(_, shift, guides)| (shift, guides))
 }
 
-/// Solves snapping for a single point (Pen anchor placement, `EditNodes` anchor drag,
-/// shape creation origin) against `targets` (including rotated vertices and edge segments)
-/// and soft-grid fallback.
 pub(super) fn solve_point(
     point: (f64, f64),
     targets: &SnapTargets,
@@ -637,8 +580,6 @@ pub(super) fn solve_point(
     ((x, y), [snapped_x, snapped_y])
 }
 
-/// Solves snapping for a Boundary (artboard/layout frame) move or resize against sibling
-/// boundaries and ruler guides, falling back to `fallback` (grid-snapped rect) per axis.
 pub(super) fn solve_boundary(
     rect: Rect,
     fallback: Rect,
@@ -818,12 +759,10 @@ mod tests {
         targets.add_y_guide(150.);
         let bounds = Rect { x: 100., y: 100., width: 80., height: 40. };
         let opts = default_options();
-        // Unlocked: right edge 180 + 18 = 198 snaps to 200 (+2), bottom 140 + 12 = 152 snaps to 150 (-2).
         let ((dx, dy), guides) = solve_move(bounds, (18., 12.), &targets, &opts, (false, false));
         assert!((dx - 20.).abs() < 1e-6);
         assert!((dy - 10.).abs() < 1e-6);
         assert_eq!(guides, [Some(200.), Some(150.)]);
-        // Locked Y: X snaps, Y remains untouched.
         let ((dx2, dy2), guides2) = solve_move(bounds, (18., 0.), &targets, &opts, (false, true));
         assert!((dx2 - 20.).abs() < 1e-6);
         assert!((dy2 - 0.).abs() < 1e-6);
@@ -836,7 +775,6 @@ mod tests {
         targets.add_x_guide(300.);
         targets.add_y_guide(200.);
         let opts = default_options();
-        // Right edge moving (corner = (1, 0)): right edge 297 snaps to 300; Y untouched.
         let (after, guides) = solve_resize(
             Rect { x: 100., y: 198., width: 197., height: 4. },
             (1, 0),
@@ -846,7 +784,6 @@ mod tests {
         assert!((after.width - 200.).abs() < 1e-6);
         assert!((after.y - 198.).abs() < 1e-6);
         assert_eq!(guides, [Some(300.), None]);
-        // Thin shape: left edge cannot collapse width below 1px.
         let (thin, _) = solve_resize(
             Rect { x: 298., y: 100., width: 2., height: 20. },
             (-1, 0),
@@ -862,12 +799,11 @@ mod tests {
         opts.grid_axes = (10., 25., 0., 0.);
         opts.tolerance = 3.;
         let mut targets = SnapTargets::default();
-        targets.add_x_guide(12.); // Not on 10px grid, must beat grid on X!
+        targets.add_x_guide(12.);
         let (pt, guides) = solve_point((11.5, 26.5), &targets, &opts);
         assert!((pt.0 - 12.).abs() < 1e-6);
         assert!((pt.1 - 25.).abs() < 1e-6);
         assert_eq!(guides, [Some(12.), None]);
-        // Far from grid lines (midway): remains unsnapped.
         let (mid, mid_guides) = solve_point((55., 12.5), &SnapTargets::default(), &opts);
         assert!((mid.0 - 55.).abs() < 1e-6);
         assert!((mid.1 - 12.5).abs() < 1e-6);
@@ -929,8 +865,6 @@ mod tests {
 
     #[test]
     fn slanted_pen_paths_snap_flush_and_rotated_box_vertices_are_snap_targets() {
-        // 1. Slanted complementary Pen shapes: left top-right vertex at x=468.418,
-        //    right moving top-left vertex aiming 2px short at 466.418.
         let mut targets = SnapTargets::default();
         targets.add_rect(Rect { x: 277.978, y: 490.17, width: 228.528, height: 155.24 });
         targets.add_point((468.418, 490.17));
@@ -954,7 +888,6 @@ mod tests {
         assert!(dy.abs() < 1e-6);
         assert!(guides[0] == Some(468.418) || guides[0] == Some(506.506));
 
-        // 2. Rotated 35deg box at (320, 490), 260x100: top vertex must be a snap target.
         let box_rect = Rect { x: 320., y: 490., width: 260., height: 100. };
         let quad = SceneQuad::from_rect_and_rotation(box_rect, 35.0, PickEligibility::Pickable, 0);
         let top_vertex = quad
@@ -974,7 +907,6 @@ mod tests {
         assert!((pt.1 - top_vertex.1).abs() < 1e-6);
         assert_eq!(pt_guides, [Some(top_vertex.0), Some(top_vertex.1)]);
 
-        // 3. Clicking ~22.5% along the slanted top edge of the 35deg box must project onto the edge.
         let [tl, tr, _, _] = quad.corners;
         let mid_click = (426.06139, 451.09028);
         let (edge_pt, edge_guides) = solve_point(mid_click, &rot_targets, &opts);
@@ -988,9 +920,6 @@ mod tests {
         );
         assert!(edge_guides[0].is_some() && edge_guides[1].is_some());
 
-        // 4. Clicking directly on the rotated top edge ~43% along it (where center-X=450 and
-        //    another corner's Y=506.39 are both within tolerance) must stay on the edge instead
-        //    of pulling 22px off to (450, 506.39).
         let on_edge = (tl.0 + ex * 0.43, tl.1 + ey * 0.43);
         let (snapped_on_edge, _) = solve_point(on_edge, &rot_targets, &opts);
         let drift = (snapped_on_edge.0 - on_edge.0).hypot(snapped_on_edge.1 - on_edge.1);
@@ -999,7 +928,6 @@ mod tests {
             "expected click on rotated edge {on_edge:?} not to pull away, got {snapped_on_edge:?} (drift={drift})"
         );
 
-        // 5. 1-DOF side-handle ray snap lands *exact* on a vertical guide along a sheared/rotated axis.
         let mut guide_targets = SnapTargets::default();
         guide_targets.add_x_guide(715.0);
         let origin = (709.0, 520.0);

@@ -1,5 +1,3 @@
-//! Additive text layout controls, using document source for edits and the
-//! browser's measured selected-box CSS for the readback.
 use super::*;
 use desegnos_core::{CascadeLens,CascadeState,CascadeWriter,TypographyModifier as M,document_has_typography_modifier,typography_tabular_active};
 use super::property_fields::{FieldRule,LabeledText,NumberFieldPrefix};
@@ -32,10 +30,9 @@ impl AppView {
         let project=self.session.project();let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
         if !project.linked.is_empty() && desegnos_core::DocumentComponentIndex::for_layout(project,hit.page,hit.size).ok()?.binding(hit.element.id).is_some(){return None;}
-        let map=self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_|self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
-        let lens=CascadeLens::from_shared(source,f64::from(layout.width));
-        let lens=if let Some(g)=self.cef_canvas.inspected_containers((hit.page,hit.size),hit.element.id,project.revision){lens.with_container_geometry(g)}else{lens};
+        let map=self.inspector_style((hit.page,hit.size),hit.element.id);
+        let lens=CascadeLens::for_project(project,source,f64::from(layout.width));
+        let lens=if let Some(g)=self.inspector_containers((hit.page,hit.size),hit.element.id){lens.with_container_geometry(g)}else{lens};
         let read=|key:&str,prop:&str|map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).cloned()
             .or_else(||lens.get(hit.element.id,CascadeState::Default,prop).map(|d|d.resolved_value));
         let measured=map.is_some();
@@ -64,8 +61,6 @@ impl AppView {
 
     fn change_typography_modifier(&mut self,targets:&[Hit],kind:M,value:Option<&str>,cx:&mut Context<Self>){
         if self.properties_busy(){return;}
-        // Build every changed source before the single discrete history commit.
-        // A refused target must not leave an earlier layout partially edited.
         let mut layouts:BTreeMap<(Uuid,Uuid),desegnos_core::PageCode>=BTreeMap::new();
         for hit in targets{
             let Some(read)=self.text_layout_read(hit) else{return;};
@@ -152,8 +147,6 @@ impl AppView {
                 .when(!busy,|el|el.on_click(cx.listener(move|s,event:&ClickEvent,window,cx|{
                     if menu_open{s.dismiss_modifier_menus();window.focus(&s.focus);}else{
                         s.open_modifier_menu("property:text-add-open",window);
-                        // Reveal the whole inline menu when the trigger is at
-                        // the bottom of the scroll pane, including keyboard open.
                         let delta=event.position().y+menu_height-s.properties_scroll.bounds().bottom();
                         if delta>px(0.){
                             let entity=cx.entity().downgrade();
@@ -173,13 +166,11 @@ impl AppView {
             let apply=Rc::new(move|s:&mut AppView,kind:M,cx:&mut Context<AppView>|{
                 s.dismiss_modifier_menus();
                 let default=match kind{M::Wrap=>"balance",M::MaxLines=>"2",M::ParagraphSpacing=>"8",M::TabularNumbers=>"tabular-nums"};
-                // Adding to a mixed selection sets only targets that lack the
-                // modifier; previously authored values remain unchanged.
                 let to_add=targets.iter().filter(|h|s.text_layout_read(h).is_some_and(|r|!r.active(kind))).cloned().collect::<Vec<_>>();
                 s.change_typography_modifier(&to_add,kind,Some(default),cx);cx.notify();
             });
             let focus=self.behaviour_menu_focus.clone();let count=eligible.len();
-            let mut menu=div().id("property-text-add-menu").track_focus(&focus).w_full().flex().flex_col()
+            let mut menu=div().id("property-text-add-menu").track_focus(&focus).occlude().on_scroll_wheel(|_,_,cx|cx.stop_propagation()).w_full().flex().flex_col()
                 .p(px(crate::theme::SPACE_1)).rounded(px(crate::theme::RADIUS_SM)).border_1().border_color(t.border).bg(t.surface_raised)
                 .on_key_down(cx.listener({let apply=apply.clone();let eligible=eligible.clone();move|s,event:&KeyDownEvent,window,cx|{
                     match event.keystroke.key.as_str(){

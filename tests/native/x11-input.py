@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 import ctypes as c
 import ctypes.util
@@ -511,7 +510,6 @@ def main():
                 sync(display, 0)
                 if release_pixels is not None:
                     samples = result["afterRelease"] = []
-                    # Sample more often than CEF presents, starting at mouse-up.
                     deadline = time.monotonic() + 0.4
                     while time.monotonic() < deadline:
                         samples.append([sample_pixel(p) for p in release_pixels])

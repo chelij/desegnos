@@ -1,4 +1,3 @@
-// Run via gpui-editor.mjs --side-resize --entry on a private display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -102,7 +101,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
     console.log('Crossed guides left element resize, element move, and boundary move intact.');
     return;
   }
-  await resize(['Control']); // Seed deliberate vertical drift; the side must ignore it.
+  await resize(['Control']);
   const unlocked = await saveChanged(r=>r.width>before.width+100);
   assert.deepEqual(unlocked,{...before,width:unlocked.width},
     'An unlocked side handle must resize only width on the first drag');
@@ -119,7 +118,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   assert.ok(width&&height,'The rectangle properties expose Width and Height');
   const lock={x:right-43,y:Math.round((width.top+width.height/2+height.top+height.height/2)/2)};
   await click(lock);
-  await resize(); // The default grid is active; snapping must not break the ratio.
+  await resize();
   const locked=await saveChanged(r=>r.width>before.width+100);
   assert.ok(Math.abs(locked.width/locked.height-before.width/before.height)<1e-8,
     `The aspect lock must retain the rectangle ratio even while snapping: ${JSON.stringify(locked)}`);

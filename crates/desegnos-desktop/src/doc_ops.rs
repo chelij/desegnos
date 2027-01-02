@@ -1,11 +1,3 @@
-//! Preconditioned, ordered `DocOp` recording and all-or-nothing dry-run replay
-//! for AI inline edits over canonical `PageCode` layouts.
-//!
-//! Replaces 3-way snapshot tree diffing: each validated AI tool call records one
-//! typed `DocOp` with explicit target/source preconditions and relative sibling
-//! anchors. At commit time, the entire batch is dry-run against the owning
-//! project's live revision first and either committed atomically as one durable
-//! Undo checkpoint or rejected cleanly leaving both document and history untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -16,22 +8,19 @@ use desegnos_core::{
 };
 use uuid::Uuid;
 
-/// Human-readable conflict reported when a `DocOpBatch` precondition fails.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conflict {
     pub target: String,
     pub summary: String,
 }
 
-/// Commit outcome returned by `Workspace::commit_inline_edit_batch`.
 pub(crate) struct Outcome {
     pub(crate) revision: Option<u64>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) changes: Option<crate::request_log::RequestChanges>,
 }
 
-/// Explicit preconditions pinned on every AI `DocOpBatch` before replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocOpPrecondition {
     pub project_id: Uuid,
@@ -43,7 +32,6 @@ pub struct DocOpPrecondition {
     pub required_targets: Vec<Uuid>,
 }
 
-/// Which code file in a layout's `PageCode` a `CodeSubOp` targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodePart {
     Html,
@@ -61,7 +49,6 @@ impl CodePart {
     }
 }
 
-/// A single structured code mutation recorded from `patch_code` / `patch_css` / `patch_html` / `patch_js`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodeSubOp {
     ReplaceText {
@@ -93,19 +80,23 @@ pub enum CodeSubOp {
         expected_base: String,
         replacement: String,
     },
+    NormalizeSidebarCode {
+        touched_ids: BTreeSet<Uuid>,
+        allowed_steps: Option<BTreeSet<String>>,
+    },
+    EnsureDataDHooks {
+        seed: Uuid,
+        allowed_elements: Option<BTreeSet<Uuid>>,
+    },
 }
 
-/// A discrete, preconditioned document mutation recorded during an AI run.
 #[derive(Debug, Clone)]
 pub enum DocOp {
-    /// Replace a layout's `PageCode` (used when exact-revision or direct code replacement is intended).
     SetLayoutCode {
         page_id: Uuid,
         size_id: Uuid,
         code: PageCode,
     },
-    /// Reorder siblings under `parent` (`None` = root) using relative anchor composition
-    /// so contiguous intervening user insertions stay attached to their preceding anchor.
     ReorderSiblings {
         page_id: Uuid,
         size_id: Uuid,
@@ -114,14 +105,12 @@ pub enum DocOp {
         desired_order: Vec<Uuid>,
         moving: Vec<Uuid>,
     },
-    /// Apply one or more structured code sub-operations to `(page_id, size_id)`.
     PatchCode {
         page_id: Uuid,
         size_id: Uuid,
         ops: Vec<CodeSubOp>,
         allowed_elements: Option<BTreeSet<Uuid>>,
     },
-    /// Update an existing layer via validated core commands with field-level preconditions.
     UpdateLayer {
         page_id: Uuid,
         size_id: Uuid,
@@ -131,14 +120,11 @@ pub enum DocOp {
         expected: Box<Element>,
         expected_image_source: Option<String>,
         expected_source: Option<PageCode>,
-        /// Explicitly requested X/Y/width/height, including same-as-before
-        /// values. None preserves the historical delta-only caller contract.
         geometry_axes: Option<[bool; 4]>,
         requested_style_after: Option<BTreeMap<String, Option<String>>>,
         pictures: Vec<(Uuid, PictureData)>,
         extra_code: Option<PageCode>,
     },
-    /// Insert a new layer relative to a stable preceding sibling anchor.
     AddLayer {
         page_id: Uuid,
         size_id: Uuid,
@@ -148,20 +134,21 @@ pub enum DocOp {
         element: Element,
         pictures: Vec<(Uuid, PictureData)>,
     },
-    /// Remove an existing layer by stable ID, rejecting if modified concurrently.
     RemoveLayer {
         page_id: Uuid,
         size_id: Uuid,
         id: Uuid,
         expected_fingerprint: Option<String>,
     },
-    /// Apply a validated core `Command` (e.g. `adapt_layout` seed, page/layout add/remove).
     ApplyCommand {
         command: Command,
     },
+    ImportPicture {
+        id: Uuid,
+        picture: PictureData,
+    },
 }
 
-/// Reason a `DocOpBatch` dry-run was rejected atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocOpConflict {
     WrongProject { expected: Uuid, actual: Uuid },
@@ -217,22 +204,12 @@ impl fmt::Display for DocOpConflict {
 
 impl std::error::Error for DocOpConflict {}
 
-/// An ordered, preconditioned batch of `DocOp`s applied atomically as one Undo checkpoint.
 #[derive(Debug, Clone)]
 pub struct DocOpBatch {
     pub precondition: DocOpPrecondition,
     pub ops: Vec<DocOp>,
 }
 
-/// Composes a sibling reorder (`base_order` -> `desired_order`) onto `live_order`
-/// while preserving contiguous user-inserted runs at the front and after their
-/// preceding anchor.
-///
-/// Example:
-/// - `base_order`: `[A, B, C]`
-/// - `live_order`: `[A, U, V, B, C]` (user inserted `[U, V]` after `A`)
-/// - `desired_order`: `[B, A, C]` (AI moved `B` before `A`)
-/// - Result: `[B, A, U, V, C]`.
 pub fn compose_sibling_reorder(
     base_order: &[Uuid],
     live_order: &[Uuid],
@@ -241,11 +218,6 @@ pub fn compose_sibling_reorder(
     compose_sibling_reorder_moving(base_order, live_order, desired_order, &[])
 }
 
-/// Composes a sibling reorder (`base_order` -> `desired_order`, explicitly moving `moving` IDs)
-/// onto `live_order` while preserving:
-/// 1. Contiguous user-inserted runs at the front and after their preceding anchor, AND
-/// 2. The live relative order of all non-moving base siblings (e.g. concurrent manual `D` before `C`
-///    composes with AI moving `B` first: `[A, B, D, C]` -> `[B, A, D, C]`).
 pub fn compose_sibling_reorder_moving(
     base_order: &[Uuid],
     live_order: &[Uuid],
@@ -344,6 +316,525 @@ pub fn compose_sibling_reorder_moving(
     result
 }
 
+fn css_decl_matches(
+    a: Option<&desegnos_core::CascadeDeclaration>,
+    b: Option<&desegnos_core::CascadeDeclaration>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.raw_value.trim() == y.raw_value.trim()
+                && x.resolved_value.trim() == y.resolved_value.trim()
+        }
+        _ => false,
+    }
+}
+
+fn selector_cascade_state(selector_id: &str) -> desegnos_core::CascadeState {
+    let lower = selector_id.to_ascii_lowercase();
+    if lower.contains(":hover") {
+        desegnos_core::CascadeState::Hover
+    } else if lower.contains(":focus-visible") {
+        desegnos_core::CascadeState::FocusVisible
+    } else if lower.contains(":focus") {
+        desegnos_core::CascadeState::Focus
+    } else if lower.contains(":active") {
+        desegnos_core::CascadeState::Active
+    } else if lower.contains(":disabled") || lower.contains("aria-disabled") {
+        desegnos_core::CascadeState::Disabled
+    } else if lower.contains(":checked") || lower.contains("aria-checked") {
+        desegnos_core::CascadeState::Checked
+    } else {
+        desegnos_core::CascadeState::Default
+    }
+}
+
+type CssRulePropKey = (Vec<String>, String, String);
+
+fn collect_css_rule_prop_map(css: &str) -> BTreeMap<CssRulePropKey, Vec<(String, bool)>> {
+    let doc = desegnos_core::CssDocument::parse(css);
+    let mut map: BTreeMap<CssRulePropKey, Vec<(String, bool)>> = BTreeMap::new();
+    for rule in &doc.rules {
+        let media = rule.media_conditions().to_vec();
+        for arm in &rule.selectors {
+            let sel = arm.full_selector.trim().to_owned();
+            for decl in &rule.declarations {
+                let prop_key = if decl.property.starts_with("--") {
+                    decl.property.clone()
+                } else {
+                    decl.property.to_ascii_lowercase()
+                };
+                map.entry((media.clone(), sel.clone(), prop_key))
+                    .or_default()
+                    .push((decl.value.trim().to_owned(), decl.important));
+            }
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_patch_code_disjoint_from_concurrent_edits(
+    orig: &Project,
+    live: &Project,
+    page_id: Uuid,
+    size_id: Uuid,
+    orig_code: &PageCode,
+    live_code: &PageCode,
+    after_code: &PageCode,
+    ops: &[CodeSubOp],
+    width: f64,
+) -> Result<(), DocOpConflict> {
+    let styles_changed = orig.styles != live.styles;
+    if orig_code == live_code && !styles_changed {
+        return Ok(());
+    }
+    if orig_code.js != live_code.js
+        && ops.iter().any(|op| {
+            matches!(
+                op,
+                CodeSubOp::ReplaceText {
+                    part: CodePart::Js,
+                    ..
+                }
+            )
+        })
+    {
+        return Err(DocOpConflict::Conflict {
+            target: "script.js".into(),
+            summary: "Your edits changed script.js while the AI was working.".into(),
+        });
+    }
+    if orig_code.css != live_code.css || orig_code.html != live_code.html || styles_changed {
+        let orig_shared = desegnos_core::SharedPageCode::new(orig_code.clone());
+        let live_shared = desegnos_core::SharedPageCode::new(live_code.clone());
+        let after_shared = desegnos_core::SharedPageCode::new(after_code.clone());
+        let mut probe_widths: Vec<f64> = vec![width];
+        for css in [&orig_code.css, &live_code.css, &after_code.css] {
+            for tok in css.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+                if let Some(num) = tok.strip_suffix("px")
+                    && let Ok(px) = num.parse::<f64>()
+                    && (100.0..=3000.0).contains(&px)
+                {
+                    for p in [(px - 1.0).max(1.0), px, px + 1.0] {
+                        if !probe_widths.iter().any(|w| (*w - p).abs() < 0.5)
+                            && probe_widths.len() < 12
+                        {
+                            probe_widths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tagged_ids = BTreeSet::new();
+        if let Ok(idx) = orig_shared.layer_index() {
+            tagged_ids.extend(idx.document_order().iter().copied());
+        }
+        if let Ok(idx) = live_shared.layer_index() {
+            tagged_ids.extend(idx.document_order().iter().copied());
+        }
+        const STATES: [desegnos_core::CascadeState; 7] = [
+            desegnos_core::CascadeState::Default,
+            desegnos_core::CascadeState::Hover,
+            desegnos_core::CascadeState::Focus,
+            desegnos_core::CascadeState::FocusVisible,
+            desegnos_core::CascadeState::Active,
+            desegnos_core::CascadeState::Disabled,
+            desegnos_core::CascadeState::Checked,
+        ];
+        const CANONICAL_PROPS: [&str; 14] = [
+            "background-color",
+            "background-image",
+            "color",
+            "border-color",
+            "border-width",
+            "border-radius",
+            "font-size",
+            "font-weight",
+            "opacity",
+            "display",
+            "width",
+            "height",
+            "left",
+            "top",
+        ];
+        let mut media_envs: Vec<Vec<(&'static str, &'static str)>> = vec![Vec::new()];
+        let all_css_lower = format!(
+            "{}\n{}\n{}",
+            orig_code.css.to_ascii_lowercase(),
+            live_code.css.to_ascii_lowercase(),
+            after_code.css.to_ascii_lowercase(),
+        );
+        let discrete_axes: [(&str, &str, &[&str]); 5] = [
+            ("prefers-color-scheme", "prefers-color-scheme", &["light", "dark"]),
+            ("orientation", "orientation", &["landscape", "portrait"]),
+            ("prefers-reduced-motion", "prefers-reduced-motion", &["no-preference", "reduce"]),
+            ("prefers-contrast", "prefers-contrast", &["no-preference", "more", "less"]),
+            ("media-type", "print", &["screen", "print"]),
+        ];
+        for (axis_key, needle, vals) in discrete_axes {
+            if all_css_lower.contains(needle) && media_envs.len() * vals.len() <= 16 {
+                let mut next_envs = Vec::new();
+                for env in &media_envs {
+                    for &v in vals {
+                        let mut extended = env.clone();
+                        extended.push((axis_key, v));
+                        next_envs.push(extended);
+                    }
+                }
+                media_envs = next_envs;
+            }
+        }
+        let has_media = all_css_lower.contains("@media");
+        for env in &media_envs {
+            for &w in &probe_widths {
+                let (orig_env_shared, live_env_shared, after_env_shared) = if !has_media {
+                    (orig_shared.clone(), live_shared.clone(), after_shared.clone())
+                } else {
+                    (
+                        desegnos_core::SharedPageCode::new(PageCode {
+                            css: desegnos_core::filter_css_for_media_env(&orig_code.css, env, Some(w)),
+                            ..orig_code.clone()
+                        }),
+                        desegnos_core::SharedPageCode::new(PageCode {
+                            css: desegnos_core::filter_css_for_media_env(&live_code.css, env, Some(w)),
+                            ..live_code.clone()
+                        }),
+                        desegnos_core::SharedPageCode::new(PageCode {
+                            css: desegnos_core::filter_css_for_media_env(&after_code.css, env, Some(w)),
+                            ..after_code.clone()
+                        }),
+                    )
+                };
+                let orig_lens = desegnos_core::CascadeLens::for_project(orig, &orig_env_shared, w);
+                let live_lens = desegnos_core::CascadeLens::for_project(live, &live_env_shared, w);
+                let after_lens =
+                    desegnos_core::CascadeLens::for_project(live, &after_env_shared, w);
+                for id in &tagged_ids {
+                    for state in STATES {
+                        let mut props: BTreeSet<String> = CANONICAL_PROPS
+                            .iter()
+                            .map(|p| (*p).to_owned())
+                            .collect();
+                        for map in [
+                            orig_lens.declarations(*id, state),
+                            live_lens.declarations(*id, state),
+                            after_lens.declarations(*id, state),
+                        ] {
+                            props.extend(map.into_keys());
+                        }
+                        for prop in props {
+                            let o = orig_lens.get(*id, state, &prop);
+                            let l = live_lens.get(*id, state, &prop);
+                            let a = after_lens.get(*id, state, &prop);
+                            let user_changed = !css_decl_matches(o.as_ref(), l.as_ref());
+                            let ai_changed = !css_decl_matches(l.as_ref(), a.as_ref());
+                            if user_changed && ai_changed {
+                                return Err(DocOpConflict::Conflict {
+                                    target: "styles.css".into(),
+                                    summary: format!(
+                                        "Your edits changed {prop} while the AI was working."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let orig_lens = desegnos_core::CascadeLens::for_project(orig, &orig_shared, width);
+        let live_lens = desegnos_core::CascadeLens::for_project(live, &live_shared, width);
+        for sub in ops {
+            if let CodeSubOp::PatchManagedCss {
+                selector_id,
+                declarations,
+                ..
+            } = sub
+            {
+                let base_id_str = selector_id
+                    .strip_prefix("desegnos:")
+                    .unwrap_or(selector_id)
+                    .split([':', '[', ' '])
+                    .next()
+                    .unwrap_or_default();
+                if let Ok(target_uuid) = Uuid::parse_str(base_id_str) {
+                    let state = selector_cascade_state(selector_id);
+                    for (prop, desired) in declarations {
+                        let o = orig_lens.get(target_uuid, state, prop);
+                        let l = live_lens.get(target_uuid, state, prop);
+                        if !css_decl_matches(o.as_ref(), l.as_ref()) {
+                            let converged = match (l.as_ref(), desired.as_deref()) {
+                                (None, None) => true,
+                                (Some(ld), Some(want)) => {
+                                    ld.raw_value.trim().eq_ignore_ascii_case(want.trim())
+                                        || ld.resolved_value.trim().eq_ignore_ascii_case(want.trim())
+                                }
+                                _ => false,
+                            };
+                            if !converged {
+                                return Err(DocOpConflict::Conflict {
+                                    target: "styles.css".into(),
+                                    summary: format!(
+                                        "Your edits changed {prop} on {selector_id} while the AI was working."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if orig_code.css != live_code.css
+            && ops.iter().any(|op| {
+                matches!(
+                    op,
+                    CodeSubOp::ReplaceText {
+                        part: CodePart::Css,
+                        ..
+                    } | CodeSubOp::AppendText {
+                        part: CodePart::Css,
+                        ..
+                    }
+                )
+            })
+        {
+            let orig_rules = collect_css_rule_prop_map(&orig_code.css);
+            let live_rules = collect_css_rule_prop_map(&live_code.css);
+            let after_rules = collect_css_rule_prop_map(&after_code.css);
+            let prop_selectors_overlap = |sel_a: &str, sel_b: &str| -> bool {
+                desegnos_core::css_selectors_overlap_for_props(&live_code.html, sel_a, sel_b)
+                    || desegnos_core::css_selectors_overlap_for_props(&after_code.html, sel_a, sel_b)
+            };
+            let dom_selectors_overlap = |sel_a: &str, sel_b: &str| -> bool {
+                desegnos_core::css_selectors_overlap(&live_code.html, sel_a, sel_b)
+                    || desegnos_core::css_selectors_overlap(&after_code.html, sel_a, sel_b)
+            };
+            let var_reaches = |var_sel: &str, target_sel: &str| -> bool {
+                desegnos_core::css_var_rule_reaches_selector(&live_code.html, var_sel, target_sel)
+                    || desegnos_core::css_var_rule_reaches_selector(
+                        &after_code.html,
+                        var_sel,
+                        target_sel,
+                    )
+            };
+            let all_rule_maps = [&orig_rules, &live_rules, &after_rules];
+            let var_closure = |seed: &str| -> BTreeSet<String> {
+                let mut closure = BTreeSet::from([seed.to_owned()]);
+                loop {
+                    let prev_len = closure.len();
+                    for rules in &all_rule_maps {
+                        for ((_, _, prop), vals) in *rules {
+                            if prop.starts_with("--")
+                                && !closure.contains(prop)
+                                && vals.iter().any(|(v, _)| {
+                                    desegnos_core::css_value_references_any_var(v, &closure)
+                                })
+                            {
+                                closure.insert(prop.clone());
+                            }
+                        }
+                    }
+                    if closure.len() == prev_len {
+                        break;
+                    }
+                }
+                closure
+            };
+            let is_non_inherited_var_def = |vals: Option<&Vec<(String, bool)>>| -> bool {
+                vals.is_some_and(|list| {
+                    !list.is_empty()
+                        && list.iter().all(|(v, _)| {
+                            let l = v.trim().to_ascii_lowercase();
+                            !matches!(l.as_str(), "inherit" | "unset" | "revert" | "revert-layer")
+                        })
+                })
+            };
+            let prop_depends_on_var_source = |var_sel: &str,
+                                              var_name: &str,
+                                              prop_media: &[String],
+                                              prop_sel: &str,
+                                              prop_name: &str|
+             -> bool {
+                let closure = var_closure(var_name);
+                let snapshots = [
+                    (&orig_code.html, &orig_code.css, &orig_rules),
+                    (&live_code.html, &live_code.css, &live_rules),
+                    (&after_code.html, &after_code.css, &after_rules),
+                ];
+                for (html, css, rules) in snapshots {
+                    let mut consumed = false;
+                    for ((r_media, r_sel, r_prop), vals) in rules {
+                        if !r_prop.starts_with("--")
+                            && desegnos_core::css_media_conditions_overlap(r_media, prop_media)
+                            && desegnos_core::css_properties_overlap(r_prop, prop_name)
+                            && prop_selectors_overlap(r_sel, prop_sel)
+                            && vals.iter().any(|(v, _)| {
+                                desegnos_core::css_value_references_any_var(v, &closure)
+                            })
+                        {
+                            consumed = true;
+                            break;
+                        }
+                    }
+                    if !consumed
+                        && desegnos_core::css_inline_style_uses_var(
+                            html,
+                            prop_sel,
+                            prop_name,
+                            &closure,
+                        )
+                    {
+                        consumed = true;
+                    }
+                    if consumed
+                        && desegnos_core::css_var_source_reaches_consumer_unshadowed(
+                            html,
+                            css,
+                            var_sel,
+                            prop_sel,
+                            var_name,
+                            prop_media,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
+            let mut user_changed_props: BTreeSet<CssRulePropKey> = BTreeSet::new();
+            for key in orig_rules.keys().chain(live_rules.keys()) {
+                if orig_rules.get(key) != live_rules.get(key) {
+                    user_changed_props.insert(key.clone());
+                }
+            }
+            for key in live_rules.keys().chain(after_rules.keys()) {
+                if live_rules.get(key) != after_rules.get(key) {
+                    let (a_media, a_sel, a_prop) = key;
+                    let overlaps = user_changed_props.contains(key)
+                        || user_changed_props.iter().any(|(u_media, u_sel, u_prop)| {
+                            if !desegnos_core::css_media_conditions_overlap(u_media, a_media) {
+                                return false;
+                            }
+                            let u_is_var = u_prop.starts_with("--");
+                            let a_is_var = a_prop.starts_with("--");
+                            match (u_is_var, a_is_var) {
+                                (true, true) => {
+                                    if u_prop == a_prop {
+                                        if dom_selectors_overlap(u_sel, a_sel) {
+                                            return true;
+                                        }
+                                        let u_key = (u_media.clone(), u_sel.clone(), u_prop.clone());
+                                        let u_reaches_a = var_reaches(u_sel, a_sel);
+                                        let a_reaches_u = var_reaches(a_sel, u_sel);
+                                        if u_reaches_a && !a_reaches_u {
+                                            let shadowed_before = is_non_inherited_var_def(orig_rules.get(key))
+                                                && is_non_inherited_var_def(live_rules.get(key));
+                                            let shadowed_after = is_non_inherited_var_def(after_rules.get(key));
+                                            if shadowed_before && shadowed_after {
+                                                return false;
+                                            }
+                                            if shadowed_before && after_rules.get(key).is_none() {
+                                                let closure = var_closure(u_prop);
+                                                return desegnos_core::css_subtree_uses_any_var(
+                                                    &after_code.html,
+                                                    &after_code.css,
+                                                    a_sel,
+                                                    &closure,
+                                                    a_media,
+                                                );
+                                            }
+                                            return true;
+                                        }
+                                        if a_reaches_u && !u_reaches_a {
+                                            let shadowed_before = is_non_inherited_var_def(orig_rules.get(&u_key))
+                                                && is_non_inherited_var_def(live_rules.get(&u_key));
+                                            let shadowed_after = is_non_inherited_var_def(after_rules.get(&u_key));
+                                            if shadowed_before && shadowed_after {
+                                                return false;
+                                            }
+                                            if shadowed_before && live_rules.get(&u_key).is_none() {
+                                                let closure = var_closure(a_prop);
+                                                return desegnos_core::css_subtree_uses_any_var(
+                                                    &live_code.html,
+                                                    &live_code.css,
+                                                    u_sel,
+                                                    &closure,
+                                                    u_media,
+                                                );
+                                            }
+                                            return true;
+                                        }
+                                        u_reaches_a || a_reaches_u
+                                    } else {
+                                        let u_to_a = var_closure(u_prop).contains(a_prop);
+                                        let a_to_u = var_closure(a_prop).contains(u_prop);
+                                        (u_to_a
+                                            && (desegnos_core::css_var_source_reaches_consumer_unshadowed(
+                                                &live_code.html,
+                                                &live_code.css,
+                                                u_sel,
+                                                a_sel,
+                                                u_prop,
+                                                a_media,
+                                            ) || desegnos_core::css_var_source_reaches_consumer_unshadowed(
+                                                &after_code.html,
+                                                &after_code.css,
+                                                u_sel,
+                                                a_sel,
+                                                u_prop,
+                                                a_media,
+                                            )))
+                                            || (a_to_u
+                                                && (desegnos_core::css_var_source_reaches_consumer_unshadowed(
+                                                    &live_code.html,
+                                                    &live_code.css,
+                                                    a_sel,
+                                                    u_sel,
+                                                    a_prop,
+                                                    u_media,
+                                                ) || desegnos_core::css_var_source_reaches_consumer_unshadowed(
+                                                    &after_code.html,
+                                                    &after_code.css,
+                                                    a_sel,
+                                                    u_sel,
+                                                    a_prop,
+                                                    u_media,
+                                                )))
+                                    }
+                                }
+                                (true, false) => {
+                                    var_reaches(u_sel, a_sel)
+                                        && prop_depends_on_var_source(u_sel, u_prop, a_media, a_sel, a_prop)
+                                }
+                                (false, true) => {
+                                    var_reaches(a_sel, u_sel)
+                                        && prop_depends_on_var_source(a_sel, a_prop, u_media, u_sel, u_prop)
+                                }
+                                (false, false) => {
+                                    desegnos_core::css_properties_overlap(u_prop, a_prop)
+                                        && prop_selectors_overlap(u_sel, a_sel)
+                                }
+                            }
+                        });
+                    if overlaps {
+                        return Err(DocOpConflict::Conflict {
+                            target: "styles.css".into(),
+                            summary: format!(
+                                "Your edits changed {a_prop} while the AI was working."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = (page_id, size_id);
+    Ok(())
+}
+
 fn apply_code_text_replace(source: &mut String, find: &str, replace: &str, label: &str) -> Result<(), DocOpConflict> {
     if find.is_empty() {
         return Err(DocOpConflict::Conflict {
@@ -367,6 +858,57 @@ fn apply_code_text_replace(source: &mut String, find: &str, replace: &str, label
             summary: format!("Target snippet matched {n} times in {label}; skipped to avoid ambiguity."),
         }),
     }
+}
+
+fn css_append_is_structurally_disjoint_safe(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("@import")
+        || lower.contains("@layer")
+        || lower.contains("@keyframes")
+        || lower.contains("@-webkit-keyframes")
+        || lower.contains("@font-face")
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in text.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escape = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_single || in_double {
+        return false;
+    }
+    !collect_css_rule_prop_map(text).is_empty()
 }
 
 fn append_code_block(target: &mut String, snippet: &str) {
@@ -484,8 +1026,6 @@ fn layer_exists_in_layout(project: &Project, page_id: Uuid, size_id: Uuid, id: U
     has_id(&size.elements(), id)
 }
 
-// Confirm the observed order changes were explained by explicit editor moves.
-// Insertion and deletion can occur between moves, so compare common siblings.
 fn recorded_movers<'a>(
     edits: impl Iterator<Item = &'a DocumentSiblingOrder>,
     base: &[Uuid],
@@ -560,9 +1100,6 @@ fn replay_rect(id: Uuid, before: Rect, live: Rect, after: Rect, axes: Option<[bo
 }
 
 impl DocOpBatch {
-    /// Dry-runs the entire `DocOpBatch` against a cloned copy of `live` with zero
-    /// externally visible writes. Returns the validated next `Project` on success or
-    /// a `DocOpConflict` on any failed precondition or conflict.
     pub fn dry_run(
         &self,
         live: &Project,
@@ -647,13 +1184,45 @@ impl DocOpBatch {
         for (operation, op) in self.ops.iter().enumerate() {
             match op {
                 DocOp::SetLayoutCode { page_id, size_id, code } => {
+                    if let Some(orig) = original {
+                        let orig_code = orig
+                            .page(*page_id)
+                            .ok()
+                            .and_then(|p| p.size(*size_id))
+                            .and_then(|s| s.code());
+                        let live_code = live
+                            .page(*page_id)
+                            .ok()
+                            .and_then(|p| p.size(*size_id))
+                            .and_then(|s| s.code());
+                        if orig_code != live_code {
+                            return Err(DocOpConflict::Conflict {
+                                target: "Document".into(),
+                                summary: "Your edits changed this layout's code while the AI was working.".into(),
+                            });
+                        }
+                    }
+                    let mut next_code = code.clone();
+                    if !next_code.html.trim().is_empty() {
+                        let seed = desegnos_core::deterministic_code_draft_hook_seed(
+                            staged.id,
+                            *page_id,
+                            *size_id,
+                            &next_code.html,
+                        );
+                        let stamped =
+                            desegnos_core::ensure_generated_data_d_hooks(&next_code.html, None, seed);
+                        if !stamped.assigned_ids.is_empty() {
+                            next_code.html = stamped.html;
+                        }
+                    }
                     staged = staged
                         .apply(
                             staged.revision,
                             Command::SetLayoutCode {
                                 page_id: *page_id,
                                 size_id: *size_id,
-                                code: code.clone(),
+                                code: next_code,
                             },
                         )
                         .map_err(|e| DocOpConflict::CoreError(e.to_string()))?;
@@ -681,8 +1250,6 @@ impl DocOpBatch {
                             (edit.page_id, edit.size_id, edit.parent) == scope
                         }), &initial, &current)
                     });
-                    // If raw source changes also reordered siblings, the explicit
-                    // commands cannot explain the whole change. Check conservatively.
                     let base_set: BTreeSet<Uuid> = base_order.iter().copied().collect();
                     let live_set: BTreeSet<Uuid> = live_order.iter().copied().collect();
                     for &m in moving {
@@ -774,6 +1341,39 @@ impl DocOpBatch {
                                 apply_code_text_replace(target_str, find, replace, part.label())?;
                             }
                             CodeSubOp::AppendText { part, text } => {
+                                if let Some(orig) = original {
+                                    fn part_of<'a>(
+                                        proj: &'a Project,
+                                        page_id: Uuid,
+                                        size_id: Uuid,
+                                        part: CodePart,
+                                    ) -> Option<&'a str> {
+                                        proj.page(page_id)
+                                            .ok()
+                                            .and_then(|p| p.size(size_id))
+                                            .and_then(|s| s.code())
+                                            .map(|c| match part {
+                                                CodePart::Html => c.html.as_str(),
+                                                CodePart::Css => c.css.as_str(),
+                                                CodePart::Js => c.js.as_str(),
+                                            })
+                                    }
+                                    if part_of(orig, *page_id, *size_id, *part)
+                                        != part_of(live, *page_id, *size_id, *part)
+                                    {
+                                        let allow_css_ast_check = matches!(part, CodePart::Css)
+                                            && css_append_is_structurally_disjoint_safe(text);
+                                        if !allow_css_ast_check {
+                                            return Err(DocOpConflict::Conflict {
+                                                target: part.label().into(),
+                                                summary: format!(
+                                                    "Your edits changed {} while the AI was working.",
+                                                    part.label()
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
                                 let target_str = match part {
                                     CodePart::Html => &mut code.html,
                                     CodePart::Css => &mut code.css,
@@ -886,9 +1486,67 @@ impl DocOpBatch {
                                 }
                                 *target_str = replacement.clone();
                             }
+                            CodeSubOp::EnsureDataDHooks {
+                                seed,
+                                allowed_elements,
+                            } => {
+                                let stamped = desegnos_core::ensure_generated_data_d_hooks(
+                                    &code.html,
+                                    allowed_elements.as_ref(),
+                                    *seed,
+                                );
+                                code.html = stamped.html;
+                            }
+                            CodeSubOp::NormalizeSidebarCode {
+                                touched_ids,
+                                allowed_steps,
+                            } => {
+                                let report = desegnos_core::normalize_ai_code_for_sidebar_with_verifier(
+                                    &code,
+                                    &staged.styles,
+                                    f64::from(size.width),
+                                    Some(touched_ids),
+                                    allowed_steps.as_ref(),
+                                    |_, _, _| true,
+                                );
+                                code = report.code;
+                            }
                         }
                     }
                     if code != before_code {
+                        if let Some(orig) = original {
+                            let orig_code: PageCode = match orig
+                                .page(*page_id)
+                                .ok()
+                                .and_then(|p| p.size(*size_id))
+                                .and_then(|s| s.code())
+                            {
+                                Some(c) => c.as_ref().clone(),
+                                None => desegnos_core::generate_layout_code(orig, *page_id, *size_id)
+                                    .unwrap_or_else(|_| before_code.clone()),
+                            };
+                            let live_code: PageCode = match live
+                                .page(*page_id)
+                                .ok()
+                                .and_then(|p| p.size(*size_id))
+                                .and_then(|s| s.code())
+                            {
+                                Some(c) => c.as_ref().clone(),
+                                None => desegnos_core::generate_layout_code(live, *page_id, *size_id)
+                                    .unwrap_or_else(|_| before_code.clone()),
+                            };
+                            verify_patch_code_disjoint_from_concurrent_edits(
+                                orig,
+                                live,
+                                *page_id,
+                                *size_id,
+                                &orig_code,
+                                &live_code,
+                                &code,
+                                ops,
+                                f64::from(size.width),
+                            )?;
+                        }
                         if let Some(allowed) = allowed_elements {
                             desegnos_core::validate_element_scope_code_patch(
                                 &before_code,
@@ -929,9 +1587,6 @@ impl DocOpBatch {
                     let mut live_el = desegnos_core::document_layer_projection(&staged, *page_id, *size_id, *id)
                         .ok().or_else(|| staged.element_with_size(*id).filter(|(p,s,_)| (p.id,s.id)==(*page_id,*size_id)).map(|(_, _, layer)| layer.clone()))
                         .ok_or(DocOpConflict::MissingTarget(*id))?;
-                    // Read the same resting, measured cascade that staged the intent.
-                    // The measurement belongs to this operation's prefix; a prior AI
-                    // resize can change its container even before any user edit.
                     let containers = if requested_style_after.is_some()
                         && let Some(layout) = staged.page(*page_id).ok().and_then(|p| p.size(*size_id))
                         && let Some(code) = layout.code().filter(|code| code.has_container_queries())
@@ -950,8 +1605,6 @@ impl DocOpBatch {
                         None
                     };
                     let mut effective_patch = patch.clone();
-                    // CSS writes below own the style intent. Do not pass stale
-                    // measurement metadata through the remaining non-style patch.
                     effective_patch.document_style_containers = None;
                     if let Some(after) = &patch.name {
                         validate_field(*id, "name", &expected.name, &live_el.name, after)?;
@@ -1009,10 +1662,6 @@ impl DocOpBatch {
                     let changes_kind = convert.as_ref().is_some_and(|cmd| {
                         !matches!(cmd, Command::ConvertLayoutLayer { kind, .. } if *kind == live_el.kind)
                     });
-                    // Concurrent edits that already reached the requested value are
-                    // satisfied, not another edit. Avoid issuing revision-producing
-                    // commands for those fields. A real conversion can initialize
-                    // fields, so retain the requested values across that conversion.
                     if !changes_kind {
                         if effective_patch.name.as_ref() == Some(&live_el.name) {
                             effective_patch.name = None;
@@ -1049,8 +1698,6 @@ impl DocOpBatch {
                                 changes.remove(prop);
                             }
                         }
-                        // Apply only the requested CSS properties onto the live layout so disjoint
-                        // user edits (e.g. opacity) are never overwritten by a stale full style struct.
                         effective_patch.style = None;
                         if !changes.is_empty() {
                             let layout_width = staged
@@ -1206,13 +1853,17 @@ impl DocOpBatch {
                         .apply(staged.revision, command.clone())
                         .map_err(|e| DocOpConflict::CoreError(e.to_string()))?;
                 }
+                DocOp::ImportPicture { id, picture } => {
+                    if !staged.pictures.contains_key(id) {
+                        staged.pictures.insert(*id, picture.clone());
+                        staged.staged_picture_ids.insert(*id);
+                    }
+                }
             }
         }
         Ok(staged)
     }
 
-    /// Dry-runs the batch and commits atomically as one durable `"AI inline edit"`
-    /// Undo checkpoint (never coalesced with preceding/following manual history bursts).
     pub fn dry_run_and_apply_with_checkpoint(
         &self,
         session: &mut Session,
@@ -1673,6 +2324,280 @@ mod tests {
                 &noop_checkpoint,
             ),
             Err(DocOpConflict::MissingTarget(_))
+        ));
+    }
+
+    #[test]
+    fn des363_multi_step_patch_code_does_not_self_conflict_and_still_catches_real_user_conflict() {
+        let box_id = Uuid::new_v4();
+        let mut proj = Project::new(
+            "DES-363".into(),
+            desegnos_core::Viewport { width: 1440, height: 900 },
+            desegnos_core::Appearance::Dark,
+        )
+        .unwrap();
+        let page_id = proj.pages[0].id;
+        let size_id = proj.pages[0].sizes[0].id;
+        let old_css = ".desegnos-page { height: 900px; }\n.hero { height: 100px; }\n";
+        let new_css = ".desegnos-page { height: 5400px; }\n.hero { height: 200px; }\n";
+        let html = format!(
+            r#"<div class="desegnos-viewport"><main class="desegnos-page" data-desegnos-id="{box_id}"><div class="hero" data-d="{box_id}" data-desegnos-id="{box_id}">Hi</div></main></div>"#
+        );
+        proj = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: html.clone(),
+                        css: old_css.to_owned(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let original = proj.clone();
+        let run_id = Uuid::new_v4();
+        let batch = DocOpBatch {
+            precondition: DocOpPrecondition {
+                project_id: proj.id,
+                alternative_id: None,
+                page_id,
+                layout_id: size_id,
+                base_revision: original.revision,
+                run_id,
+                required_targets: vec![],
+            },
+            ops: vec![
+                DocOp::PatchCode {
+                    page_id,
+                    size_id,
+                    ops: vec![CodeSubOp::AppendText {
+                        part: CodePart::Css,
+                        text: new_css.to_owned(),
+                    }],
+                    allowed_elements: None,
+                },
+                DocOp::PatchCode {
+                    page_id,
+                    size_id,
+                    ops: vec![CodeSubOp::ReplaceText {
+                        part: CodePart::Css,
+                        find: old_css.to_owned(),
+                        replace: String::new(),
+                    }],
+                    allowed_elements: None,
+                },
+            ],
+        };
+        let merged = batch
+            .dry_run_with_inputs(&proj, None, run_id, false, Some(&original), &ReplayInputs::default())
+            .expect("multi-step AI PatchCode must not self-conflict when user made no edits");
+        let merged_css = &merged.page(page_id).unwrap().size(size_id).unwrap().code().unwrap().css;
+        assert!(merged_css.contains("height: 5400px;"));
+        assert!(!merged_css.contains("height: 900px;"));
+
+        let user_edited = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html,
+                        css: ".desegnos-page { height: 900px; }\n.hero { height: 350px; }\n".into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let conflict = batch.dry_run_with_inputs(
+            &user_edited,
+            None,
+            run_id,
+            false,
+            Some(&original),
+            &ReplayInputs::default(),
+        );
+        assert!(
+            matches!(conflict, Err(DocOpConflict::Conflict { .. })),
+            "genuine concurrent user edit must still conflict: {conflict:?}"
+        );
+    }
+
+    #[test]
+    fn des363_disjoint_css_append_merges_and_overlapping_or_token_or_opaque_append_conflicts() {
+        let alpha_id = Uuid::new_v4();
+        let beta_id = Uuid::new_v4();
+        let mut proj = Project::new(
+            "DES-363 Append".into(),
+            desegnos_core::Viewport { width: 1440, height: 900 },
+            desegnos_core::Appearance::Dark,
+        )
+        .unwrap();
+        let page_id = proj.pages[0].id;
+        let size_id = proj.pages[0].sizes[0].id;
+        let html = format!(
+            r#"<main><div class="alpha" data-d="{alpha_id}">A</div><div class="beta" data-d="{beta_id}">B</div></main>"#
+        );
+        let init_css = ":root { --tone: #111111; }\n.alpha { height: 60px; color: #123456; }\n.beta { width: 40px; color: #223344; }\n";
+        proj = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: html.clone(),
+                        css: init_css.into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let original = proj.clone();
+        let user_beta_live = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: html.clone(),
+                        css: init_css.replace("width: 40px;", "width: 91px;"),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        let pre = DocOpPrecondition {
+            project_id: proj.id,
+            alternative_id: None,
+            page_id,
+            layout_id: size_id,
+            base_revision: original.revision,
+            run_id,
+            required_targets: vec![],
+        };
+
+        let append_only = DocOpBatch {
+            precondition: pre.clone(),
+            ops: vec![DocOp::PatchCode {
+                page_id,
+                size_id,
+                ops: vec![CodeSubOp::AppendText {
+                    part: CodePart::Css,
+                    text: ".alpha { background: #334455; }".into(),
+                }],
+                allowed_elements: None,
+            }],
+        };
+        let merged_append = append_only
+            .dry_run_with_inputs(&user_beta_live, None, run_id, false, Some(&original), &ReplayInputs::default())
+            .expect("disjoint CSS append must merge cleanly");
+        let css1 = &merged_append.page(page_id).unwrap().size(size_id).unwrap().code().unwrap().css;
+        assert!(css1.contains("width: 91px;"));
+        assert!(css1.contains("background: #334455;"));
+
+        let replace_then_append = DocOpBatch {
+            precondition: pre.clone(),
+            ops: vec![
+                DocOp::PatchCode {
+                    page_id,
+                    size_id,
+                    ops: vec![CodeSubOp::ReplaceText {
+                        part: CodePart::Css,
+                        find: ".alpha { height: 60px;".into(),
+                        replace: ".alpha { height: 85px;".into(),
+                    }],
+                    allowed_elements: None,
+                },
+                DocOp::PatchCode {
+                    page_id,
+                    size_id,
+                    ops: vec![CodeSubOp::AppendText {
+                        part: CodePart::Css,
+                        text: ".alpha { background: #334455; }".into(),
+                    }],
+                    allowed_elements: None,
+                },
+            ],
+        };
+        let merged_combo = replace_then_append
+            .dry_run_with_inputs(&user_beta_live, None, run_id, false, Some(&original), &ReplayInputs::default())
+            .expect("disjoint replace + append must merge cleanly");
+        let css2 = &merged_combo.page(page_id).unwrap().size(size_id).unwrap().code().unwrap().css;
+        assert!(css2.contains("width: 91px;"));
+        assert!(css2.contains("height: 85px;"));
+        assert!(css2.contains("background: #334455;"));
+
+        let user_overlap = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: html.clone(),
+                        css: init_css.replace(".alpha { height: 60px; color: #123456; }", ".alpha { height: 60px; color: #123456; background-color: #998877; }"),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            append_only.dry_run_with_inputs(&user_overlap, None, run_id, false, Some(&original), &ReplayInputs::default()),
+            Err(DocOpConflict::Conflict { .. })
+        ));
+
+        let user_token = proj
+            .apply(
+                proj.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html,
+                        css: init_css.replace("--tone: #111111;", "--tone: #aa0000;"),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let token_append = DocOpBatch {
+            precondition: pre.clone(),
+            ops: vec![DocOp::PatchCode {
+                page_id,
+                size_id,
+                ops: vec![CodeSubOp::AppendText {
+                    part: CodePart::Css,
+                    text: ".alpha { background-color: var(--tone); }".into(),
+                }],
+                allowed_elements: None,
+            }],
+        };
+        assert!(matches!(
+            token_append.dry_run_with_inputs(&user_token, None, run_id, false, Some(&original), &ReplayInputs::default()),
+            Err(DocOpConflict::Conflict { .. })
+        ));
+
+        let opaque_append = DocOpBatch {
+            precondition: pre,
+            ops: vec![DocOp::PatchCode {
+                page_id,
+                size_id,
+                ops: vec![CodeSubOp::AppendText {
+                    part: CodePart::Css,
+                    text: "@layer base, overrides;".into(),
+                }],
+                allowed_elements: None,
+            }],
+        };
+        assert!(matches!(
+            opaque_append.dry_run_with_inputs(&user_beta_live, None, run_id, false, Some(&original), &ReplayInputs::default()),
+            Err(DocOpConflict::Conflict { .. })
         ));
     }
 }

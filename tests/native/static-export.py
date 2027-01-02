@@ -88,7 +88,6 @@ with subprocess.Popen([str(backend), "--gpui-backend"], stdin=subprocess.PIPE, s
     proc.stdin.flush()
     assert proc.wait(timeout=15) == 0
 
-# Extract the embedded images rather than rasterizing the PDF a second time.
 output = Path(mixed["result"]["path"])
 subprocess.run(
     ["pdfimages", "-png", str(output / "slides.pdf"), str(evidence / "page")],

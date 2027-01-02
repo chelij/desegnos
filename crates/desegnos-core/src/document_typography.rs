@@ -1,5 +1,3 @@
-//! Reversible, scoped typography modifiers. Compound CSS (notably the
-//! legacy line-clamp box) is kept separate from existing layout declarations.
 use crate::{BrowserLayerContainers, CascadeLens, CascadeState, CascadeWriter, Error, PageCode, Result, RuleOrigin, SharedPageCode};
 use crate::cascade::{modifier_source, verify_modifier_value};
 use std::{collections::{BTreeMap,BTreeSet},ops::Range};
@@ -65,8 +63,6 @@ pub(crate) fn reconcile(html:&str,css:&str)->Result<String>{
     Ok(strip_removed(css,&receipts(css).into_iter().filter_map(|(id,_)|index.get(id).is_none().then_some(id)).collect()))
 }
 
-// Normal CSS first; escalate only declarations that cannot win, keeping the
-// original authored/shared rules and prior managed layout intact.
 fn candidate(source:&str,id:Uuid,kind:TypographyModifier,decls:&BTreeMap<&str,String>,hi:&BTreeSet<&str>)->String{
     let suffix=format!(":not(#_):not(#_):not(#_):not(#_):not(#desegnos-typography-{id})");
     let selector=format!("[data-d=\"{id}\"]{suffix},[data-desegnos-id=\"{id}\"]{suffix}");
@@ -94,9 +90,6 @@ fn numeric_variant(current:&str,enabled:bool)->String{
     if enabled {parts.push("tabular-nums");}
     if parts.is_empty(){"normal".into()}else{parts.join(" ")}
 }
-// The browser's low-level OpenType features can override the high-level
-// numeric variant. Preserve every unrelated feature, but remove explicit
-// tnum/pnum conflicts in the owned rule while tabular numbers is active.
 fn numeric_features(raw:&str)->Option<Vec<(&str,&str,bool)>>{
     if raw.trim().is_empty()||raw.trim()=="normal"{return Some(Vec::new());}
     crate::css_ast::split_top_level_commas(raw).into_iter().map(|part|{
@@ -135,12 +128,6 @@ impl CascadeWriter {
             }
             TypographyModifier::MaxLines=>{
                 let count=value.parse::<u32>().ok().filter(|v|(1..=100).contains(v)).ok_or_else(invalid)?;
-                // Legacy clamp alone still paints later lines in a fixed-height
-                // or growing flex item. Its intrinsic capped height clips at
-                // the actual line boundary (including variable line heights),
-                // while preserving the authored height under the receipt.
-                // Clip at the content box: legacy clamp + overflow:hidden
-                // otherwise paints later lines inside bottom padding.
                 vec![("-webkit-line-clamp",count.to_string()),("display","-webkit-box".into()),("-webkit-box-orient","vertical".into()),("overflow-x","clip".into()),("overflow-y","clip".into()),("overflow-clip-margin","content-box".into()),
                     ("min-height","0px".into()),("min-block-size","0px".into()),("max-height","fit-content".into()),("max-block-size","fit-content".into())]
             }
@@ -154,8 +141,6 @@ impl CascadeWriter {
                 props
             }
         });
-        // Confirming the same owned value does not reorder the independent
-        // CSS blocks or create another history step.
         if receipt(&code.css,id,kind).is_some() && decls.iter().all(|(prop,value)|verify_modifier_value(&shared,width,id,prop,value,geometry)){return Ok(());}
         let old=modifier_source(code,&source);
         let old_lens=CascadeLens::from_shared(&old,width);let old_lens=if let Some(g)=geometry{old_lens.with_container_geometry(g)}else{old_lens};

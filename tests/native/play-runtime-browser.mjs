@@ -1,6 +1,3 @@
-// Actual local Website export of the same ordinary authored runtime controls.
-// Pointer metadata is deliberately omitted: this is a browser input oracle,
-// with no paid generated behavior and no remote form submission.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';

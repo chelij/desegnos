@@ -196,3 +196,53 @@ test('packageRelease --artifacts-out writes only artifact and signature paths, s
   assert.equal(lines[1], `${lines[0]}.sig`);
   assert.deepEqual(lines, result.outputs);
 });
+
+test('DES-396 Windows NSIS and WiX MSI installers both register .desegnos file association', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'desegnos-win-assoc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const releaseDir = join(dir, 'target', 'release');
+  const cefDir = join(releaseDir, 'cef');
+  await mkdir(cefDir, { recursive: true });
+  await writeFile(join(releaseDir, 'desegnos.exe'), 'exe');
+  await writeFile(join(releaseDir, 'desegnos-gpui.exe'), 'exe');
+  await writeFile(join(cefDir, 'desegnos-cef-worker.exe'), 'exe');
+
+  let capturedNsi = '';
+  let capturedWxs = '';
+  await packageRelease({
+    platform: 'win32',
+    arch: 'x64',
+    skipBuild: true,
+    sign: false,
+    env: {},
+    prepareCefFn: async () => {},
+    run: async (program, args) => {
+      if (program === 'cargo' && args[0] === 'metadata') {
+        return JSON.stringify({ target_directory: join(dir, 'target') });
+      }
+      if (program === 'makensis') {
+        capturedNsi = await readFile(args[0], 'utf8');
+        const outMatch = capturedNsi.match(/^OutFile "(.+)"$/m);
+        assert.ok(outMatch, 'NSIS script must declare OutFile');
+        await writeFile(outMatch[1], 'fake-nsis-exe');
+      }
+      if (program === 'candle') {
+        const wxsArg = args.find(a => a.endsWith('product.wxs'));
+        assert.ok(wxsArg, 'candle must receive product.wxs');
+        capturedWxs = await readFile(wxsArg, 'utf8');
+      }
+      if (program === 'light') {
+        const outIdx = args.indexOf('-o');
+        await writeFile(args[outIdx + 1], 'fake-msi');
+      }
+      return '';
+    },
+  });
+
+  assert.match(capturedNsi, /WriteRegStr HKCR "\.desegnos" "" "Desegnos\.Project"/);
+  assert.match(capturedNsi, /Desegnos\.Project\\shell\\open\\command/);
+  assert.match(capturedWxs, /Component Id="DesegnosFileAssociation"/);
+  assert.match(capturedWxs, /Key="\.desegnos" Value="Desegnos\.Project"/);
+  assert.match(capturedWxs, /Key="Desegnos\.Project\\shell\\open\\command" Value="&quot;\[INSTALLDIR\]desegnos\.exe&quot; &quot;%1&quot;"/);
+  assert.match(capturedWxs, /ComponentRef Id="DesegnosFileAssociation"/);
+});

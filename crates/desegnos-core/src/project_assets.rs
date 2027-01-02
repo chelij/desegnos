@@ -12,12 +12,6 @@ use uuid::Uuid;
 
 pub const PROJECT_ASSET_SCHEME: &str = "desegnos-asset:";
 
-/// Content-addressed binary picture handle stored in `Project::pictures`.
-///
-/// Holds raw validated image bytes plus their SHA-256 hash and MIME type,
-/// avoiding the ~33% RAM overhead and repeated base64/SVG churn of storing
-/// `data:image/...;base64,...` strings. Data URIs are encoded lazily only when
-/// explicitly requested (e.g. JSON serialization or legacy consumers).
 #[derive(Clone, Debug)]
 pub struct PictureData {
     inner: Arc<PictureInner>,
@@ -32,7 +26,6 @@ struct PictureInner {
 }
 
 impl PictureData {
-    /// Validate `bytes` against `mime` once and build a content-addressed handle.
     pub fn from_bytes(mime: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Result<Self> {
         let mime: Arc<str> = mime.into();
         let bytes: Arc<[u8]> = bytes.into();
@@ -40,15 +33,10 @@ impl PictureData {
         Ok(Self::from_inner(mime, bytes, None, true))
     }
 
-    /// Build a handle from raw storage parts without running image-content validation yet.
-    /// Used by storage manifest hydration so missing-blob checks take precedence over
-    /// per-blob content errors.
     pub fn from_raw_parts(mime: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Self {
         Self::from_inner(mime.into(), bytes.into(), None, false)
     }
 
-    /// Validate that the stored bytes match the declared MIME type, caching
-    /// successful validation so repeated Load/Save/Edit passes skip redundant work.
     pub fn validate(&self) -> Result<()> {
         if self.inner.validated.load(Ordering::Acquire) {
             return Ok(());
@@ -58,8 +46,6 @@ impl PictureData {
         Ok(())
     }
 
-    /// Decode and validate a `data:<mime>;base64,...` URI once and store only
-    /// the raw binary bytes (dropping the base64 text from memory).
     pub fn from_data_uri(uri: &str) -> Result<Self> {
         let (mime, bytes) = crate::limits::decode_image_data_uri(uri)?;
         Ok(Self::from_inner(
@@ -138,8 +124,6 @@ impl PictureData {
         self.inner.validated.load(Ordering::Acquire)
     }
 
-    /// Encode the canonical `data:<mime>;base64,...` URI on demand without
-    /// permanently retaining the base64 text in memory.
     pub fn data_uri(&self) -> Arc<str> {
         Arc::from(crate::limits::image_data_uri(
             &self.inner.mime,
@@ -147,8 +131,6 @@ impl PictureData {
         ))
     }
 
-    /// Compute the exact same content `Uuid` as `inline_image_id(&self.data_uri())`
-    /// without allocating the base64 string.
     pub fn content_id(&self) -> Uuid {
         inline_image_id_from_parts(&self.inner.mime, &self.inner.bytes)
     }
@@ -199,7 +181,6 @@ pub(crate) fn inline_image_id_from_parts(mime: &str, raw_bytes: &[u8]) -> Uuid {
     hasher.update(b"data:");
     hasher.update(mime.as_bytes());
     hasher.update(b";base64,");
-    // Chunk size MUST be a multiple of 3 bytes so intermediate chunks emit no '=' padding.
     const RAW_CHUNK: usize = 3072;
     let mut encoded = [0u8; 4096];
     for chunk in raw_bytes.chunks(RAW_CHUNK) {
@@ -246,8 +227,15 @@ impl Project {
         let (width, height) = if mime == "image/svg+xml" {
             let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
                 .map_err(|_| crate::Error("Cannot read SVG dimensions.".into()))?;
-            let size = tree.size().to_int_size();
-            (size.width(), size.height())
+            if let Some(dims) = svg_intrinsic_dimensions(bytes) {
+                dims
+            } else {
+                let size = tree.size();
+                (
+                    size.width().ceil().max(1.) as u32,
+                    size.height().ceil().max(1.) as u32,
+                )
+            }
         } else if mime == "image/gif" {
             ensure(bytes.len() >= 10, "Cannot read GIF dimensions.")?;
             (
@@ -346,8 +334,6 @@ impl Project {
 
     pub(crate) fn referenced_picture_ids(&self) -> BTreeSet<Uuid> {
         let mut ids = referenced_ids(&self.pages, &self.reference);
-        // Local-looking URLs authored by users may refer to other build or
-        // import assets. Only claim IDs that this project actually owns.
         for code in self.pages.iter()
             .flat_map(|page| &page.sizes)
             .filter_map(|layout| layout.code())
@@ -363,7 +349,10 @@ impl Project {
 
     pub(crate) fn prune_unreferenced_pictures(&mut self) {
         let used = self.referenced_picture_ids();
-        self.pictures.retain(|id, _| used.contains(id));
+        self.staged_picture_ids
+            .retain(|id| self.pictures.contains_key(id) && !used.contains(id));
+        self.pictures
+            .retain(|id, _| used.contains(id) || self.staged_picture_ids.contains(id));
         if let Some(identity) = self.imported_identity.as_mut() {
             identity.assets.retain(|asset| used.contains(&asset.id));
             identity.photos.retain(|photo| used.contains(&photo.id));
@@ -373,15 +362,24 @@ impl Project {
     pub fn prune_picture_store(&mut self) -> Result<()> {
         let mut pictures = self.pictures.clone();
         let used = self.referenced_picture_ids();
-        pictures.retain(|id, _| used.contains(id));
+        let mut staged = self.staged_picture_ids.clone();
+        staged.retain(|id| pictures.contains_key(id) && !used.contains(id));
+        pictures.retain(|id, _| used.contains(id) || staged.contains(id));
         validate_pictures(&pictures)?;
         self.pictures = pictures;
+        self.staged_picture_ids = staged;
         Ok(())
     }
 
     pub(crate) fn validate_picture_store(&self) -> Result<()> {
         for picture in self.pictures.values() {
             picture.validate()?;
+        }
+        for id in &self.staged_picture_ids {
+            ensure(
+                self.pictures.contains_key(id),
+                "A staged asset refers to a picture that is not stored.",
+            )?;
         }
         let referenced = self.referenced_picture_ids();
         for id in referenced {
@@ -426,9 +424,7 @@ fn referenced_ids(
     ids
 }
 
-/// Identify the reserved relative paths that export itself emits; they carry
-/// the project picture ID, not an external filesystem or network location.
-pub(crate) fn collect_document_picture_ids(source: &str, ids: &mut BTreeSet<Uuid>) {
+pub fn collect_document_picture_ids(source: &str, ids: &mut BTreeSet<Uuid>) {
     use crate::export::PROJECT_PICTURE_PATH_PREFIX;
     fn delimiter(byte: u8) -> bool {
         byte.is_ascii_whitespace()
@@ -516,6 +512,101 @@ impl Project {
     }
 }
 
+fn parse_svg_length_px(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|c: char| !matches!(c, '0'..='9' | '.' | '+' | '-' | 'e' | 'E'))
+        .unwrap_or(trimmed.len());
+    let number: f64 = trimmed[..split].parse().ok()?;
+    if !number.is_finite() || number <= 0.0 {
+        return None;
+    }
+    let unit = trimmed[split..].trim();
+    let scale = match unit.to_ascii_lowercase().as_str() {
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        _ => return None,
+    };
+    let px = number * scale;
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let mut parts = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty());
+    let min_x: f64 = parts.next()?.parse().ok()?;
+    let min_y: f64 = parts.next()?.parse().ok()?;
+    let width: f64 = parts.next()?.parse().ok()?;
+    let height: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !min_x.is_finite()
+        || !min_y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn svg_intrinsic_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let source = std::str::from_utf8(bytes).ok()?;
+    let mut reader = quick_xml::Reader::from_str(source);
+    loop {
+        match reader.read_event().ok()? {
+            quick_xml::events::Event::Start(element) | quick_xml::events::Event::Empty(element) => {
+                let tag = element.name();
+                let local = tag.as_ref().rsplit(':').next().unwrap_or(tag.as_ref());
+                if !local.eq_ignore_ascii_case("svg") {
+                    return None;
+                }
+                let mut width = None;
+                let mut height = None;
+                let mut view_box = None;
+                for attr in element.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    let val = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()?;
+                    if key.eq_ignore_ascii_case("width") {
+                        width = parse_svg_length_px(&val);
+                    } else if key.eq_ignore_ascii_case("height") {
+                        height = parse_svg_length_px(&val);
+                    } else if key.eq_ignore_ascii_case("viewbox") {
+                        view_box = parse_svg_viewbox(&val);
+                    }
+                }
+                let (w, h) = match (width, height, view_box) {
+                    (Some(w), Some(h), _) => (w, h),
+                    (Some(w), None, Some((vb_w, vb_h))) => (w, w * (vb_h / vb_w)),
+                    (None, Some(h), Some((vb_w, vb_h))) => (h * (vb_w / vb_h), h),
+                    (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+                    _ => return None,
+                };
+                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                    return None;
+                }
+                let w = w.ceil().clamp(1.0, u32::MAX as f64) as u32;
+                let h = h.ceil().clamp(1.0, u32::MAX as f64) as u32;
+                return Some((w, h));
+            }
+            quick_xml::events::Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn store_picture_uri(uri: &str) -> Result<Uuid> {
     ensure(
         crate::limits::decode_image_data_uri(uri).is_ok(),
@@ -583,8 +674,6 @@ mod tests {
 
     #[test]
     fn picture_data_content_id_matches_uri_across_chunk_boundaries_and_round_trips_json() {
-        // Test sizes smaller than, equal to, and larger than the 3072-byte streaming chunk
-        // with every mod-3 remainder (0, 1, 2) to verify base64 padding and SHA-256 parity.
         for payload_len in [14usize, 15, 16, 3071, 3072, 3073, 6200] {
             let mut gif = b"GIF89a\x01\x00\x01\x00".to_vec();
             gif.resize(payload_len - 1, (payload_len % 251) as u8);
@@ -632,11 +721,43 @@ mod tests {
         assert!(raw_valid.is_validated());
         assert!(raw_valid.validate().is_ok());
 
-        // Invalid raw parts must stay unvalidated and keep failing on repeated checks.
         let raw_invalid = PictureData::from_raw_parts("image/png", Vec::new());
         assert!(!raw_invalid.is_validated());
         assert!(raw_invalid.validate().is_err());
         assert!(!raw_invalid.is_validated());
         assert!(raw_invalid.validate().is_err());
+    }
+
+    #[test]
+    fn des356_svg_percentage_and_partial_dimensions_use_viewbox_aspect_ratio() {
+        let pct_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 360 60"><rect width="360" height="60" fill="#111"/></svg>"##;
+        assert_eq!(
+            Project::picture_dimensions_from_bytes("image/svg+xml", pct_svg).unwrap(),
+            (360, 60)
+        );
+
+        let viewbox_only = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0, 0, 240, 48"><rect width="240" height="48" fill="#111"/></svg>"##;
+        assert_eq!(
+            Project::picture_dimensions_from_bytes("image/svg+xml", viewbox_only).unwrap(),
+            (240, 48)
+        );
+
+        let width_only = br##"<svg xmlns="http://www.w3.org/2000/svg" width="180px" height="100%" viewBox="0 0 360 60"><rect width="360" height="60" fill="#111"/></svg>"##;
+        assert_eq!(
+            Project::picture_dimensions_from_bytes("image/svg+xml", width_only).unwrap(),
+            (180, 30)
+        );
+
+        let height_only = br##"<svg xmlns="http://www.w3.org/2000/svg" height="30" viewBox="0 0 360 60"><rect width="360" height="60" fill="#111"/></svg>"##;
+        assert_eq!(
+            Project::picture_dimensions_from_bytes("image/svg+xml", height_only).unwrap(),
+            (180, 30)
+        );
+
+        let pt_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="180pt" height="30pt" viewBox="0 0 180 30"><rect width="180" height="30" fill="#111"/></svg>"##;
+        assert_eq!(
+            Project::picture_dimensions_from_bytes("image/svg+xml", pt_svg).unwrap(),
+            (240, 40)
+        );
     }
 }

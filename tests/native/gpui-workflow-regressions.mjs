@@ -1,4 +1,3 @@
-// Real editor gestures and read-only verification of the saved project heads.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -60,8 +59,6 @@ export async function verifyWorkflows({folder, path, project, input, shot, key, 
   let paintRegion;
   const artwork=async()=> (await pixelBounds([color],paintRegion??{}))[0];
   const p=await wait(artwork,'The live canvas should paint the authored button');
-  // Exclude the selection toolbar's same-colour fill swatch. Both initial
-  // artwork and the intended down/right Cut→Paste stay below this line.
   paintRegion={left:p.x-15,top:p.y-10,right:p.x+p.width+180,bottom:p.y+p.height+75};
   if (process.env.GPUI_TEST_BOUNDARY_DELETE_ONLY==='1') {
     const sidebar={left:x+width-260,top:y+Math.round(height*.64),right:x+width-3,bottom:y+height-30};
@@ -119,8 +116,6 @@ export async function verifyWorkflows({folder, path, project, input, shot, key, 
   await key('s',['Control']);
   const pasted=await wait(async()=>{
     const main=(await saved()).heads.Main;
-    // The historical head already contains this text. Wait for the
-    // completed movement's stylesheet before inspecting persisted data.
     return main[htmlKey]?.includes('Ship it') && main[cssKey] !== startingCss && main;
   },'Save must persist the moved button and keep its authored child');
   const boundary=Object.entries(pasted).find(([key])=>key.startsWith('boundary/'))?.[1];
@@ -249,8 +244,6 @@ export async function verifyWorkflows({folder, path, project, input, shot, key, 
   const siblings=JSON.parse(beforeDelete[pagePart]).sizes.filter(size=>size.id!==desktop.id);
   assert.equal(siblings.length,2,'The Desktop fixture must have both Tablet and Phone siblings');
 
-  // Select the artboard row, not the focused Code field. This deliberately
-  // uses the keyboard route, which used to delete the complete page.
   await tap(desktopRow);
   await sleep(240);
   await key('Delete');

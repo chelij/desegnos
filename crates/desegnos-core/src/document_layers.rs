@@ -1,5 +1,3 @@
-//! One-way layer data for editor tools. CSS geometry comes from browser quads;
-//! the fallback rect here is deliberately empty, not a mutable layout model.
 use crate::{Element, ElementKind, ElementLayout, LayerIndex, Page, PageSize, Project, Rect};
 use uuid::Uuid;
 
@@ -10,10 +8,12 @@ pub fn editor_layout_elements(project: &Project, page: &Page, size: Uuid) -> Vec
     };
     let Ok(index) = code.layer_index() else { return vec![] };
     let components = crate::DocumentComponentIndex::from_code(project, code).ok();
-    let base_fills=crate::CascadeLens::document_base_fills(code,f64::from(layout.width));
+    let width = f64::from(layout.width);
+    let base_fills = crate::CascadeLens::document_base_fills(code, width);
+    let lens = crate::CascadeLens::for_project(project, code, width);
     let mut projected: Vec<_> = index.roots().iter().copied()
         .filter(|&id| index.editor_parent(id).is_none())
-        .filter_map(|id| read_layer(project, layout, code, &index, id, &base_fills)).collect();
+        .filter_map(|id| read_layer(project, layout, code, &index, id, &base_fills, &lens)).collect();
     fn attach_bindings(nodes: &mut [Element], components: &crate::DocumentComponentIndex) {
         for node in nodes {
             if let Some(instance) = components.instance(node.id) {
@@ -28,8 +28,6 @@ pub fn editor_layout_elements(project: &Project, page: &Page, size: Uuid) -> Vec
     projected
 }
 
-/// Feed a read-only layout consumer without teaching it which old files
-/// still hold a compatibility tree. Document projections are ephemeral.
 pub fn with_editor_layout_elements<R>(
     project: &Project, page: &Page, size: Uuid, read: impl FnOnce(&[Element]) -> R,
 ) -> R {
@@ -54,17 +52,52 @@ fn insert_recovered_children(
     }
 }
 
-/// Read a single document layer as an ephemeral inspector view. Its rect
-/// is deliberately absent until the caller supplies browser geometry.
 pub(crate) fn parse_transform_rotation_deg(raw: &str) -> Option<f64> {
     let lower = raw.to_ascii_lowercase();
-    if let Some(idx) = lower.find("rotate(")
-        && let Some(end) = raw[idx + "rotate(".len()..].find(')')
-        && let Some(deg) = crate::authored_geometry::parse_css_angle_deg(
-            &raw[idx + "rotate(".len()..idx + "rotate(".len() + end],
-        )
-    {
-        return Some(deg);
+    let mut sum = 0.0_f64;
+    let mut found_rot = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b'(' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let fn_name = lower[name_start..i].trim();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        let arg_start = i + 1;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let arg = raw[arg_start..i - 1].trim();
+        if matches!(fn_name, "rotate" | "rotatez")
+            && let Some(deg) = crate::authored_geometry::parse_css_angle_deg(arg)
+        {
+            sum += deg;
+            found_rot = true;
+        }
+    }
+    if found_rot {
+        return Some(sum);
     }
     if let Some(idx) = lower.find("matrix(")
         && let Some(end) = raw[idx + "matrix(".len()..].find(')')
@@ -114,8 +147,10 @@ pub(crate) fn editor_document_layer(project: &Project, layout: &PageSize, id: Uu
     let code = layout.document_source()
         .ok_or_else(|| crate::Error("This layout has no document.".into()))?;
     let index = code.layer_index()?;
-    let base_fills=crate::CascadeLens::document_base_fills(code,f64::from(layout.width));
-    read_layer(project, layout, code, &index, id, &base_fills)
+    let width = f64::from(layout.width);
+    let base_fills = crate::CascadeLens::document_base_fills(code, width);
+    let lens = crate::CascadeLens::for_project(project, code, width);
+    read_layer(project, layout, code, &index, id, &base_fills, &lens)
         .or_else(|| code.dormant_layers().values().find_map(|source| read_dormant_layer(project, layout, source, id)))
         .ok_or_else(|| crate::Error("This layer no longer exists in the selected layout.".into()))
 }
@@ -127,15 +162,18 @@ fn read_dormant_layer(
         html: source.html.clone(), css: source.css.clone(), js: String::new(),
     });
     let index = fragment.layer_index().ok()?;
-    let base_fills=crate::CascadeLens::document_base_fills(&fragment,f64::from(layout.width));
-    let mut layer = read_layer(project, layout, &fragment, &index, id, &base_fills)?;
+    let width = f64::from(layout.width);
+    let base_fills = crate::CascadeLens::document_base_fills(&fragment, width);
+    let lens = crate::CascadeLens::for_project(project, &fragment, width);
+    let mut layer = read_layer(project, layout, &fragment, &index, id, &base_fills, &lens)?;
     layer.visible = false;
     Some(layer)
 }
 
 fn read_layer(
     project: &Project, layout: &PageSize, code: &crate::SharedPageCode, index: &LayerIndex, id: Uuid,
-    base_fills:&std::collections::BTreeMap<Uuid,crate::document_fills::BaseFillProjection>,
+    base_fills: &std::collections::BTreeMap<Uuid, crate::document_fills::BaseFillProjection>,
+    lens: &crate::CascadeLens<'_>,
 ) -> Option<Element> {
     let layer = index.get(id)?;
     let kind = match (layer.editor_kind.as_deref(), layer.tag.as_str()) {
@@ -161,14 +199,13 @@ fn read_layer(
         },
         (Some("group"), _) if !layer.mask_frame && layer.children.is_empty() && index.logical_members(id).is_none()
             && !code.dormant_layers().values().any(|dormant| dormant.parent == Some(id)) => {
-            // The surviving authored anchor of an ungrouped flat Group is
-            // an ordinary layer. Do not rewrite DOM just for its editor icon.
             ElementKind::Box
         }
         (Some("group" | "stack" | "grid"), _) => ElementKind::Group,
         (Some("text"), _) => ElementKind::Text,
         (_, _) if !layer.children.is_empty() => ElementKind::Box,
         (_, "img") => ElementKind::Image,
+        (_, "picture") if layer.image_source.is_some() => ElementKind::Image,
         (_, "a") => ElementKind::Link,
         (_, "button") => ElementKind::Button,
         (_, "input") => match layer.input_type.as_deref() {
@@ -193,7 +230,11 @@ fn read_layer(
     element.url = layer.embed_page.and_then(|id| project.page(id).ok()).map(|page| page.path.clone())
         .or_else(|| layer.url.clone());
     element.meta.alt_text = layer.alt_text.clone();
-    element.meta.document_icon=layer.ui_icon;
+    element.meta.document_icon = layer.ui_icon
+        || (layer.tag == "svg"
+            && layer.children.is_empty()
+            && !layer.compound_vector
+            && !matches!(element.kind, ElementKind::Path { .. } | ElementKind::Line));
     element.meta.document_compound=layer.compound_vector;
     element.meta.document_parametric=layer.parametric_shape.as_deref().and_then(|value|serde_json::from_str(value).ok());
     element.meta.link_new_tab = layer.link_new_tab;
@@ -205,22 +246,27 @@ fn read_layer(
     }
     element.locked = layer.editor_locked == Some(true);
     element.visible = !layer.html_hidden;
+    element.meta.aspect_ratio_locked = layer.aspect_ratio_locked;
+    if layer.virtual_group {
+        element.children = index.logical_members(id).unwrap_or(&layer.children).iter().copied()
+            .filter(|&child| index.editor_parent(child) == Some(id))
+            .filter_map(|child| read_layer(project, layout, code, index, child, base_fills, lens)).collect();
+        return Some(element);
+    }
     element.image = layer.image_source.as_deref().and_then(|src| {
         let filename = src.split(['?', '#']).next()?.rsplit('/').next()?;
         let (stem, _) = filename.rsplit_once('.')?;
         Uuid::parse_str(stem).ok().filter(|&picture| project.has_picture(picture))
     });
     let width = f64::from(layout.width);
-    let rotate_prop = crate::resolve_element_css_property_from_shared_code_for_width(
-        code, id, "rotate", width,
-    )
-    .and_then(|raw| crate::authored_geometry::parse_css_angle_deg(&raw))
-    .unwrap_or(0.);
-    let transform_rot = crate::resolve_element_css_property_from_shared_code_for_width(
-        code, id, "transform", width,
-    )
-    .and_then(|raw| parse_transform_rotation_deg(&raw))
-    .unwrap_or(0.);
+    let rotate_prop = lens
+        .get(id, crate::CascadeState::Default, "rotate")
+        .and_then(|d| crate::authored_geometry::parse_css_angle_deg(&d.resolved_value))
+        .unwrap_or(0.);
+    let transform_rot = lens
+        .get(id, crate::CascadeState::Default, "transform")
+        .and_then(|d| parse_transform_rotation_deg(&d.resolved_value))
+        .unwrap_or(0.);
     element.rotation = if (rotate_prop + transform_rot).is_finite() {
         rotate_prop + transform_rot
     } else {
@@ -229,15 +275,28 @@ fn read_layer(
     element.style = crate::resolve_element_style_from_shared_code_for_width(
         code, id, &element.style, width,
     );
-    if layer.stroke_box_align && let Some(base)=crate::document_box_stroke_base(code,id){
-        let underlying=crate::resolve_element_style_from_shared_code_for_width(&base,id,&element.style,width);
-        element.style.stroke=underlying.stroke;
-        element.style.references.stroke=underlying.references.stroke;
+    let stroke_base = layer
+        .stroke_box_align
+        .then(|| crate::document_box_stroke_base(code, id))
+        .flatten();
+    if let Some(ref base) = stroke_base {
+        let underlying = crate::resolve_element_style_from_shared_code_for_width(
+            base,
+            id,
+            &element.style,
+            width,
+        );
+        element.style.stroke = underlying.stroke;
+        element.style.references.stroke = underlying.references.stroke;
+        let base_lens = crate::CascadeLens::from_shared(base, width);
+        let sides = crate::resolve_border_sides_from_cascade(&base_lens, id);
+        element.meta.border_line_style = crate::classify_border_line_style(&sides);
+    } else {
+        let sides = crate::resolve_border_sides_from_cascade(lens, id);
+        element.meta.border_line_style = crate::classify_border_line_style(&sides);
     }
-    // The command's before/after diff and the inspector must see the same
-    // base Fill. An overlay is not an editable base gradient.
     if let Some(projection)=base_fills.get(&id){projection.apply(&mut element.style);}
-    if layer.ui_icon {
+    if element.meta.document_icon {
         let contexts=code.cached_vector_paint_contexts(width);
         if let Some(context)=contexts.get(&id){
             for (key,paint,pin) in [("fill",&mut element.style.fill,&mut element.style.references.fill),
@@ -250,6 +309,20 @@ fn read_layer(
             }
             element.style.stroke.width=context.bindings.get("stroke-width").and_then(|value|value.resolved.trim().trim_end_matches("px").parse::<f64>().ok())
                 .filter(|n|n.is_finite()&&*n>=0.).unwrap_or(0.);
+        }
+        if let Some((uniform_fill, uniform_stroke)) = crate::document_vector::document_icon_uniform_paint(code, id) {
+            if element.style.fill.is_none() && let Some(fill) = uniform_fill {
+                element.style.references.fill = crate::authored_geometry::parse_colour_var(&fill);
+                element.style.fill = crate::authored_geometry::parse_css_color(&fill)
+                    .flatten()
+                    .or(Some(fill));
+            }
+            if element.style.stroke.color.is_none() && let Some(stroke) = uniform_stroke {
+                element.style.references.stroke = crate::authored_geometry::parse_colour_var(&stroke);
+                element.style.stroke.color = crate::authored_geometry::parse_css_color(&stroke)
+                    .flatten()
+                    .or(Some(stroke));
+            }
         }
     }else if matches!(element.kind, ElementKind::Path { .. } | ElementKind::Line)
         && let Ok(Some(paint)) = crate::document_pen_paint(code, id)
@@ -280,8 +353,6 @@ fn read_layer(
                 .or_else(||element.style.references.stroke.and_then(|id|project.styles.colours.iter().find(|c|c.id==id).map(|c|c.value.clone())));
         }
         if let Some((_,computed))=binding("stroke-width",paint.stroke_width.as_deref()){
-            // Values outside our numeric field's supported domain remain
-            // authored read-only; never reuse a generic model fallback.
             element.style.stroke.width=computed.trim().trim_end_matches("px").parse::<f64>().ok().filter(|n|n.is_finite()).unwrap_or(0.).max(0.);
         }
         let style=context.and_then(|c|c.bindings.get("stroke-dasharray")).map(|dash|{
@@ -318,15 +389,13 @@ fn read_layer(
     }
     element.children = index.logical_members(id).unwrap_or(&layer.children).iter().copied()
         .filter(|&child| index.editor_parent(child) == Some(id))
-        .filter_map(|child| read_layer(project, layout, code, index, child, base_fills)).collect();
+        .filter_map(|child| read_layer(project, layout, code, index, child, base_fills, lens)).collect();
     if !code.dormant_layers().is_empty() {
         insert_recovered_children(project, layout, code, Some(id), &mut element.children);
     }
     Some(element)
 }
 
-/// Select artwork in a *copy* of a source-only layout. Keep actual ancestors
-/// for the cascade and remove paint outside the selected DOM subtrees.
 pub(crate) fn detach_boundary_artwork(
     code: &mut crate::PageCode, selected: &std::collections::BTreeSet<Uuid>,
 ) -> crate::Result<()> {

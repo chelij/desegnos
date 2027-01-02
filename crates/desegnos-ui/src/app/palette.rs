@@ -119,8 +119,6 @@ impl AppView {
                 let action = binding["action"].as_str()?.to_owned();
                 Some(PaletteCommand {
                     id: format!("action:{action}"),
-                    // Opening the Palette from an editor captures its local
-                    // history owner. Don't advertise a different project step.
                     label: if !self.history_trigger_local
                         && matches!(action.as_str(), "undo" | "redo")
                     {
@@ -143,6 +141,7 @@ impl AppView {
             (SettingsSection::Appearance, "Appearance settings"),
             (SettingsSection::Ai, "AI settings"),
             (SettingsSection::WebSearch, "Web Search settings"),
+            (SettingsSection::Mcp, "MCP settings"),
         ] {
             commands.push(PaletteCommand {
                 id: format!("settings:{}", section.slug()),
@@ -409,7 +408,12 @@ impl AppView {
             .border_color(t.border)
             .bg(t.surface_raised)
             .shadow(t.shadow_2())
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex_none()
@@ -446,6 +450,8 @@ impl AppView {
         div()
             .absolute()
             .inset_0()
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .key_context("Palette")
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|view, _: &PaletteFirst, _, cx| view.palette_edge(true, cx)))
@@ -456,6 +462,8 @@ impl AppView {
             .pt(px((TOP + crate::theme::SPACE_3 as f64) as f32))
             .px(px(crate::theme::SPACE_4))
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, window, cx| {
                 if s.input_router.overlays.close_palette() {
                     s.restore_history_trigger_focus(window);

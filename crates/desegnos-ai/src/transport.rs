@@ -23,8 +23,6 @@ pub(crate) fn route_suffix(base: &str, suffix: &str) -> String {
     if base.ends_with(suffix) { base.to_owned() } else { format!("{base}{suffix}") }
 }
 
-/// Shared HTTP transport. The wire adapters own request and event schemas, not
-/// connection pools, provider authentication, retries or HTTP error handling.
 pub(crate) struct LlmTransport;
 
 impl LlmTransport {
@@ -77,8 +75,6 @@ impl LlmTransport {
         crate::retry::send(request, cancellation, policy, progress).await
     }
 
-    /// Older compatible providers reject the stream usage option. Retry only
-    /// an explicit unsupported-field rejection, within the original deadline.
     pub(crate) async fn send_compatible(
         make_request: impl Fn(Vec<u8>) -> Result<reqwest::RequestBuilder>,
         mut body: Vec<u8>,
@@ -226,8 +222,6 @@ pub(crate) fn reasoning_effort_for_turn<'a>(
     }
 }
 
-/// Normalize complete OpenAI-compatible counters. Explicit zero is usage;
-/// absent usage is not, and failed parsing must not silently become free.
 pub(crate) fn chat_usage(value: &Value) -> Result<Option<TokenUsage>> {
     let Some(usage) = value
         .get("usage")
@@ -250,13 +244,10 @@ pub(crate) fn chat_usage(value: &Value) -> Result<Option<TokenUsage>> {
             .ok_or_else(error)?,
         None => counted_tokens,
     };
-    // Some reasoning providers include thinking tokens only in the total.
     let output_tokens = total_tokens - input_tokens;
     Ok(Some(TokenUsage { input_tokens, output_tokens, total_tokens }))
 }
 
-/// Anthropic reports input/cached input at message start and cumulative
-/// output at message delta. Keep the fields independently across events.
 #[derive(Default)]
 pub(crate) struct AnthropicUsage {
     counts: [Option<u64>; 4],
@@ -293,9 +284,6 @@ pub fn format_usd(amount: f64) -> String {
     }
 }
 
-/// Per-request spending ledger for multi-turn tools, including verification.
-/// Retry admission for separately estimated generation calls uses the same cost
-/// function but reserves that new call's estimate before it is dispatched.
 pub struct LlmSpend<'a> {
     settings: std::borrow::Cow<'a, ProviderSettings>,
     usage: TokenUsage,
@@ -358,8 +346,6 @@ impl<'a> LlmSpend<'a> {
             return None;
         }
         let limit_label = format_usd(limit);
-        // Arithmetic on decimal rates can round an exact limit a few ulps below
-        // its configured value. A relative tolerance doesn't charge a free turn.
         if self.actual_usd >= limit || limit - self.actual_usd <= limit * 8.0 * f64::EPSILON {
             return Some(format!(
                 "Stopped before {next} because estimated spend (${:.4}) reached the {limit_label} spending limit.",

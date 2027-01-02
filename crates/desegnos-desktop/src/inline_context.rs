@@ -11,8 +11,6 @@ const OVERSIZE_NOTE: &str = concat!(
     "Use read_code for omitted HTML, CSS or JavaScript."
 );
 
-// Size as JSON string content (without its two enclosing quotes). Source
-// often contains quotes, backslashes and newlines, so raw length is not enough.
 fn escaped_bytes(s: &str) -> usize {
     s.bytes()
         .map(|b| match b {
@@ -173,7 +171,6 @@ pub(super) fn initial_code_context(
             if focused.append(label, &rule, MAX_SOURCE_BYTES) {
                 first_rule = false;
             }
-            // Leave room for short rules even if a long rule did not fit.
             MAX_SOURCE_BYTES - focused.bytes > 32
         },
     );
@@ -255,7 +252,6 @@ mod tests {
                  .deck > .card:hover::before {{ content: 'ok'; }}\n\
                  @media (max-width: 800px) {{ #hero > span {{ display: block }} .cardish {{ color: UNRELATED_MEDIA }} }}"
             ),
-            // The unescaped page fits, but escaped content exceeds the 16 KiB budget.
             js: "\\".repeat(11_000),
         }).into()));
         let context = initial_code_context(&project, id, None, &[target], &[]).unwrap();

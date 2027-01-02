@@ -25,6 +25,69 @@ impl WorkspaceReplyScope {
     }
 }
 
+fn edit_command_code_scope(cmd: &Value) -> Option<(Uuid, Uuid)> {
+    let parse_uuid = |obj: &Value, snake: &str, camel: &str| -> Option<Uuid> {
+        obj[snake]
+            .as_str()
+            .or_else(|| obj[camel].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+    };
+    let cmd_type = cmd["type"].as_str().unwrap_or_default();
+    if matches!(
+        cmd_type,
+        "remove_page_size"
+            | "duplicate_page_size"
+            | "adapt_layout"
+            | "adapt_boundary_to_output"
+            | "delete_page"
+            | "project_find_replace"
+    ) {
+        return None;
+    }
+    let page_id = parse_uuid(cmd, "page_id", "pageId")?;
+    if let Some(size_id) = parse_uuid(cmd, "size_id", "sizeId") {
+        return Some((page_id, size_id));
+    }
+    if let Some(patches) = cmd["patches"].as_array()
+        && !patches.is_empty()
+    {
+        let mut unified: Option<Uuid> = None;
+        for patch in patches {
+            let sid = parse_uuid(patch, "size_id", "sizeId")?;
+            if let Some(prev) = unified {
+                if prev != sid {
+                    return None;
+                }
+            } else {
+                unified = Some(sid);
+            }
+        }
+        if let Some(size_id) = unified {
+            return Some((page_id, size_id));
+        }
+    }
+    if let Some(moves) = cmd["moves"].as_array()
+        && !moves.is_empty()
+        && cmd_type == "move_elements"
+    {
+        let mut unified: Option<Uuid> = None;
+        for mv in moves {
+            let sid = parse_uuid(mv, "size_id", "sizeId")?;
+            if let Some(prev) = unified {
+                if prev != sid {
+                    return None;
+                }
+            } else {
+                unified = Some(sid);
+            }
+        }
+        if let Some(size_id) = unified {
+            return Some((page_id, size_id));
+        }
+    }
+    None
+}
+
 impl AppView {
     pub(super) fn refresh_version_history(&mut self, cx: &mut Context<Self>) {
         let project = json!(self.session.project().id);
@@ -49,6 +112,11 @@ impl AppView {
         }
     }
 
+    pub(super) fn command_in_flight(&self, command: &str) -> bool {
+        self.pending.iter().any(|p| p.command == command)
+            || self.native_queue.iter().any(|(queued, _, _)| queued == command)
+    }
+
     pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
         if self.inline_rich_expected.is_some()&&self.cef_inline_editing()&&matches!(command,
             "save_project_checked"|"save_untitled_project"|"save_project_copy"|"switch_project"|"__close_project"|"close_project"|
@@ -56,6 +124,24 @@ impl AppView {
             self.inline_deferred_native=Some((command.into(),args,self.session.project().id));
             self.commit_inline_text(cx);
             return;
+        }
+        if matches!(
+            command,
+            "prepare_website_import_url"
+                | "pick_website_import_source"
+                | "prepare_identity_selection"
+                | "analyze_identity"
+                | "import_context"
+                | "test_ai_access"
+        ) && self.command_in_flight(command)
+        {
+            return;
+        }
+        if command == "switch_project" {
+            self.paint_format = false;
+            self.inline_deferred_mode = None;
+            self.deferred_mode_after_edit = None;
+            self.input_router.overlays.clear();
         }
         if matches!(command, "open_project" | "open_recent_project") {
             self.pending_recovery = None;
@@ -129,7 +215,7 @@ impl AppView {
                 | "resolve_save_conflict"
         )
     }
-    fn ordered(command: &str) -> bool {
+    pub(super) fn ordered(command: &str) -> bool {
         matches!(
             command,
             "__page"
@@ -160,7 +246,9 @@ impl AppView {
                 | "import_website_pages"
                 | "prepare_export"
                 | "start_inline_edit"
+                | "reply_to_request_history_entry"
                 | "apply_inline_variation"
+                | "apply_inline_proposed_code"
                 | "pin_inline_variation"
                 | "keep_pointer_code"
                 | "compact_history"
@@ -287,8 +375,6 @@ impl AppView {
                 && args["_discardCodeDrafts"] != true
                 && self.code.has_recoverable_drafts(self.session.project().id)
             {
-                // The picker changes its visual value optimistically. Recreate it from
-                // authoritative history so Cancel leaves the current alternative shown.
                 self.fields.reset("history-branch");
                 self.modal = Some(Modal::DiscardCodeDrafts {
                     project: self.session.project().id,
@@ -315,10 +401,47 @@ impl AppView {
                 command = "close_project".into();
                 args["discard"] = json!(false);
             }
-            if matches!(command.as_str(), "save_project_checked" | "save_untitled_project")
-                && args["_codeAlreadyApplied"] != true
+            if matches!(
+                command.as_str(),
+                "save_project_checked"
+                    | "save_untitled_project"
+                    | "save_project_copy"
+                    | "prepare_export"
+                    | "reply_to_request_history_entry"
+            ) && args["_codeAlreadyApplied"] != true
             {
                 let id = self.session.project().id;
+                if self.code.has_conflict_for(id, None) {
+                    let msg = match command.as_str() {
+                        "reply_to_request_history_entry" => {
+                            self.cache.remove("reply-failed-saved-view");
+                            self.cache.insert(
+                                "reply_to_request_history_entry-error".into(),
+                                json!("Resolve the Code conflict before sending this reply."),
+                            );
+                            None
+                        }
+                        "prepare_export" if args["preview"] != true => {
+                            self.cache.insert(
+                                "export-error".into(),
+                                json!("Resolve the Code conflict before exporting."),
+                            );
+                            None
+                        }
+                        "prepare_export" => {
+                            self.preview_page = None;
+                            Some("Resolve the Code conflict before opening Preview.")
+                        }
+                        _ => Some("Resolve the Code conflict before saving."),
+                    };
+                    if let Some(text) = msg {
+                        self.error = Some(text.into());
+                    }
+                    self.cache.remove("close-after-save");
+                    self.cache.remove("quit-save-queue");
+                    cx.notify();
+                    continue;
+                }
                 let layouts = self.code.drafts_to_apply(id, None, cx);
                 if !layouts.is_empty() {
                     args["_codeAlreadyApplied"] = json!(true);
@@ -356,6 +479,56 @@ impl AppView {
                 command = "edit_project".into();
                 args = json!({"command":edit});
             }
+            if command == "edit_project"
+                && !matches!(
+                    args["command"]["type"].as_str(),
+                    Some("apply_code_drafts" | "publish_code_drafts")
+                )
+                && args["_codeAlreadyApplied"] != true
+            {
+                let id = self.session.project().id;
+                let code_scope = edit_command_code_scope(&args["command"]);
+                if self.code.has_conflict_for(id, code_scope) {
+                    self.fields.inputs.clear();
+                    self.web_preview_css = None;
+                    self.set_notice(
+                        "Resolve the Code conflict in the Code drawer before editing this layout.",
+                        true,
+                        cx,
+                    );
+                    cx.notify();
+                    continue;
+                }
+                let layouts = self.code.drafts_to_apply(id, code_scope, cx);
+                if !layouts.is_empty() {
+                    let current = self.session.project();
+                    if let Err(err) = current.apply(
+                        current.revision,
+                        Command::PublishCodeDrafts {
+                            layouts: layouts.clone(),
+                        },
+                    ) {
+                        self.fields.inputs.clear();
+                        self.web_preview_css = None;
+                        self.set_notice(
+                            &format!("Fix the Code draft before editing visually: {err}"),
+                            true,
+                            cx,
+                        );
+                        cx.notify();
+                        continue;
+                    }
+                    args["_codeAlreadyApplied"] = json!(true);
+                    args = json!({
+                        "command": Command::PublishCodeDrafts { layouts },
+                        "_saveAfterCode": {"name": command, "args": args},
+                    });
+                    command = "edit_project".into();
+                    if self.width_preview.take().is_some() {
+                        self.refresh();
+                    }
+                }
+            }
             if matches!(
                 command.as_str(),
                 "edit_project"
@@ -385,26 +558,85 @@ impl AppView {
         }
     }
 
-    pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn poll_with_window(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         let mut inline_edit_notice = false;
+        let mut workspace_updated = false;
+        let mut app_settings_updated = false;
         let mut checkpoint_notice = None;
+        let mut mcp_requests = Vec::new();
         while let Ok((name, value)) = self.backend.events.try_recv() {
             if name == "shutdown-requested" {
                 cx.quit();
                 return;
             }
+            if name == "mcp-ui-request" {
+                mcp_requests.push(value);
+                continue;
+            }
             if name == "update-progress" {
                 self.cache.insert(name, value);
                 cx.notify();
-            } else if name == "inline-edit-updated"
-                && value["projectId"].as_str() == Some(&self.session.project().id.to_string())
-            {
-                inline_edit_notice = true;
+            } else if name == "inline-edit-updated" {
+                if let Some(pid) = value["projectId"].as_str() {
+                    let owner_suffix = value["owner"]
+                        .as_str()
+                        .map(|o| format!(":{o}"))
+                        .unwrap_or_default();
+                    let working_key = format!("inline-working:{pid}{owner_suffix}");
+                    if let Some(working) = value["working"].as_bool() {
+                        if working {
+                            self.cache.insert(working_key, json!(true));
+                        } else {
+                            if owner_suffix.is_empty() {
+                                let prefix = format!("inline-working:{pid}");
+                                self.cache.retain(|k, _| !k.starts_with(&prefix));
+                            } else {
+                                self.cache.remove(&working_key);
+                            }
+                            let cache_key = format!("inline-edit:{pid}{owner_suffix}");
+                            if let Some(cached) = self.cache.get_mut(&cache_key)
+                                && cached["status"] == "working"
+                            {
+                                cached["status"] = json!("finished");
+                            }
+                        }
+                    }
+                    if pid == self.session.project().id.to_string() {
+                        inline_edit_notice = true;
+                    }
+                    cx.notify();
+                }
+            } else if name == "workspace-updated" {
+                workspace_updated = true;
+                if value["enterCanvas"] == true {
+                    self.cache.insert("mcp-enter-canvas".into(), json!(true));
+                }
+            } else if name == "app-settings-updated" {
+                app_settings_updated = true;
             } else if name == "project-checkpoint-updated"
                 && value["projectId"] == json!(self.session.project().id)
             {
                 checkpoint_notice = Some(value);
             }
+        }
+        for req in mcp_requests {
+            let Some(id) = req["id"].as_u64() else {
+                continue;
+            };
+            let action = req["action"].as_str().unwrap_or_default().to_owned();
+            let args = req["args"].clone();
+            let reply = if let Some(win) = window.as_deref_mut() {
+                self.handle_mcp_ui_request(&action, args, win, cx)
+            } else {
+                Err("No active editor window is available for this UI request.".to_owned())
+            };
+            self.backend.respond_mcp_ui(id, reply);
+        }
+        if workspace_updated {
+            self.invoke("get_workspace", json!({}), cx);
+        }
+        if app_settings_updated {
+            self.invoke("get_app_settings", json!({}), cx);
         }
         let mut complete = vec![];
         let mut index = 0;
@@ -442,7 +674,6 @@ impl AppView {
             let released_selection = if self.released_selection.as_ref().is_some_and(|release| {
                 args["_selectionRelease"] == json!(release.token)
             }) {
-                // Adopt the authoritative hit regions below in this same update.
                 cx.notify();
                 self.released_selection.take()
             } else { None };
@@ -523,14 +754,28 @@ impl AppView {
                     {
                         self.request_drafts_loaded.insert(owner);
                     }
-                    if matches!(name.as_str(), "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
+                    if matches!(
+                        name.as_str(),
+                        "get_web_search_settings"
+                            | "set_web_search_settings"
+                            | "remove_web_search_key"
+                            | "check_temporary_web_search"
+                            | "pull_temporary_web_search_image"
+                            | "run_temporary_web_search_setup"
+                            | "cancel_temporary_web_search_setup"
+                    ) {
+                        if matches!(
+                            name.as_str(),
+                            "pull_temporary_web_search_image" | "run_temporary_web_search_setup"
+                        ) {
+                            self.cache.remove("web-search-temporary-active-label");
+                        }
+                        self.cache.remove("web-search-temporary-notice");
                         self.cache.insert("web-search-settings-error".into(), json!(
                             error["message"].as_str().unwrap_or("Could not update Web Search preferences.")
                         ));
                         cx.notify();
-                        continue;
-                    }
-                    if name == "record_usage" {
+                    } else if name == "record_usage" {
                         eprintln!(
                             "Could not record editor activity: {}",
                             error["message"]
@@ -539,8 +784,7 @@ impl AppView {
                                 .unwrap_or_else(|| error.to_string())
                         );
                         cx.notify();
-                        continue;
-                    }
+                    } else {
                     if name == "install_update" {
                         self.modal = None;
                         self.cache.remove("update-version");
@@ -565,15 +809,15 @@ impl AppView {
                     {
                         self.cache.insert(format!("{name}-error"), Value::String(message));
                         cx.notify();
-                        continue;
-                    }
-                    if matches!(name.as_str(), "get_request_history_entry" | "reply_to_request_history_entry") {
+                    } else if matches!(name.as_str(), "get_request_history_entry" | "reply_to_request_history_entry") {
                         if self.request_history_matches(&args) {
+                            if name == "reply_to_request_history_entry" {
+                                self.cache.remove("reply-failed-saved-view");
+                            }
                             self.cache.insert(format!("{name}-error"), json!(message));
                         }
                         cx.notify();
-                        continue;
-                    }
+                    } else {
                     let export_failure = matches!(
                         name.as_str(),
                         "prepare_export"
@@ -584,6 +828,15 @@ impl AppView {
                     ) && !(name == "prepare_export" && args["preview"] == true);
                     if matches!(name.as_str(), "save_untitled_project" | "pick_project_save_path") {
                         self.cache.insert("save-error".into(), json!(message.clone()));
+                        self.cache.remove("close-after-save");
+                        self.cache.remove("quit-save-queue");
+                    } else if matches!(name.as_str(), "save_project_checked" | "switch_project") {
+                        self.cache.remove("close-after-save");
+                        self.cache.remove("quit-save-queue");
+                        self.error = Some(message);
+                        self.error_kind = error["kind"]
+                            .as_str()
+                            .map(|kind| (self.error.clone().unwrap_or_default(), kind.to_owned()));
                     } else if matches!(name.as_str(), "open_project" | "open_recent_project")
                         && error["code"] == "pendingRecovery"
                     {
@@ -594,14 +847,24 @@ impl AppView {
                         self.recovery_confirm = false;
                         self.error = None;
                         self.error_kind = None;
+                    } else if matches!(
+                        name.as_str(),
+                        "get_mcp_settings" | "set_mcp_enabled" | "rotate_mcp_token"
+                    ) {
+                        self.cache
+                            .insert("mcp-settings-error".into(), Value::String(message.clone()));
+                        if name != "get_mcp_settings" {
+                            self.error = Some(message.clone());
+                            self.error_kind = error["kind"]
+                                .as_str()
+                                .map(|kind| (message.clone(), kind.to_owned()));
+                        }
                     } else if export_failure {
                         self.cache
                             .insert("export-error".into(), Value::String(message.clone()));
                     } else if let Some(url) = error["url"].as_str().filter(|_| matches!(
                         name.as_str(), "open_in_browser" | "open_preview_link" | "open_crash_report"
                     )) {
-                        // Show one actionable notice for a browser-open failure.
-                        // A duplicate generic error outranks it and hides Copy link.
                         let failure = OpenFailure { message: message.clone(), url: url.to_owned() };
                         if name == "open_crash_report" {
                             self.cache.remove("crash-link-copied");
@@ -620,7 +883,7 @@ impl AppView {
                         }
                     }
                     if name == "edit_project" {
-                        // A rejected edit also drops later queued edits for this gesture.
+                        self.deferred_mode_after_edit = None;
                         self.released_selection = None;
                         self.guide_edit = None;
                         self.code.clear_pending_after_apply();
@@ -631,8 +894,10 @@ impl AppView {
                                 self.cache.insert("save-error".into(), error["message"].clone());
                             }
                         }
-                        self.native_queue
-                            .retain(|(command, _, _)| command != "edit_project");
+                        self.native_queue.retain(|(command, queued_args, _)| {
+                            command != "edit_project"
+                                && !(command == "prepare_export" && queued_args["preview"] == true)
+                        });
                         if args.get("projectId").is_some()
                             || matches!(args["command"]["type"].as_str(),Some("apply_code_drafts" | "publish_code_drafts"))
                         {
@@ -656,6 +921,8 @@ impl AppView {
                             .insert("identity-unavailable".into(), json!(true));
                     }
                     cx.notify();
+                    }
+                    }
                 }
             }
             if Self::ordered(&name) {
@@ -865,14 +1132,90 @@ impl AppView {
         if name == "set_element_request_draft" {
             return;
         }
-        if matches!(name, "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
-            self.cache.remove("web-search-settings-error");
-            self.cache.remove("web-search-provider-draft");
-            self.cache.insert("web-search-settings-view".into(), value);
-            self.fields.reset_prefix("web-search-setting-");
-            if name != "get_web_search_settings" {
-                self.set_notice(if name == "remove_web_search_key" { "Saved Firecrawl key removed." } else { "Web Search preferences saved." }, false, cx);
+        if matches!(name, "get_mcp_settings" | "set_mcp_enabled" | "rotate_mcp_token") {
+            self.cache.remove("mcp-settings-error");
+            if let Some(err) = value["error"].as_str().filter(|s| !s.is_empty()) {
+                if name == "set_mcp_enabled" {
+                    self.error = Some(err.to_owned());
+                    self.error_kind = Some((err.to_owned(), "command".into()));
+                }
+            } else if name == "set_mcp_enabled"
+                && self.error.as_deref().is_some_and(|e| e.contains("MCP"))
+            {
+                self.error = None;
+                self.error_kind = None;
             }
+            self.cache.insert("mcp-settings".into(), value);
+            cx.notify();
+            return;
+        }
+        if matches!(
+            name,
+            "get_web_search_settings"
+                | "set_web_search_settings"
+                | "remove_web_search_key"
+                | "check_temporary_web_search"
+                | "pull_temporary_web_search_image"
+                | "run_temporary_web_search_setup"
+        ) {
+            self.cache.remove("web-search-settings-error");
+            if matches!(
+                name,
+                "pull_temporary_web_search_image" | "run_temporary_web_search_setup"
+            ) {
+                self.cache.remove("web-search-temporary-active-label");
+            }
+            if matches!(
+                name,
+                "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"
+            ) {
+                let keep_temp_draft = name == "get_web_search_settings"
+                    && self.pending.iter().any(|job| {
+                        matches!(
+                            job.command.as_str(),
+                            "pull_temporary_web_search_image" | "run_temporary_web_search_setup"
+                        )
+                    });
+                if !keep_temp_draft {
+                    self.cache.remove("web-search-provider-draft");
+                }
+                self.fields.reset_prefix("web-search-setting-");
+            }
+            if name == "check_temporary_web_search" {
+                self.cache.remove("web-search-temporary-notice");
+            }
+            let outcome_msg = value["temporarySetupOutcome"]["message"]
+                .as_str()
+                .map(str::to_owned);
+            self.cache.insert("web-search-settings-view".into(), value);
+            if name == "remove_web_search_key" {
+                self.set_notice("Saved Firecrawl key removed.", false, cx);
+            } else if name == "set_web_search_settings" {
+                self.set_notice("Web Search preferences saved.", false, cx);
+            } else if name == "pull_temporary_web_search_image" {
+                self.cache.remove("web-search-temporary-notice");
+                self.set_notice("SearXNG image downloaded and ready.", false, cx);
+            } else if name == "run_temporary_web_search_setup"
+                && let Some(msg) = outcome_msg
+            {
+                self.cache
+                    .insert("web-search-temporary-notice".into(), json!(msg));
+                self.set_notice(&msg, false, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if name == "cancel_temporary_web_search_setup" {
+            let notice = if self
+                .pending
+                .iter()
+                .any(|job| job.command == "run_temporary_web_search_setup")
+            {
+                "Canceling Temporary SearXNG setup…"
+            } else {
+                "SearXNG image download canceled."
+            };
+            self.set_notice(notice, false, cx);
             cx.notify();
             return;
         }
@@ -1047,6 +1390,19 @@ impl AppView {
         if value["status"] == "conflict" {
             self.modal = None;
             self.save_conflict = Some(value["conflict"].clone());
+            self.cache.remove("close-after-save");
+            self.cache.remove("quit-save-queue");
+        }
+        if matches!(
+            name,
+            "save_project_checked"
+                | "save_untitled_project"
+                | "save_project_copy"
+                | "resolve_save_conflict"
+        ) && value["status"] == "cancelled"
+        {
+            self.cache.remove("close-after-save");
+            self.cache.remove("quit-save-queue");
         }
         if value.get("catalogue").is_some() && value.get("credential").is_some() {
             self.cache.insert("ai".into(), value.clone());
@@ -1063,19 +1419,49 @@ impl AppView {
         if name == "list_generations" {
             self.cache.remove("list_generations-error");
         }
+        if name == "get_inline_edit"
+            && value.is_null()
+            && let Some(pid) = args["projectId"].as_str()
+        {
+            if let Some(owner) = self.workspace["requestOwner"].as_str() {
+                self.cache.remove(&format!("inline-edit:{pid}:{owner}"));
+                self.cache.remove(&format!("inline-working:{pid}:{owner}"));
+            }
+        }
         if matches!(
             name,
             "start_inline_edit"
                 | "get_inline_edit"
                 | "cancel_inline_edit"
                 | "apply_inline_variation"
+                | "apply_inline_proposed_code"
                 | "discard_inline_variations"
                 | "pin_inline_variation"
                 | "reply_to_request_history_entry"
         ) && !value.is_null()
         {
+            if let Some(pid) = value["projectId"].as_str() {
+                let owner_suffix = value["owner"]
+                    .as_str()
+                    .map(|o| format!(":{o}"))
+                    .unwrap_or_default();
+                self.cache
+                    .insert(format!("inline-edit:{pid}{owner_suffix}"), value.clone());
+                let working_key = format!("inline-working:{pid}{owner_suffix}");
+                if value["status"] == "working" {
+                    self.cache.insert(working_key, json!(true));
+                } else {
+                    self.cache.remove(&working_key);
+                }
+            }
             self.settle_element_requests(name, &args, &value, cx);
-            if name == "pin_inline_variation" {
+            if matches!(
+                value["status"].as_str(),
+                Some("applied" | "message" | "variations" | "cancelled")
+            ) {
+                self.cache.remove("pending-retry-focus");
+            }
+            if matches!(name, "pin_inline_variation" | "apply_inline_proposed_code") {
                 self.invoke("get_workspace", json!({}), cx);
             }
             if matches!(name, "apply_inline_variation" | "discard_inline_variations" | "cancel_inline_edit")
@@ -1096,21 +1482,74 @@ impl AppView {
                 self.cache.remove("inline-bar-pos");
             }
             if value["projectId"] == json!(self.session.project().id) {
+                let history_id = value
+                    .get("threadId")
+                    .filter(|v| v.is_string())
+                    .unwrap_or(&value["runId"]);
                 let changed = self.cache.get("inline-edit").is_none_or(|run| {
-                    run["runId"] != value["runId"] || run["status"] != value["status"]
+                    run["runId"] != value["runId"]
+                        || run["status"] != value["status"]
+                        || run["history"].as_array().map(Vec::len)
+                            != value["history"].as_array().map(Vec::len)
                 });
                 if name == "reply_to_request_history_entry" && self.request_history_matches(&args) {
                     if value["status"] == "failed" {
-                        self.cache.insert("reply_to_request_history_entry-error".into(), value["error"].clone());
-                    } else {
+                        let err_msg = value["error"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| value["summary"].as_str().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or("Request failed.");
+                        self.cache.insert("reply_to_request_history_entry-error".into(), json!(err_msg));
+                        self.cache.insert("reply-failed-saved-view".into(), value.clone());
                         self.fields.reset(&format!("request-history-reply:{}", args["requestId"].as_str().unwrap_or_default()));
+                    } else {
+                        self.cache.remove("reply-failed-saved-view");
+                        self.cache.remove("last-request-history-reply-args");
+                        self.fields.reset(&format!("request-history-reply:{}", args["requestId"].as_str().unwrap_or_default()));
+                        let thread_id = if history_id.is_string() {
+                            history_id.clone()
+                        } else {
+                            args["requestId"].clone()
+                        };
                         self.select_request_history(json!({
-                            "projectId":value["projectId"],"requestId":value["runId"],"source":"inline"
+                            "projectId": value["projectId"],
+                            "requestId": thread_id,
+                            "source": "inline"
                         }), cx);
+                    }
+                } else if matches!(name, "start_inline_edit" | "get_inline_edit")
+                    && self.cache.get("request-history-selection").is_some_and(|sel| {
+                        sel["projectId"] == value["projectId"]
+                            && (sel["requestId"] == *history_id || sel["requestId"] == value["runId"])
+                    })
+                {
+                    if value["status"] == "failed" {
+                        let track_reply_error = self.cache.contains_key("reply_to_request_history_entry-error")
+                            || self.cache.get("pending-retry-focus").and_then(Value::as_str)
+                                == Some("request-history-reply-retry")
+                            || self.cache.get("reply-failed-saved-view").is_some_and(|v| {
+                                v["threadId"] == *history_id || v["runId"] == *history_id
+                            });
+                        if track_reply_error {
+                            let err_msg = value["error"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| value["summary"].as_str().filter(|s| !s.trim().is_empty()))
+                                .unwrap_or("Request failed.");
+                            self.cache.insert("reply_to_request_history_entry-error".into(), json!(err_msg));
+                            self.cache.insert("reply-failed-saved-view".into(), value.clone());
+                        }
+                    } else if matches!(
+                        value["status"].as_str(),
+                        Some("applied" | "message" | "variations" | "cancelled")
+                    ) {
+                        self.cache.remove("reply_to_request_history_entry-error");
+                        self.cache.remove("reply-failed-saved-view");
+                        self.cache.remove("last-request-history-reply-args");
                     }
                 }
                 if changed {
-                    self.refresh_request_history("inline", &value["runId"], cx);
+                    self.refresh_request_history("inline", history_id, cx);
                 }
             }
             let dismissed = format!("inline-dismissed:{}", self.session.project().id);
@@ -1274,8 +1713,6 @@ impl AppView {
         if matches!(name, "open_crash_report" | "dismiss_crash_report") {
             self.crash_details = false;
             self.crash_failure = None;
-            // Successful removal is already authoritative. Clear the visible
-            // notice now rather than waiting for another readback.
             self.cache.insert("pending_crash_report".into(), Value::Null);
             self.invoke("pending_crash_report", json!({}), cx);
         }
@@ -1516,7 +1953,7 @@ impl AppView {
             .push_front(("get_workspace".into(), json!({}), None));
     }
 
-    fn accept_workspace(&mut self, name: &str, view: &mut Value, cx: &mut Context<Self>) {
+    pub(super) fn accept_workspace(&mut self, name: &str, view: &mut Value, cx: &mut Context<Self>) {
         let project = take_workspace_project(view);
         if project.is_null() {
             self.adopt_workspace(name, view, None, None, cx);
@@ -1606,8 +2043,6 @@ impl AppView {
                 .sync_live_rects_for_transition(&before_project, self.session.project());
         }
         if replaces_code_scope(name) {
-            // Alternatives can share layout IDs and even revision numbers. Never reuse
-            // clean buffers or a queued preview from the version we just left.
             let project = self.session.project().id;
             self.code.forget_project(project);
             if self.cache.get("pending-cut").is_some_and(|cut| cut["projectId"] == json!(project)) {
@@ -1636,8 +2071,6 @@ impl AppView {
             .then(|| requests::RequestDraftOwner::new(self.session.project().id, view));
         let same_session = self.workspace["history"]["sessionId"].is_string()
             && self.workspace["history"]["sessionId"] == view["history"]["sessionId"];
-        // Renaming the branch or giving the same untitled session its first
-        // filename changes a label, not the artwork the composer belongs to.
         let follows_owner = has_project && before == self.session.project().id && same_session
             && (name == "rename_alternative" || self.workspace["untitled"] == true && view["untitled"] == false);
         let changes_owner = previous_owner != next_owner && !follows_owner;
@@ -1660,9 +2093,6 @@ impl AppView {
                 self.cache.remove("export-error");
             }
             if changes_owner && had_project {
-                // Save the old tab's editor context, not the temporary
-                // presentation camera/empty selection. The current workspace
-                // and tab epoch still identify the old session here.
                 if self.play.is_some(){
                     self.restore_play_editor_context(before);
                     self.set_tool("select");
@@ -1690,14 +2120,24 @@ impl AppView {
                 self.set_tool("select");
             }
             if before != self.session.project().id {
+                if self.import_worker.is_some()
+                    || self.import_html.is_some()
+                    || self.cache.contains_key("import-token")
+                {
+                    self.native_queue.push_back(("cancel_website_import".into(), json!({}), None));
+                }
                 self.import_worker = None;
                 self.import_html = None;
+                self.cache.remove("import-token");
                 self.import_images.clear();
                 self.asset_thumbnails.clear();
                 self.asset_loading = 0;
                 self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
                 self.text_draft = None;
                 self.layer_field = None;
                 self.vector_edit = None;
@@ -1777,9 +2217,6 @@ impl AppView {
                 self.preview_url = None;
             }
             if changes_owner {
-                // Even alternatives/copies can share project and palette UUIDs.
-                // Drop old open pickers and any hover preview before adopting
-                // the next file's selection; late events cannot target it.
                 self.fields.pickers.clear();
                 self.colour_hover_preview=false;
                 self.cache.remove("property-signature");
@@ -1814,6 +2251,9 @@ impl AppView {
                 self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
                 self.text_draft = None;
                 self.layer_field = None;
                 self.vector_edit = None;
@@ -1840,7 +2280,8 @@ impl AppView {
                     | "open_recent_project"
                     | "switch_project"
                     | "recover_project"
-            ) {
+            ) || (name == "get_workspace" && self.cache.remove("mcp-enter-canvas").is_some())
+            {
                 self.home = false;
             }
             if changes_owner||before != self.session.project().id
@@ -1888,9 +2329,11 @@ impl AppView {
         for kind in ["export", "inline-dismissed", "sent-element-requests"] {
             self.cache.remove(&format!("{kind}:{project}"));
         }
+        let inline_prefix = format!("inline-edit:{project}");
+        let working_prefix = format!("inline-working:{project}");
+        self.cache
+            .retain(|k, _| !k.starts_with(&inline_prefix) && !k.starts_with(&working_prefix));
         let id = json!(project);
-        // The generic response cache used to retain job histories and authored
-        // clipboard snapshots even after the last tab owning them closed.
         self.cache.retain(|_, value| value["projectId"] != id);
     }
 
@@ -1927,6 +2370,9 @@ impl AppView {
         self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
         self.text_draft = None;
         self.input_router.overlays.clear();
         self.polygon_points.clear();
@@ -1943,8 +2389,15 @@ impl AppView {
         self.preview_page = None;
         self.preview_revision = None;
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        if self.import_worker.is_some()
+            || self.import_html.is_some()
+            || self.cache.contains_key("import-token")
+        {
+            self.native_queue.push_back(("cancel_website_import".into(), json!({}), None));
+        }
         self.import_worker = None;
         self.import_html = None;
+        self.cache.remove("import-token");
         self.import_images.clear();
         self.asset_thumbnails.clear();
         self.asset_loading = 0;
@@ -1954,29 +2407,54 @@ impl AppView {
             && !key.starts_with("identity-") && key != "website-import"
             && key != "request-attachments");
         self.needs_fit = true;
-        // The Home renderer retires textures with a live Window. Don't
-        // dispose of those GPUI handles early or skip that renderer pass.
+    }
+
+    pub(super) fn pending_edit_project_count(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|p| p.command == "edit_project")
+            .count()
+            + self
+                .native_queue
+                .iter()
+                .filter(|(command, ..)| command == "edit_project")
+                .count()
+    }
+
+    pub(super) fn has_pending_edit_project(&self) -> bool {
+        self.pending_edit_project_count() > 0
+    }
+
+    pub(super) fn flush_deferred_mode_after_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pending_edit_project() || self.cef_inline_editing() {
+            return;
+        }
+        if let Some((mode, owner)) = self.deferred_mode_after_edit.take()
+            && owner == self.session.project().id
+        {
+            match mode {
+                "play" => self.toggle_play(window, cx),
+                "preview" => self.preview(window, cx),
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn working(&self) -> bool {
         self.native_busy
             || !self.native_queue.is_empty()
-            || self.inline_request_busy()
-            || self.pending.iter().any(|p| {
-                matches!(
-                    p.command.as_str(),
-                    "start_export" | "analyze_identity"
-                )
-            })
+            || self.any_inline_request_busy()
+            || self.any_export_busy()
+            || self.pending.iter().any(|p| p.command == "analyze_identity")
             || self.cache.get("identity-analysis").is_some_and(|v| {
                 matches!(
                     v["status"].as_str(),
                     Some("reading" | "analyzing" | "sending" | "generating")
                 )
-            })
-            || self.cache.iter().any(|(key, value)| {
-                (key.starts_with("export:") || key == "export")
-                    && value["status"].as_str() == Some("sending")
             })
     }
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
@@ -2127,6 +2605,11 @@ fn advertises_picture_cache(command: &str) -> bool {
             | "get_app_settings"
             | "get_ai_settings"
             | "get_web_search_settings"
+            | "get_mcp_settings"
+            | "set_mcp_enabled"
+            | "rotate_mcp_token"
+            | "check_temporary_web_search"
+            | "cancel_temporary_web_search_setup"
             | "get_project_history"
             | "set_editor_ui_scale"
             | "set_editor_layout"

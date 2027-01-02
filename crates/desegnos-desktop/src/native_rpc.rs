@@ -227,6 +227,7 @@ fn emit_ui_or_stdout(event: &str, value: Value) {
     {
         return;
     }
+    #[cfg(not(test))]
     if let Ok(mut bytes) = serde_json::to_vec(&json!({
         "event": event,
         "value": value,
@@ -234,10 +235,19 @@ fn emit_ui_or_stdout(event: &str, value: Value) {
         bytes.push(b'\n');
         let _ = flush_reply(&bytes);
     }
+    #[cfg(test)]
+    let _ = (event, value);
 }
 
-pub(crate) fn notify_inline_edit(project_id: Uuid) {
-    emit_ui_or_stdout("inline-edit-updated", json!({"projectId": project_id}));
+pub(crate) fn notify_inline_edit_status(project_id: Uuid, owner: Option<Uuid>, working: bool) {
+    emit_ui_or_stdout(
+        "inline-edit-updated",
+        json!({
+            "projectId": project_id,
+            "owner": owner,
+            "working": working,
+        }),
+    );
 }
 
 pub(crate) fn notify_project_checkpoint(project_id: Uuid, error: Option<&str>) {

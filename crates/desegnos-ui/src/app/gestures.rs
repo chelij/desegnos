@@ -1,6 +1,6 @@
 use super::*;
 use desegnos_core::{
-    BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
+    BoundaryKind, OutputType, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
 };
 
 const SHAPE_FILL: &str = "#d9d9d9";
@@ -63,14 +63,65 @@ impl AppView {
         }
         element
     }
+    pub(super) fn dismiss_transient_overlays(&mut self, cx: &mut Context<Self>) {
+        self.input_router.overlays.take_paste_choice();
+        self.input_router.overlays.close_tool_menu();
+        self.input_router.overlays.close_canvas_context_menu();
+        self.input_router.overlays.close_layer_menu();
+        self.input_router.overlays.close_code_cleanup_menu();
+        self.input_router.overlays.dismiss_font_pickers();
+        self.input_router.overlays.take_layers_toolbar();
+        self.dismiss_modifier_menus();
+        self.dismiss_property_colour_pickers(cx);
+        self.menu_sub = None;
+        self.menu_active = None;
+        self.menu_search.clear();
+        if self.project_find_open() {
+            self.cache.remove("project-find-open");
+        }
+        if self.cache.remove("property-hover-preview").is_some() {
+            self.refresh();
+        }
+    }
+    pub(super) fn prepare_mode_or_tool_transition(&mut self, cx: &mut Context<Self>) {
+        if self.inline_text.is_some() {
+            self.commit_inline_text(cx);
+        }
+        if self.text_draft.is_some() {
+            self.commit_text_draft(cx);
+        }
+        self.paint_format = false;
+        self.layer_field = None;
+        if self.panel == Some("insert") {
+            self.panel = None;
+            self.cache.remove("insert-kind");
+            self.cache.remove("insert-sub");
+        }
+        self.dismiss_transient_overlays(cx);
+    }
     pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.hold_pan=false;
         self.hold_zoom=false;
+        self.paint_format=false;
+        self.layer_field=None;
+        if self.panel == Some("insert") {
+            self.panel = None;
+            self.cache.remove("insert-kind");
+            self.cache.remove("insert-sub");
+        }
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
+        }
+        self.input_router.overlays.take_paste_choice();
+        self.input_router.overlays.close_tool_menu();
+        self.input_router.overlays.close_code_cleanup_menu();
         self.cef_canvas.cancel_deep_layout_pick();
         self.eyedropper=None;
         self.dismiss_modifier_menus();
         self.nudge_interrupted |= self.tool != tool;
         self.tool = tool;
+        self.artwork_hover = None;
+        self.guide_hover = None;
         self.polygon_redo.clear();
         if self.input_router.canvas_drag().is_some()
             || self.input_router.artwork_drag().is_some()
@@ -146,8 +197,6 @@ impl AppView {
         self.start_gesture(e.button, super::input_router::GestureKind::Canvas(drag));
     }
 
-    /// Discards and rolls back any active pointer gesture when switching or closing
-    /// project tabs (without needing a `Window` handle).
     pub(super) fn discard_active_gesture_for_tab_switch(&mut self) {
         self.eyedropper=None;
         self.hold_pan=false;
@@ -224,8 +273,6 @@ impl AppView {
         self.web_preview_css = None;
     }
 
-    /// Cancels and rolls back the single active pointer `GestureSession` on
-    /// `InputRouter` with zero Undo entries and exact pre-gesture restoration.
     pub(super) fn cancel_active_gesture(
         &mut self,
         window: &mut Window,
@@ -268,6 +315,11 @@ impl AppView {
             }
             super::input_router::GestureKind::Artwork(_) => {
                 self.artwork_hover = None;
+                if self.display_project.is_some() || self.web_preview_css.is_some() {
+                    self.display_project = None;
+                    self.web_preview_css = None;
+                    needs_refresh = true;
+                }
             }
             super::input_router::GestureKind::SelectRotate(_) => {
                 self.artwork_hover = None;

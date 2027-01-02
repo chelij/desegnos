@@ -1,4 +1,3 @@
-// Run via gpui-editor.mjs --request-composer --entry with a loopback provider.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -99,9 +98,6 @@ export async function verifyRequestComposer({folder,path,project,input,shot,key,
     return (await words(join(folder,name+'.png'),textBounds,true)).some(row=>row.text.includes('WALNUT'));
   };
   assert.ok(await savedText('composer-unsent-before-switch'),'An unsent area Request exists before switching');
-  // Snapping can give two equal screen gestures different world extents
-  // because their start/end positions differ relative to the grid. Measure
-  // this actual drawn outline, rather than comparing it to a different one.
   const drawnBounds=async()=>{
     const crop=[p.x+38,p.y+80,p.x+134,p.y+166].map(Math.round);
     const {stdout}=await exec('python3',['-c',`
@@ -128,8 +124,6 @@ xs,ys=zip(*points); print(json.dumps(dict(x=min(xs),y=min(ys),width=max(xs)-min(
   await tap(recent);
   await wait(async()=>(await input({action:'inspect'})).window.title.includes(otherProjectName),'The other project must open');
   const back=await wait(async()=>{
-    // A 1380px-wide header contains several independent OCR lines. Read the
-    // tab strip only so the tab text is not joined to the other chrome.
     const box={left:x+120,top:y+4,right:x+510,bottom:y+38};
     await shot('composer-project-tabs');
     return phrase(await words(join(folder,'composer-project-tabs.png'),box,true),composerProjectName);
@@ -164,8 +158,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
     }
     const label=rows.find(row=>row.text==='Alternative');
     assert.ok(label && rows.some(row=>row.text===from),'History shows the current '+from+' alternative');
-    // Click the actual dropdown beneath its Alternative label, not the
-    // similarly named branch summary further down in the history panel.
     await input({action:'click',point:{x:Math.round(label.left+label.width/2),y:Math.round(label.top+label.height+24)}});
     await sleep(280);
     const target=await wait(async()=>(await scan('composer-choose-'+to)).filter(row=>row.text.toLowerCase()===to.toLowerCase()&&row.top>label.top)
@@ -207,7 +199,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   },'The restored Request must finish');
   const currentPrompt=await wait(async()=>phrase(await scan('live-chat-current-turn'),'WALNUT NOTE'),
     'The active chat must show the current prompt');
-  // Activate the dimmed result card by its header before reading controls.
   await input({action:'click',point:{x:Math.round(currentPrompt.left+200),y:Math.round(currentPrompt.top-45)}});
   await sleep(350);
   const replyField = await wait(async()=>{
@@ -234,9 +225,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   console.log('PASS: the live box shows its active conversation; archived requests and alternative drafts stay separate.');
 }
 
-// Selected-layer entry points have a different owner than area requests.
-// Same authored hook UUID on independent layouts is legal; neither the field,
-// overlay, persisted draft nor provider's exact selected ID may cross layouts.
 const sharedRequestLayer='19410000-1111-4111-8111-111111111111';
 const unpaintedRequestLayer='19410000-1111-4111-8111-111111111112';
 const largeRequestLayer='19410000-1111-4111-8111-111111111113';
@@ -261,10 +249,6 @@ export async function verifySelectedRequestDrafts({folder,project,input,shot,key
   const viewport={left:window.x+60,top:window.y+60,right:window.x+window.width-270,bottom:window.y+window.height-25};
   const sidebar={left:window.x+window.width-265,top:window.y+45,right:window.x+window.width-5,bottom:window.y+window.height-28};
   const findRow=label=>wait(async()=>phrase(await scan('request-layers',sidebar),label),'Missing layer '+label);
-  // Detect the active Request card's blue perimeter on the actual private
-  // display, independent of its implementation's reported coordinates.
-  // Both normal and multiple-draft card widths are possible; selection
-  // outlines have a different size. Measure the target before opening it.
   const cardRect=async name=>{
     await shot(name);
     const {stdout}=await exec('python3',['-c',`
@@ -299,15 +283,11 @@ print(json.dumps(cards))
   await input({action:'click',point:{x:Math.round(large.x+large.width/2),y:Math.round(large.y+large.height/2)}});
   await key('k',['Control']);await sleep(400);
   const largeCard=await wait(()=>cardRect('request-large-contained'),'Large active Request composer');
-  // At the harness fit zoom this selected box has room for the whole
-  // card; at a larger DPI where it doesn't, still prove anchor overlap.
   if(large.width>=largeCard.width&&large.height>=largeCard.height){
     assert.ok(largeCard.x>=large.x-3&&largeCard.y>=large.y-3&&largeCard.x+largeCard.width<=large.x+large.width+3&&largeCard.y+largeCard.height<=large.y+large.height+3,'Composer fits inside current selected artwork');
   }else{
     assert.ok(largeCard.x<large.x+large.width&&largeCard.x+largeCard.width>large.x&&largeCard.y<large.y+large.height&&largeCard.y+largeCard.height>large.y,'Composer overlaps its smaller target');
   }
-  // Camera-only gestures must not move keyboard focus to the canvas
-  // while the composer is open; otherwise typing could trigger editor tools.
   await input({action:'text',text:'ANCHOR FOCUS'});
   const panStart={x:window.x+Math.round(window.width*0.55),y:window.y+window.height-100};
   const panEnd={x:panStart.x+36,y:panStart.y-17};
@@ -318,8 +298,6 @@ print(json.dumps(cards))
   await key('BackSpace');await sleep(200);
   await input({action:'drag',button:2,from:panEnd,to:panStart});await sleep(350);
   await key('Escape');
-  // The selected large layer's floating action bar can cover the small
-  // rectangle. Deselect on clear canvas before clicking the small target.
   await input({action:'click',point:{x:Math.round(window.x+window.width*0.55),y:window.y+window.height-72}});
   await sleep(400);
   const box=await wait(async()=>(await pixelBounds([[228,44,64]],{tolerance:3}))[0],'Desktop paint');
@@ -365,8 +343,6 @@ print(json.dumps(cards))
   assert.equal(await copied(),'Reveal the selected hidden layer','Unpainted selected hook opens a focused Request');
   const elementPill=await wait(async()=>phrase(await scan('hidden-request-scope',viewport),'Element'),'Element scope available for hidden layer');
   await tap(elementPill);await sleep(400);
-  // Clicking the scope selector can move focus. Refocus the selected draft,
-  // then Return sends that draft, not the separate Send all requests action.
   const promptText=await wait(async()=>phrase(await scan('hidden-request-send',viewport),'Reveal the selected hidden layer'),'Hidden request text visible');
   await tap(promptText);await key('Return');
   const wire=await wait(()=>provider.requests.at(1),'Hidden request reaches provider');

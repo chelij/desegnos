@@ -24,7 +24,6 @@ pub(super) struct ActiveSlideTransition {
 
 fn ease_slide_transition(raw: f64) -> f64 {
     let t = raw.clamp(0.0, 1.0);
-    // Smooth cubic ease-in-out for natural presentation pacing.
     if t < 0.5 {
         4.0 * t * t * t
     } else {
@@ -238,7 +237,6 @@ fn apply_play(elements: &mut [Element], sources: &BTreeMap<Uuid, Element>, play:
     }
 }
 
-/// Native Play owns only deterministic actions scoped to this artboard.
 pub(super) fn native_play_sources(project:&Project,page:Uuid,size:Uuid)->Vec<Uuid>{
     let roots:Vec<_>=project.pointers.iter().filter_map(|p|{
         let PointerSource::Element{page_id,element_id,size_id}=p.from else{return None};
@@ -252,8 +250,6 @@ pub(super) fn native_play_sources(project:&Project,page:Uuid,size:Uuid)->Vec<Uui
 }
 pub(super) fn project_with_play_state(project: &Project, play: &Play) -> Project {
     let mut working = project.clone();
-    // Native actions are dispatched by the trusted browser click receipt,
-    // not also by a previously exported generated behaviour program.
     if let Some(record)=working.last_export.as_mut(){
         record.behaviours.retain(|id,_|!project.pointers.iter().any(|p|p.id==*id&&p.play.is_some()
             &&matches!(p.from,PointerSource::Element{page_id,size_id,..}
@@ -326,7 +322,6 @@ pub(super) fn project_with_play_state(project: &Project, play: &Play) -> Project
                             "[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]{{display:none!important;}}\n"
                         ));
                     } else if !hidden_by_group(id) {
-                        // A child Show must not defeat its ancestor's Hide.
                         rules.push_str(&format!(
                             "[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]{{visibility:visible!important;}}\n"
                         ));
@@ -448,8 +443,6 @@ pub(super) fn project_with_play_state(project: &Project, play: &Play) -> Project
                         .image
                         .and_then(|pic_id| project.pictures.get(&pic_id))
                         .map(|pic| pic.data_uri().to_string());
-                    // Keep the source's native responsive unit (or plain
-                    // authored CSS radius), not a parsed pixel approximation.
                     let radius = project.pages.iter().flat_map(|page| page.sizes.iter())
                         .find_map(|layout| {
                             let code = layout.document_source()?;
@@ -663,63 +656,42 @@ impl AppView {
         let Some((boundary, size)) = target else {
             return;
         };
+        if self.cef_inline_editing() {
+            self.inline_deferred_mode = Some(("play", self.session.project().id));
+            self.commit_inline_text(cx);
+            return;
+        }
+        let project_id = self.session.project().id;
+        if self.code.has_conflict_for(project_id, None) {
+            self.set_notice("Resolve the Code conflict before playing.", true, cx);
+            return;
+        }
         self.flush_properties(cx);
+        let code_layouts = self.code.drafts_to_apply(project_id, None, cx);
+        if !code_layouts.is_empty() {
+            self.invoke(
+                "edit_project",
+                json!({
+                    "command": Command::PublishCodeDrafts { layouts: code_layouts },
+                }),
+                cx,
+            );
+            self.deferred_mode_after_edit = Some(("play", project_id));
+            return;
+        }
+        if self.has_pending_edit_project() {
+            self.deferred_mode_after_edit = Some(("play", project_id));
+            return;
+        }
+        self.prepare_mode_or_tool_transition(cx);
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
+        }
         let needs_browser = self
             .session
             .project()
             .page(boundary)
-            .is_ok_and(|page| page.output == desegnos_core::OutputType::Webpage)
-            && (self.session.project().pages.iter().any(|page| {
-                page.output == desegnos_core::OutputType::Webpage
-                    && page.sizes.iter().any(|layout| layout.document_source().is_some_and(
-                        |code| code.html.contains("data-d-appear-on-scroll")))
-            }) || self.session.project().pointers.iter().any(|p| {
-                if p.has_builtin_web_action() {
-                    if !p.is_broken(self.session.project()) {
-                        return true;
-                    }
-                    if p.scroll_to_section().is_some()
-                        && let PointerSource::Element {
-                            page_id,
-                            size_id,
-                            element_id,
-                        } = p.from
-                    {
-                        return self.session.project().page(page_id).is_ok_and(|pg| {
-                            pg.output == desegnos_core::OutputType::Webpage
-                                && pg
-                                    .size(size_id.unwrap_or_else(|| pg.base_size_id()))
-                                    .and_then(|s| s.code())
-                                    .and_then(|c| c.layer_index().ok())
-                                    .is_some_and(|idx| idx.get(element_id).is_some())
-                        });
-                    }
-                    return false;
-                }
-                if !matches!(p.from,PointerSource::Element{page_id,..}|PointerSource::Boundary{page_id,..} if page_id==boundary) || p.kind != desegnos_core::PointerKind::Change {
-                    return false;
-                }
-                let self_target = match (&p.from, &p.to) {
-                    (
-                        PointerSource::Element {
-                            page_id: a,
-                            element_id: x,
-                            ..
-                        },
-                        desegnos_core::PointerTarget::Element {
-                            page_id: b,
-                            element_id: y,
-                            ..
-                        },
-                    ) => a == b && x == y,
-                    (
-                        PointerSource::Boundary { page_id: a, .. },
-                        desegnos_core::PointerTarget::Boundary { page_id: b, .. },
-                    ) => a == b,
-                    _ => false,
-                };
-                self_target || p.play.is_none() || p.has_builtin_web_action()
-            }));
+            .is_ok_and(|page| page.output == desegnos_core::OutputType::Webpage);
         if needs_browser {
             self.boundary = Some((boundary, size));
             self.preview(window, cx);
@@ -991,7 +963,6 @@ impl AppView {
         self.refresh();
         if let Some(outgoing) = outgoing_capture {
             if let Some(play) = &mut self.play {
-                // Seed outgoing before launch_slide_transition reads current state
                 play.transition = Some(ActiveSlideTransition {
                     id: 0,
                     kind: SlideTransitionKind::Fade,
@@ -1049,8 +1020,6 @@ impl AppView {
         let Some(action)=action else{
             if let Some(url)=href.filter(|url|url.len()<=2048&&
                 desegnos_core::limits::validate_http_url(url).is_ok()){
-                // Same external-link confirmation as Preview; do not send
-                // a request or leave the sandbox automatically.
                 self.modal=Some(Modal::Confirm{title:format!("Open {url} in your browser?"),
                     command:"open_preview_link".into(),args:json!({"url":url})});
                 self.cef_cancel_play_input();
@@ -1088,7 +1057,9 @@ impl AppView {
         let play = self.play.as_mut().unwrap();
         let cleared_swap_notice = play.swap_notice.take().is_some();
         let changed = match action {
-            PlayAction::OpenOverlay{..} | PlayAction::ScrollToSection{..} => false, // Built-in web actions run through the shared browser runtime.
+            PlayAction::OpenOverlay{..}
+            | PlayAction::ScrollToSection{..}
+            | PlayAction::GoToPage{..} => false,
             PlayAction::GoTo { boundary } => {
                 let was_presenting = self.presenting();
                 let outgoing_capture = was_presenting
@@ -1199,7 +1170,7 @@ impl AppView {
                             div()
                                 .min_w(px(0.))
                                 .truncate()
-                                .child(format!("Playing {} · {}", page.name, size.label)),
+                                .child(format!("Playing {} ({})", page.name, size.label)),
                         )
                         .child(
                             div()
@@ -1216,7 +1187,14 @@ impl AppView {
                                 .text_color(t.accent_ink)
                                 .text_size(px(crate::theme::TEXT_XS))
                                 .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus(move |s| s.border_color(t.accent_ink))
                                 .hover(move |d| d.bg(t.selected))
+                                .tooltip(crate::ui::tip(actions::action_tooltip(
+                                    "play",
+                                    "Stop playing",
+                                )))
                                 .child("Stop")
                                 .on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))),
                         ),
@@ -1859,8 +1837,6 @@ mod tests {
         assert!(!el.visible);
         assert_eq!(el.text, "Swapped");
 
-        // A migrated page plays from a temporary document only. The
-        // editor remains source-only with its original HTML/CSS/JS.
         let mut source_seed = project.clone();
         for layer in source_seed.pages[0].sizes[0].legacy_elements_mut() {
             layer.kind = ElementKind::Text;
@@ -1875,7 +1851,6 @@ mod tests {
         assert_eq!(document.pages[0].sizes[0].document_source().unwrap(), &original);
         assert!(showing.pages[0].sizes[0].elements().is_empty());
 
-        // Authored HTML/CSS page preserves unrelated authored markup on Swap and applies CSS overrides for Hide/Show.
         let mut authored =
             Project::untitled("Web".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
         let web_page = authored.pages[0].id;
@@ -1947,7 +1922,6 @@ mod tests {
         assert_eq!(super::master_slide_for_page(&project, web_page_id), None);
         assert_eq!(super::master_slide_for_page(&project, image_page_id), None);
 
-        // Non-slide master page id never applies even to Slide pages.
         project.styles.slide_deck.master_page_id = Some(web_page_id);
         assert_eq!(super::master_slide_for_page(&project, second_slide_id), None);
     }
@@ -2059,8 +2033,6 @@ window.addEventListener('load',()=>setTimeout(()=>{{
         assert!(!legacy.pages[0].sizes[0].elements()[0].visible);
         assert!(migrated.pages[0].sizes[0].document_source().is_some());
 
-        // Use positioned, visible boxes and a real pointer to exercise the
-        // automatic Open policy, not the explicit projection bypass.
         use desegnos_core::{PlayAction, Pointer, PointerKind, PointerSource, PointerTarget};
         let boxes = legacy.pages[0].sizes[0].legacy_elements_mut();
         boxes[0].visible = true;
@@ -2276,9 +2248,6 @@ window.addEventListener('load',()=>setTimeout(()=>{{
         let partial=desegnos_core::prepare_document_open(&authored).unwrap();
         assert_eq!(partial.pages[0].sizes[0],authored.pages[0].sizes[0]);
 
-        // Three positioned native groups: two recipients share one source.
-        // Transient cloned children must have distinct hooks and preserve
-        // their native free layout without moving the receiving roots.
         let image_id=Uuid::new_v4();
         let composite = |i: usize| {
             let mut group=layer(group_ids[i].as_u128(),"");
@@ -2375,8 +2344,6 @@ window.addEventListener('load',()=>setTimeout(()=>{{
                 inspect_at(&migrated,false,BTreeMap::new(),viewport));
         }
 
-        // The very same native source containing an image, button, ellipse,
-        // line and Pen path must transfer across independent artboards.
         let mut remote_compound=compound.clone();
         let donor=remote_compound.pages[0].sizes[0].legacy_elements_mut()
             .pop().expect("final root is the donor group");
@@ -2645,14 +2612,6 @@ window.addEventListener('load',()=>setTimeout(()=>{{
             });
         }
 
-        // 6 variants in one document:
-        // r0: CSS Nesting `#r0 { display:flex; & { display:none } }`
-        // r1: Deep CSS Nesting with variable `#r1 { display:flex; & { --h:none; @media (min-width:10px) { display:var(--h) } } }`
-        // r2: Inactive @media + @supports `#r2 { display:flex } @media(max-width:5px){ #r2{display:grid} } @supports(display:impossible-demo){ #r2{display:block} } #r2 { display:none }`
-        // r3: Inline visible variable hidden by stylesheet !important (`style="--vis:flex;display:var(--vis)"` + `#r3 { display:none!important }`)
-        // r4: Stylesheet !important variable hide before visible variable flex (`#r4{display:block} #r4{--c:none;display:var(--c)!important} #r4{--v:flex;display:var(--v)}`)
-        // r5: Inline variable resolving to none overriding stylesheet grid (`style="--vis:none;display:var(--vis)"` + `#r5 { display:grid; grid-template-columns:70px 70px }`)
-        // Plus an untouched sibling `#neighbor` whose position must remain stable.
         let html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
             <div id="r0" data-d="{id0}"><div class="c"></div><div class="c"></div></div>

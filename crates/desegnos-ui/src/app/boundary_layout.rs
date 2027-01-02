@@ -102,8 +102,6 @@ fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
     result
 }
 
-/// Geometry-only copy for placement and pointer motion; authored code is not
-/// needed by these consumers and can be much larger than a layout rectangle.
 pub(super) fn geometry(size: &PageSize) -> PageSize {
     PageSize::new_layout_draft(
         size.id, size.label.clone(), size.width, size.height, size.kind, size.x, size.y,

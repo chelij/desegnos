@@ -1,4 +1,3 @@
-//! CSS aspect-ratio is a persistent layout modifier, not a temporary handle lock.
 use super::*;
 use super::property_fields::{FieldRule,LabeledText};
 use desegnos_core::{CascadeLens,CascadeState,CascadeWriter,DocumentRatio,RatioDriver,document_ratio_driver,document_ratio_alignment};
@@ -21,15 +20,14 @@ impl AppView {
     }
 
     fn ratio_control(&self,hit:&Hit)->Option<RatioControl>{
-        if !self.is_document_hit(hit)||!hit.editable||self.width_preview.is_some()||self.is_auto_fit_group(hit){return None;}
+        if !self.is_document_hit(hit)||self.width_preview.is_some()||self.is_auto_fit_group(hit){return None;}
         let project=self.session.project();
         let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
-        let map=self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_|self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
+        let map=self.inspector_style((hit.page,hit.size),hit.element.id);
         let measured=|key:&str| map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
-        let lens=CascadeLens::from_shared(source,f64::from(layout.width));
-        let lens=if let Some(g)=self.cef_canvas.inspected_containers((hit.page,hit.size),hit.element.id,project.revision){lens.with_container_geometry(g)}else{lens};
+        let lens=CascadeLens::for_project(project,source,f64::from(layout.width));
+        let lens=if let Some(g)=self.inspector_containers((hit.page,hit.size),hit.element.id){lens.with_container_geometry(g)}else{lens};
         let read=|prop|lens.get(hit.element.id,CascadeState::Default,prop).map(|v|v.resolved_value);
         let display=measured("display").map(str::to_owned).or_else(||read("display")).unwrap_or("block".into());
         if matches!(display.as_str(),"inline"|"contents"|"none"|"table-row"|"table-cell"){return None;}
@@ -38,8 +36,6 @@ impl AppView {
         let raw_height=read("height");
         let width_auto=raw_width.as_deref().is_none_or(|v|v=="auto");
         let height_auto=raw_height.as_deref().is_none_or(|v|v=="auto");
-        // Width is the normal responsive driver. An explicitly height-sized,
-        // auto-width positioned/replaced item can instead derive its width.
         let position=measured("position").map(str::to_owned).or_else(||read("position"));
         let driver=owned.unwrap_or_else(||if width_auto&&!height_auto&&
             (matches!(position.as_deref(),Some("absolute"|"fixed"))||matches!(hit.element.kind,ElementKind::Image))
@@ -52,8 +48,6 @@ impl AppView {
         let grid=matches!(parent_display,"grid"|"inline-grid");
         let flex=matches!(parent_display,"flex"|"inline-flex");
         let row=measured("parent-flex-direction").is_none_or(|v|v.starts_with("row"));
-        // An Ignore Stack child may return to this flex/grid later. Keep
-        // the ratio's alignment correction prepared for that flow as well.
         let in_flow=!matches!(position.as_deref(),Some("absolute"|"fixed"))
             || desegnos_core::stack_modifier_parent(&source.css,hit.element.id).is_some();
         let align=document_ratio_alignment(&source.css,hit.element.id).or_else(||if !in_flow{None}else{match driver{
@@ -71,14 +65,16 @@ impl AppView {
     }
 
     pub(super) fn can_add_aspect_ratio(&self,hit:&Hit)->bool{
-        self.ratio_control(hit).is_some_and(|c|c.value.is_none())
+        hit.editable && self.ratio_control(hit).is_some_and(|c|c.value.is_none())
     }
     pub(super) fn add_aspect_ratio(&mut self,hit:&Hit,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         if let Some(control)=self.ratio_control(hit) {
             if control.value.is_none(){self.set_aspect_ratio(hit,control.measured,cx);}
         }
     }
     fn set_aspect_ratio(&mut self,hit:&Hit,value:DocumentRatio,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         let Some(control)=self.ratio_control(hit) else{return;};
         let project=self.session.project();
         let Some(layout)=project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else{return;};
@@ -95,6 +91,7 @@ impl AppView {
         }
     }
     fn remove_aspect_ratio(&mut self,hit:&Hit,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         let project=self.session.project();
         let Some(layout)=project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else{return;};
         let width=f64::from(layout.width);
@@ -108,7 +105,6 @@ impl AppView {
 
     pub(super) fn aspect_ratio_fields(&mut self,hit:&Hit,window:&mut Window,cx:&mut Context<Self>)->Option<Div>{
         let value=self.ratio_control(hit)?.value?;
-        // Compare proportions, not the particular equivalent W:H spelling.
         let preset=PRESETS[..5].iter().find(|(raw,_)|DocumentRatio::parse(raw).is_some_and(|r|
             ((r.width/r.height)-(value.width/value.height)).abs()<1e-8)).map(|(k,_)|*k);
         let cache_key=format!("property:ratio-custom:{}",hit.element.id);
@@ -130,8 +126,6 @@ impl AppView {
                     if let Some(ratio)=DocumentRatio::parse(raw){s.cache.remove(&cache_key);s.set_aspect_ratio(&target,ratio,cx);}
                 },window,cx));
         if custom {
-            // One W:H edit avoids committing a temporarily enormous ratio
-            // while the user is still entering the other component.
             let target=hit.clone();
             let text=format!("{} : {}",value.width,value.height);
             body=body.child(self.field_labeled_text_with_rule(

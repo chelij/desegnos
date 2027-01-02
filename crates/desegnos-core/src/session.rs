@@ -27,7 +27,6 @@ pub struct ExecutionWork {
     pub changed_layers: usize,
 }
 
-/// A validated generation result bound to the originating session revision.
 pub struct PreparedGeneration {
     session_id: uuid::Uuid,
     revision: u64,
@@ -38,7 +37,6 @@ impl PreparedGeneration {
     pub fn project(&self) -> &Project { &self.project }
 }
 
-/// A validated editor command, held before its working store is chosen.
 pub struct PreparedEditorEdit {
     session_id: uuid::Uuid,
     revision: u64,
@@ -85,7 +83,6 @@ enum HistoryStep {
     LayoutRects(LayoutRects),
 }
 
-/// A compact reversible edit of root rectangles in one layout.
 #[derive(Debug, Clone)]
 struct LayoutRects {
     page: uuid::Uuid,
@@ -200,9 +197,6 @@ impl LayoutRects {
                 && element.style.sizing.height != SizingMode::Fit
                 && element.children.iter().all(simple)
         }
-        // The normal command may measure stored Fit geometry. Defer that to
-        // the normal atomic path instead of assuming a rectangle is isolated.
-        // Existing import identities/pictures may also need pruning.
         if !size.elements().iter().all(simple) {
             return None;
         }
@@ -231,8 +225,6 @@ impl LayoutRects {
             cache.pictures_clean_revision = Some(project.revision);
         }
         let wanted = edits.iter().map(|(id, _, _)| *id).collect::<BTreeSet<_>>();
-        // The full command also moves authored DOM artwork and rejects duplicate
-        // HTML hooks (including duplicate `<template data-desegnos-model>` hooks).
         if let Some(code) = size
             .code()
             .filter(|code| !code.html.trim().is_empty())
@@ -692,8 +684,6 @@ impl Session {
         Ok(())
     }
 
-    /// Prepare once so the workspace can choose private recovery before
-    /// an AI artifact upgrades the first legacy artboard.
     pub fn prepare_generation_artwork(
         &self,
         snapshot: &RequirementsSnapshot,
@@ -755,9 +745,7 @@ impl Session {
         next.prune_picture_store()?;
         next.validate()?;
         self.check_request_edit(&next)?;
-        // Do not announce a completed edit or mutate undo if checkpointing fails.
         checkpoint(&next, label)?;
-        // A user command can be in flight while an external edit commits.
         let user_revision_floor = self.user_revision_floor;
         self.commit(next, label);
         self.user_revision_floor = user_revision_floor;
@@ -1036,8 +1024,6 @@ impl Session {
         Ok(())
     }
 
-    /// A stored restore changes the file before installing its Session
-    /// snapshot, so the caller must also check this before writing the file.
     pub fn check_restore_allowed(&self) -> Result<()> {
         ensure(
             self.request_lock.upgrade().is_none(),
@@ -1867,7 +1853,7 @@ mod tests {
         )
         .unwrap();
         let page = &mut project.pages[0];
-        page.sizes.remove(1); // Desktop and Phone.
+        page.sizes.remove(1);
         let page_id = page.id;
         let mut sizes = [uuid::Uuid::nil(); 2];
         let mut layers = sizes;
@@ -2054,7 +2040,6 @@ mod tests {
             assert_eq!(session.last_work().project_clones, 0);
         }
 
-        // Sibling unlocked layer still succeeds while lock is held.
         session
             .execute(
                 rev,
@@ -2074,8 +2059,6 @@ mod tests {
     #[test]
     fn layout_geometry_receipt_is_local_atomic_and_reversible() {
         let (mut project, page, [desktop, phone], [hero, _]) = independent_fixture();
-        // A model slot takes its geometry from the model; unlike an authored
-        // DOM hook it can round-trip through a rectangle-only receipt.
         project.pages[0]
             .size_mut(desktop)
             .unwrap()

@@ -221,8 +221,6 @@ impl Project {
             let mut edit=crate::DocTransaction::begin(&restored);
             edit.edit_code(|code| {
                 if let Some(css)=css {
-                    // Paste adds a managed position rule. Restore the author's
-                    // original bytes, retaining only that new suffix.
                     let suffix=code.css.strip_prefix(&css.expected)
                         .ok_or_else(|| Error("The original rule order could not be restored.".into()))?;
                     code.css=format!("{}{}",css.text,suffix);

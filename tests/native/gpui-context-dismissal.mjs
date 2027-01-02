@@ -1,4 +1,3 @@
-// Runs via gpui-editor.mjs --canvas-context or --duplicate-layout on its guarded private X11 display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {join} from 'node:path';
@@ -97,7 +96,6 @@ print(json.dumps([min(p[0] for p in bounds),min(p[1] for p in bounds)]))
     assert.ok(row,'The test layer is visible in Layers');
     return center(row);
   };
-  // Select before sampling so the inspector does not change the background under the popup.
   await down(await layer());
   const layerRow = await layer();
   const layerLeft = Math.min(layerRow.x,x+width-208);
@@ -188,7 +186,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
   assert.deepEqual(await save(),before);
   await openCanvas();
-  await input({action:'key',key:'Down',preserveFocus:true}); // Paste -> Duplicate.
+  await input({action:'key',key:'Down',preserveFocus:true});
   await input({action:'key',key:'Return',preserveFocus:true});
   assertDuplicate(await save());
   console.log('Verified canvas Duplicate, menu keyboard access, and Ctrl+D deep-copy the focused artboard and its authored code.');

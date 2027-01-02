@@ -550,7 +550,6 @@ mod tests {
     fn saved_text_model_remains_visible_when_catalogue_empty_failed_or_missing_it() {
         use super::text_model_choices;
 
-        // Loading / empty catalog keeps saved model visible without unlisted warning.
         let empty = json!({"catalogue": [], "modelsError": null});
         let (choices, unlisted) = text_model_choices(&empty, "gemini-4-hydrogen");
         assert!(!unlisted);
@@ -558,14 +557,12 @@ mod tests {
         assert_eq!(choices[0].value, "gemini-4-hydrogen");
         assert_eq!(choices[0].label, "gemini-4-hydrogen");
 
-        // Failed catalog refresh keeps saved model visible without unlisted warning.
         let failed = json!({"catalogue": [{"id": "gemini-2.5-pro"}], "modelsError": "timeout"});
         let (choices, unlisted) = text_model_choices(&failed, "gemini-4-hydrogen");
         assert!(!unlisted);
         assert_eq!(choices[0].value, "gemini-4-hydrogen");
         assert_eq!(choices[0].label, "gemini-4-hydrogen");
 
-        // Successful refresh that omits saved model keeps exact saved value and flags unlisted state.
         let refreshed = json!({"catalogue": [{"id": "gemini-2.5-pro"}], "modelsError": null});
         let (choices, unlisted) = text_model_choices(&refreshed, "gemini-4-hydrogen");
         assert!(unlisted);
@@ -573,7 +570,6 @@ mod tests {
         assert!(choices[0].label.contains("not listed"));
         assert_eq!(choices[1].value, "gemini-2.5-pro");
 
-        // Successful refresh that includes saved model lists it normally.
         let present = json!({"catalogue": [{"id": "gemini-4-hydrogen"}], "modelsError": null});
         let (choices, unlisted) = text_model_choices(&present, "gemini-4-hydrogen");
         assert!(!unlisted);

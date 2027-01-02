@@ -14,8 +14,23 @@ const VARIATION_CARD_MIN_HEIGHT: f64 = 120.;
 const VARIATION_SCREEN_MIN_GAP: f64 = 12.;
 const BATCH_REQUEST_PREFIX: &str = "Make each of these requests on its specified element.\n";
 
-// Branches can share both the project ID and its revision. Session IDs are
-// intentionally not the parked-draft key: switching back creates a new session.
+#[derive(Clone, Debug)]
+pub(super) enum DraftAttachmentPayload {
+    Text(String),
+    Picture {
+        uri: String,
+        width: u32,
+        height: u32,
+        source_path: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DraftComposerAttachment {
+    pub(super) name: String,
+    pub(super) payload: DraftAttachmentPayload,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RequestDraftOwner {
     pub(super) project: Uuid,
@@ -33,8 +48,6 @@ impl RequestDraftOwner {
     }
 }
 
-/// Keep the same input (including unsent text and its undo state) while its
-/// owner is out of view. This is not part of the saved project.
 pub(super) struct SuspendedRequest {
     draft: RequestDraft,
     input: Option<crate::widgets::Field>,
@@ -49,8 +62,6 @@ pub(super) struct ElementRequestDraft {
     offset: Option<[f64; 2]>,
 }
 
-/// Layout identifiers are unique within a project. A document hook need not
-/// be; the layout-qualified identity owns both the draft and its input state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub(super) struct ElementDraftKey {
@@ -103,7 +114,6 @@ fn page_local_request_rect(
         Some(id) => page.size(id)?,
         None => page.base_size(),
     };
-    // The shape is stored in canvas-world coordinates; the agent sees the artboard's origin.
     Some(Rect {
         x: bounds.x - size.x,
         y: bounds.y - size.y,
@@ -113,10 +123,6 @@ fn page_local_request_rect(
 
 type RequestLayout = (Uuid, Option<Uuid>);
 
-// Request cards are keyed by a stable document layer id and persist their
-// exact layout. PageCode-backed layouts no longer have a stored Element tree.
-// Resolve an actual hook in the requested layout, never silently route an
-// old draft to a different layout with the same id.
 fn request_layer_in_layout(project: &Project, page: Uuid, size: Uuid, id: Uuid) -> bool {
     let Some(layout) = project.page(page).ok().and_then(|page| page.size(size)) else {
         return false;
@@ -239,6 +245,7 @@ impl AppView {
             self.request_drafts_loaded.remove(&owner);
         }
         self.input_router.overlays.close_element_request();
+        self.request_draft_attachments.clear();
         self.fields.reset_prefix("request-element:");
         self.fields.reset_prefix("request-history-reply:");
         self.fields.reset("inline-followup");
@@ -251,7 +258,10 @@ impl AppView {
             self.input_router.take_gesture();
         }
         self.cache.retain(|key, _| {
-            !matches!(key.as_str(), "inline-edit" | "list_generations")
+            !matches!(
+                key.as_str(),
+                "inline-edit" | "list_generations" | "inline-started-from-history"
+            )
                 && !key.starts_with("request-draft-pos:")
                 && !key.starts_with("request-draft-default:")
         });
@@ -324,9 +334,6 @@ impl AppView {
         (Some(page), size)
     }
 
-    /// Camera navigation changes where a composer is drawn, not which
-    /// editor owns the keyboard. Preserve its existing text focus across a
-    /// temporary pan/zoom gesture, without stealing focus from other inputs.
     pub(super) fn request_composer_has_focus(&self, window: &Window, cx: &App) -> bool {
         if self.request_draft.is_some()
             && self.fields.existing_state("request-draft")
@@ -358,9 +365,6 @@ impl AppView {
             return;
         };
         let key = ElementDraftKey::new(size, element);
-        // Opening Request explicitly spawns it on this element's current
-        // artwork, not at a previously dragged or cached screen position.
-        // Do not overwrite saved text or send a draft while it is loading.
         self.cache.remove(&format!("request-draft-pos:{key}"));
         self.cache.insert(format!("request-draft-default:{key}"),json!(true));
         self.request_draft = None;
@@ -572,15 +576,45 @@ impl AppView {
         self.code.has_pending_after_apply(project_id)
             || self.pending
                 .iter()
-                .any(|p| matches!(p.command.as_str(), "start_inline_edit" | "reply_to_request_history_entry")
+                .any(|p| matches!(p.command.as_str(), "start_inline_edit" | "reply_to_request_history_entry" | "apply_inline_proposed_code")
                     && p.args["projectId"] == project)
             || self.native_queue.iter().any(|(name, args, _)| {
-                name == "start_inline_edit" && args["projectId"] == project
+                matches!(name.as_str(), "start_inline_edit" | "reply_to_request_history_entry" | "apply_inline_proposed_code")
+                    && args["projectId"] == project
             })
             || self
                 .cache
                 .get("inline-edit")
                 .is_some_and(|run| run["projectId"] == project && run["status"] == "working")
+    }
+
+    pub(super) fn any_inline_request_busy(&self) -> bool {
+        self.inline_request_busy()
+            || self.pending.iter().any(|p| {
+                matches!(
+                    p.command.as_str(),
+                    "start_inline_edit" | "reply_to_request_history_entry"
+                )
+            })
+            || self.native_queue.iter().any(|(name, _, _)| {
+                matches!(
+                    name.as_str(),
+                    "start_inline_edit" | "reply_to_request_history_entry"
+                )
+            })
+            || self.cache.iter().any(|(key, value)| {
+                ((key == "inline-edit" || key.starts_with("inline-edit:"))
+                    && value["status"] == "working")
+                    || (key.starts_with("inline-working:") && *value == json!(true))
+            })
+    }
+
+    pub(super) fn any_export_busy(&self) -> bool {
+        self.pending.iter().any(|p| p.command == "start_export")
+            || self.cache.iter().any(|(key, value)| {
+                (key == "export" || key.starts_with("export:"))
+                    && matches!(value["status"].as_str(), Some("sending" | "generating"))
+            })
     }
 
     pub(super) fn request_locks_page(&self, page_id: Uuid) -> bool {
@@ -621,8 +655,6 @@ impl AppView {
                         && target["elementId"] == json!(id)
                 });
             }
-            // Compatibility for a run view predating layout-qualified targets:
-            // its primary layout is the only safe place to interpret bare IDs.
             run["pageId"] == json!(page) && run["sizeId"] == json!(size)
                 && run["lockedElementIds"].as_array().is_some_and(|ids| ids.contains(&json!(id)))
         })
@@ -661,9 +693,6 @@ impl AppView {
             return;
         };
         let project = project_ref.id;
-        // PressEnter first inserts a newline. The input handler removes it,
-        // but its Change notification can arrive after Send. Read the current
-        // inputs synchronously rather than submit stale saved draft text.
         let live_texts: Vec<_> = self.saved_request_drafts.get(&owner).into_iter()
             .flat_map(|drafts| drafts.iter())
             .filter(|(key, _)| all_here || **key == selected_id)
@@ -697,6 +726,27 @@ impl AppView {
                 ((page, size) == scope).then(|| (id, target, page, size, draft.text.clone()))
             })
             .collect();
+        if requests.is_empty() {
+            let attachments_present = self
+                .request_draft_attachments
+                .get(&element_draft_field(selected_id))
+                .is_some_and(|list| !list.is_empty());
+            if !attachments_present {
+                return;
+            }
+        }
+        let fallback_entry = self
+            .element_request_target(selected_id)
+            .and_then(|target| {
+                let (page, size) =
+                    Self::element_request_scope_in_project(project_ref, selected_id, &target)?;
+                ((page, size) == scope).then_some((selected_id, target, page, size, String::new()))
+            });
+        let requests = if requests.is_empty() {
+            fallback_entry.into_iter().collect()
+        } else {
+            requests
+        };
         let Some((first, first_target, page, size, text)) = requests.first() else {
             return;
         };
@@ -719,7 +769,7 @@ impl AppView {
                 }
             }
         }
-        let prompt = if requests.len() == 1 {
+        let base_prompt = if requests.len() == 1 {
             text.trim().to_owned()
         } else {
             let items: Vec<_> = requests.iter().map(|(id, target, page, size, text)| {
@@ -734,10 +784,6 @@ impl AppView {
             }).collect();
             format!("{BATCH_REQUEST_PREFIX}{}", json!(items))
         };
-        if prompt.chars().count() > desegnos_core::limits::MAX_PROMPT_CHARS {
-            self.set_notice("Shorten the drafts or send them separately.", true, cx);
-            return;
-        }
         let area_rect = (requests.len() == 1 && !matches!(first_target, RequestTarget::Pointer { .. }))
             .then(|| self.element_request_target(*first))
             .flatten()
@@ -750,6 +796,16 @@ impl AppView {
                 visible.then(|| self.request_target_rect(&RequestTarget::Element {page,size:Some(size),id})).flatten()
             })
             .and_then(|bounds| page_local_request_rect(bounds, project_ref, page, size));
+        let generation_mode = project_ref.generation_mode;
+        let prompt = self.consume_composer_attachments_into_prompt(
+            &element_draft_field(selected_id),
+            base_prompt,
+            cx,
+        );
+        if prompt.chars().count() > desegnos_core::limits::MAX_PROMPT_CHARS {
+            self.set_notice("Shorten the drafts or send them separately.", true, cx);
+            return;
+        }
         let sent: BTreeMap<_, _> = requests
             .into_iter()
             .map(|(id, _, _, _, text)| (id, text))
@@ -758,7 +814,7 @@ impl AppView {
             "projectId": project, "pageId": page, "sizeId": size, "elementIds": ids,
             "areaRect": area_rect, "prompt": prompt, "history": null, "elementDraftTexts": sent,
             "expectedOwner": owner,
-            "generationMode": project_ref.generation_mode,
+            "generationMode": generation_mode,
             "variations": self.effective_request_variations(),
         });
         if !pointer_ids.is_empty() {
@@ -810,8 +866,6 @@ impl AppView {
         let texts = serde_json::from_value::<BTreeMap<ElementDraftKey, String>>(sent["texts"].clone())
             .unwrap_or_default();
         self.cache.remove(&key);
-        // A reply or clarification can be useful, but it did not apply the
-        // requested edit. Leave the draft available for another attempt.
         let succeeded = (run["status"] == "applied" && run["changed"] == true)
             || run["status"] == "variations";
         if !succeeded {
@@ -837,6 +891,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
+        if self.panel == Some("generation") {
+            return Vec::new();
+        }
         let owner = self.request_owner_id();
         if let Some(owner) = owner && !self.request_drafts_loaded.contains(&owner) {
             self.invoke(
@@ -1090,8 +1147,18 @@ impl AppView {
         let Some(draft) = self.request_draft.take() else {
             return;
         };
-        if text.trim().is_empty() {
+        let has_attachments = self
+            .request_draft_attachments
+            .get("request-draft")
+            .is_some_and(|list| !list.is_empty());
+        if text.trim().is_empty() && !has_attachments {
             self.request_draft = Some(draft);
+            return;
+        }
+        let final_prompt = self.consume_composer_attachments_into_prompt("request-draft", text, cx);
+        if final_prompt.chars().count() > desegnos_core::limits::MAX_PROMPT_CHARS {
+            self.request_draft = Some(draft);
+            self.set_notice("Shorten the request or remove attached files before sending.", true, cx);
             return;
         }
         let project = self.session.project();
@@ -1129,7 +1196,7 @@ impl AppView {
             "sizeId": size_id,
             "elementIds": element_ids,
             "areaRect": area_rect,
-            "prompt": text.trim(),
+            "prompt": final_prompt.trim(),
             "history": null,
             "expectedOwner": self.workspace["requestOwner"],
             "expectedScope": [session_id, self.workspace["activeAlternative"]],
@@ -1178,6 +1245,10 @@ impl AppView {
             .flex().flex_col().gap_2();
         for (index, conflict) in conflicts.iter().enumerate() {
             let target = conflict["target"].as_str().unwrap_or_default();
+            let summary = conflict["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let property = match conflict["property"].as_str().unwrap_or_default() {
                 "text" => "Text",
                 "name" => "Name",
@@ -1192,36 +1263,241 @@ impl AppView {
                 "layerTypeAndImage" => "Layer type and image",
                 property => property,
             };
-            let heading = format!("{target} · {property}");
-            let current = conflict_value(&conflict["current"]);
-            let proposal = conflict_value(&conflict["proposed"]);
-            copy.push_str(&format!("{heading}\nYour version\n{current}\nRequest proposal\n{proposal}\n\n"));
-            let excerpt = |text: &str| {
-                let mut chars = text.chars();
-                let mut excerpt: String = chars.by_ref().take(1400).collect();
-                if chars.next().is_some() { excerpt.push('…'); }
-                excerpt
+            let heading = if property.is_empty() {
+                target.to_owned()
+            } else {
+                format!("{target} - {property}")
             };
-            list = list.child(div().border_t_1().border_color(t.border).pt_2()
-                .flex().flex_col().gap_1()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(heading))
-                .child(div().text_xs().text_color(t.muted).child("Your version"))
+            let heading_row = div()
+                .flex()
+                .items_baseline()
+                .gap(px(crate::theme::SPACE_2))
                 .child(
-                    selectable_text(("inline-conflict-current", index), &excerpt(&current), window, cx)
+                    div()
                         .text_sm()
-                        .text_color(t.text),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(target.to_owned()),
                 )
-                .child(div().text_xs().text_color(t.muted).child("Request proposal"))
-                .child(
-                    selectable_text(("inline-conflict-proposal", index), &excerpt(&proposal), window, cx)
+                .when(!property.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted)
+                            .child(property.to_owned()),
+                    )
+                });
+            let has_diff = !conflict["current"].is_null() || !conflict["proposed"].is_null();
+            let mut item = div()
+                .border_t_1()
+                .border_color(t.border)
+                .pt_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(heading_row);
+            if let Some(summary_text) = summary {
+                copy.push_str(&format!("{heading}\n{summary_text}\n\n"));
+                item = item.child(
+                    selectable_text(("inline-conflict-summary", index), summary_text, window, cx)
                         .text_sm()
-                        .text_color(t.text),
-                ));
+                        .text_color(t.muted),
+                );
+            }
+            if has_diff {
+                let current = conflict_value(&conflict["current"]);
+                let proposal = conflict_value(&conflict["proposed"]);
+                copy.push_str(&format!("{heading}\nYour version\n{current}\nRequest proposal\n{proposal}\n\n"));
+                let excerpt = |text: &str| {
+                    let mut chars = text.chars();
+                    let mut excerpt: String = chars.by_ref().take(1400).collect();
+                    if chars.next().is_some() { excerpt.push('…'); }
+                    excerpt
+                };
+                item = item
+                    .child(div().text_xs().text_color(t.muted).child("Your version"))
+                    .child(
+                        selectable_text(("inline-conflict-current", index), &excerpt(&current), window, cx)
+                            .text_sm()
+                            .text_color(t.text),
+                    )
+                    .child(div().text_xs().text_color(t.muted).child("Request proposal"))
+                    .child(
+                        selectable_text(("inline-conflict-proposal", index), &excerpt(&proposal), window, cx)
+                            .text_sm()
+                            .text_color(t.text),
+                    );
+            }
+            list = list.child(item);
 
         }
-        header = header.child(self.button("inline-conflicts-copy", "Copy changes", move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-        }, cx));
+        let copied_label = if self
+            .cache
+            .get("inline-conflicts-copied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "Copied"
+        } else {
+            "Copy changes"
+        };
+        header = header.child(self.button(
+            "inline-conflicts-copy",
+            copied_label,
+            move |s, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                s.cache.insert("inline-conflicts-copied".into(), json!(true));
+                cx.spawn(async move |view, cx| {
+                    Timer::after(Duration::from_millis(1600)).await;
+                    let _ = view.update(cx, |s, cx| {
+                        s.cache.remove("inline-conflicts-copied");
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            },
+            cx,
+        ));
+        div().flex().flex_col().gap_2().child(header).child(list)
+    }
+
+    pub(super) fn render_proposed_layouts(
+        &self,
+        layouts: &[Value],
+        id_prefix: &str,
+        open_key: String,
+        open: bool,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = crate::theme::tokens(cx);
+        let toggle_id = format!("{id_prefix}-toggle");
+        let copy_id = format!("{id_prefix}-copy");
+        let copied_key = format!("{id_prefix}-copied");
+        let list_id = format!("{id_prefix}-list");
+        let label = if open {
+            "Hide proposed code".to_owned()
+        } else if layouts.len() == 1 {
+            "View proposed code".to_owned()
+        } else {
+            format!("View proposed code ({})", layouts.len())
+        };
+        let mut header = div().flex().items_center().justify_between().gap_2().child(
+            self.button(
+                &toggle_id,
+                &label,
+                move |s, _, cx| {
+                    s.cache.insert(open_key.clone(), json!(!open));
+                    cx.notify();
+                },
+                cx,
+            ),
+        );
+        if !open {
+            return div().child(header);
+        }
+        let mut copy = String::new();
+        let mut list = div()
+            .id(SharedString::from(list_id))
+            .max_h(px(height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let excerpt = |text: &str| {
+            let mut chars = text.chars();
+            let mut out: String = chars.by_ref().take(1200).collect();
+            if chars.next().is_some() {
+                out.push('…');
+            }
+            out
+        };
+        for (index, layout) in layouts.iter().enumerate() {
+            let page_name = layout["pageName"].as_str().unwrap_or("Page");
+            let size_name = layout["sizeName"].as_str().unwrap_or("Layout");
+            let heading = format!("{page_name} - {size_name}");
+            let html = layout["html"].as_str().unwrap_or_default();
+            let css = layout["css"].as_str().unwrap_or_default();
+            let js = layout["js"].as_str().unwrap_or_default();
+            copy.push_str(&format!("=== {heading} ===\n"));
+            let mut item = div()
+                .border_t_1()
+                .border_color(t.border)
+                .pt_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(crate::theme::SPACE_2))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(page_name.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted)
+                                .child(size_name.to_owned()),
+                        ),
+                );
+            for (part, text) in [("HTML", html), ("CSS", css), ("JS", js)] {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                copy.push_str(&format!("--- {part} ---\n{text}\n"));
+                item = item
+                    .child(div().text_xs().text_color(t.muted).child(part))
+                    .child(
+                        selectable_text(
+                            SharedString::from(format!("{id_prefix}-{part}-{index}")),
+                            &excerpt(text),
+                            window,
+                            cx,
+                        )
+                        .text_xs()
+                        .text_color(t.text),
+                    );
+            }
+            list = list.child(item);
+        }
+        let copied_label = if self
+            .cache
+            .get(&copied_key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "Copied"
+        } else {
+            "Copy code"
+        };
+        let copied_key_click = copied_key.clone();
+        header = header.child(self.button(
+            &copy_id,
+            copied_label,
+            move |s, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                s.cache.insert(copied_key_click.clone(), json!(true));
+                let reset_key = copied_key_click.clone();
+                cx.spawn(async move |view, cx| {
+                    Timer::after(Duration::from_millis(1600)).await;
+                    let _ = view.update(cx, |s, cx| {
+                        s.cache.remove(&reset_key);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            },
+            cx,
+        ));
         div().flex().flex_col().gap_2().child(header).child(list)
     }
 
@@ -1286,6 +1562,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        if self.panel == Some("generation") {
+            return None;
+        }
         let state = self.cache.get("inline-edit")?.clone();
         if state["projectId"] != json!(self.session.project().id) {
             return None;
@@ -1333,24 +1612,42 @@ impl AppView {
         let view_height = (f64::from(window.viewport_size().height) - TOP - 24.).max(160.);
         let card_width = 400.0_f64.min((view_width - 16.).max(220.));
         let conflicts = state["conflicts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let proposed_layouts = state["proposedLayouts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let run_id = state["runId"].as_str().unwrap_or_default();
         let conflict_key = format!("inline-conflicts-open:{run_id}");
         let conflicts_open = !conflicts.is_empty() && self.cache.get(&conflict_key) != Some(&json!(false));
+        let proposed_key = format!("inline-proposed-open:{run_id}");
+        let proposed_open = !proposed_layouts.is_empty()
+            && state["changed"] != true
+            && self.cache.get(&proposed_key).and_then(Value::as_bool).unwrap_or(false);
         let history = state["history"].as_array().map(Vec::as_slice).unwrap_or_default();
         let chat_height = (view_height * 0.34).clamp(54., 210.);
         let conflict_height = (view_height * 0.24).clamp(48., 160.);
+        let proposed_height = (view_height * 0.22).clamp(48., 150.);
         let est_height = (if status == "working" { 86. } else { 147. })
             + chat_height.min(52. * history.len() as f64)
             + if conflicts_open { conflict_height + 28. }
                 else if !conflicts.is_empty() { 40. }
+                else { 0. }
+            + if proposed_open { proposed_height + 28. }
+                else if !proposed_layouts.is_empty() && state["changed"] != true { 40. }
                 else { 0. };
-        let max_left = (view_width - card_width - 8.).max(8.);
-        let max_top = (view_height - est_height - 8.).max(8.);
+        let min_left = if self.panels_hidden {
+            8.
+        } else {
+            f64::from(super::tool_flyout_left(self.show_rulers))
+        };
+        let min_top = if self.show_rulers { 28. } else { 8. };
+        let max_left = (view_width - card_width - 8.).max(min_left);
+        let max_top = (view_height - est_height - 8.).max(min_top);
         let (left, top) = if let Some(pos) = self.cache.get("inline-bar-pos").and_then(Value::as_array)
             && pos.len() == 2
             && let (Some(px_x), Some(px_y)) = (pos[0].as_f64(), pos[1].as_f64())
         {
-            (px_x.clamp(8., max_left), px_y.clamp(8., max_top))
+            (px_x.clamp(min_left, max_left), px_y.clamp(min_top, max_top))
         } else if let Some(bounds) = anchor_bounds {
             let target_left = to_x - LEFT + bounds.x * zoom;
             let target_right = target_left + bounds.width * zoom;
@@ -1361,20 +1658,22 @@ impl AppView {
             let right = target_right + 12.;
             let left_side = target_left - card_width - 12.;
             if below + est_height <= view_height - 8. {
-                (target_left.clamp(8., max_left), below.max(8.))
-            } else if above >= 8. {
-                (target_left.clamp(8., max_left), above)
+                (target_left.clamp(min_left, max_left), below.max(min_top))
+            } else if above >= min_top {
+                (target_left.clamp(min_left, max_left), above)
             } else if right + card_width <= view_width - 8. {
-                (right, target_top.clamp(8., max_top))
-            } else if left_side >= 8. {
-                (left_side, target_top.clamp(8., max_top))
+                (right.max(min_left), target_top.clamp(min_top, max_top))
+            } else if left_side >= min_left {
+                (left_side, target_top.clamp(min_top, max_top))
             } else {
-                (12., max_top)
+                (min_left, max_top)
             }
         } else {
-            (((view_width - card_width) / 2.).max(8.), max_top)
+            (((view_width - card_width) / 2.).max(min_left), max_top)
         };
         let mut card = div()
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .flex()
             .flex_col()
             .gap_2()
@@ -1388,6 +1687,25 @@ impl AppView {
             .opacity(if focused || !conflicts.is_empty() { 1.0 } else { 0.72 })
             .max_h(px((view_height - 16.) as f32))
             .overflow_hidden()
+            .child(
+                gpui::canvas(
+                    {
+                        let registry = self.open_request_composer_bounds.clone();
+                        move |painted: Bounds<Pixels>, _, _| {
+                            registry
+                                .borrow_mut()
+                                .push(("inline-followup".into(), painted));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                s.drop_files_on_request_composer("inline-followup".into(), paths.paths().to_vec(), cx);
+                cx.stop_propagation();
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                 if s.cache.insert("inline-bar-focused".into(), json!(true)) != Some(json!(true)) {
                     cx.notify();
@@ -1510,7 +1828,61 @@ impl AppView {
                     conflicts, conflict_key, conflicts_open, conflict_height as f32, window, cx,
                 ));
             }
+            if !proposed_layouts.is_empty() && state["changed"] != true {
+                card = card.child(self.render_proposed_layouts(
+                    proposed_layouts,
+                    "inline-proposed-code",
+                    proposed_key,
+                    proposed_open,
+                    proposed_height as f32,
+                    window,
+                    cx,
+                ));
+            }
             let mut actions = div().flex().flex_wrap().items_center().gap_2().flex_none();
+            let busy = self.inline_request_busy();
+            let mut action_ring_handles: Vec<FocusHandle> = Vec::new();
+            if !proposed_layouts.is_empty() && state["changed"] != true {
+                let override_state = state.clone();
+                actions = actions.child(self.focusable_panel_button(
+                    "inline-edit-override",
+                    "Apply anyway",
+                    false,
+                    busy,
+                    move |s, window, cx| {
+                        s.apply_inline_proposed_code_action(&override_state, window, cx);
+                    },
+                    cx,
+                ));
+                if !busy
+                    && let Some(h) = self.panel_button_focus_handle("inline-edit-override")
+                {
+                    action_ring_handles.push(h);
+                }
+            }
+            if Self::inline_request_has_error(&state)
+                && Self::extract_retry_request_payload(&state).is_some()
+            {
+                let retry_state = state.clone();
+                actions = actions.child(self.focusable_panel_button(
+                    "inline-edit-retry",
+                    "Retry",
+                    false,
+                    busy,
+                    move |s, window, cx| {
+                        s.cache
+                            .insert("pending-retry-focus".into(), json!("inline-edit-retry"));
+                        s.retry_inline_request(&retry_state, window, cx);
+                    },
+                    cx,
+                ));
+                self.restore_pending_retry_focus("inline-edit-retry", busy, window);
+                if !busy
+                    && let Some(h) = self.panel_button_focus_handle("inline-edit-retry")
+                {
+                    action_ring_handles.push(h);
+                }
+            }
             if status == "variations" {
                 let project_id = self.session.project().id;
                 let discard_run_id = run_id.to_owned();
@@ -1595,8 +1967,26 @@ impl AppView {
                     {
                         super::inline_text::drop_entered_newline(input, window, cx);
                         let prompt = input.read(cx).value().trim().to_owned();
-                        if !prompt.is_empty() {
-                            s.send_inline_followup(prompt, window, cx);
+                        let has_att = s
+                            .request_draft_attachments
+                            .get("inline-followup")
+                            .is_some_and(|l| !l.is_empty());
+                        if !prompt.is_empty() || has_att {
+                            if s.composer_prompt_exceeds_limit("inline-followup", &prompt) {
+                                s.set_notice(
+                                    "Shorten the reply or attach smaller files.",
+                                    true,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                return;
+                            }
+                            let merged = s.consume_composer_attachments_into_prompt(
+                                "inline-followup",
+                                prompt,
+                                cx,
+                            );
+                            s.send_inline_followup(merged, window, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -1604,17 +1994,18 @@ impl AppView {
                 .detach();
             }
             let send_input = input.clone();
-            let busy = self.inline_request_busy();
             let (scope_picker, scope_handles) =
                 self.request_scope_picker("inline-followup-scope", busy, cx);
             let send_handle =
                 self.fields.control_handle("inline-followup-send".into(), !busy, cx);
-            let mut ring = vec![input.read(cx).focus_handle(cx)];
+            let mut ring = action_ring_handles;
+            ring.push(input.read(cx).focus_handle(cx));
             ring.extend(scope_handles);
             if !busy {
                 ring.push(send_handle.clone());
             }
             self.fields.push_composer_ring(ring);
+            let followup_attachments = self.render_composer_attachment_chips("inline-followup", cx);
             let followup = div()
                 .flex()
                 .flex_col()
@@ -1630,6 +2021,7 @@ impl AppView {
                         .bg(t.surface_raised)
                         .child(Input::new(&input).appearance(false).w_full().h(px(72.))),
                 )
+                .when_some(followup_attachments, |d, chips| d.child(chips))
                 .child(
                     div()
                         .w_full()
@@ -1646,8 +2038,25 @@ impl AppView {
                                 busy,
                                 move |s, window, cx| {
                                     let prompt = send_input.read(cx).value().trim().to_owned();
-                                    if !prompt.is_empty() {
-                                        s.send_inline_followup(prompt, window, cx);
+                                    let has_att = s
+                                        .request_draft_attachments
+                                        .get("inline-followup")
+                                        .is_some_and(|l| !l.is_empty());
+                                    if !prompt.is_empty() || has_att {
+                                        if s.composer_prompt_exceeds_limit("inline-followup", &prompt) {
+                                            s.set_notice(
+                                                "Shorten the reply or attach smaller files.",
+                                                true,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let merged = s.consume_composer_attachments_into_prompt(
+                                            "inline-followup",
+                                            prompt,
+                                            cx,
+                                        );
+                                        s.send_inline_followup(merged, window, cx);
                                     }
                                 },
                                 cx,
@@ -1664,6 +2073,160 @@ impl AppView {
                 .left(px(left as f32))
                 .top(px(top as f32))
                 .child(card))
+    }
+
+    pub(super) fn inline_request_has_error(state: &Value) -> bool {
+        state["status"] == "failed"
+            || (state["status"] == "review" && state["changed"] != true)
+            || state["error"]
+                .as_str()
+                .is_some_and(|err| !err.trim().is_empty())
+            || (state["status"] == "variations"
+                && state["variations"].as_array().is_some_and(|vars| {
+                    vars.iter().any(|variation| {
+                        variation["status"] == "failed"
+                            || variation["error"]
+                                .as_str()
+                                .is_some_and(|err| !err.trim().is_empty())
+                    })
+                }))
+    }
+
+    pub(super) fn extract_retry_request_payload(state: &Value) -> Option<(String, Vec<Value>)> {
+        let history = state["history"].as_array()?;
+        let idx = history.iter().rposition(|turn| {
+            turn["role"] == "user"
+                && turn["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|text| !text.is_empty())
+        })?;
+        let prompt = history[idx]["text"].as_str()?.trim().to_owned();
+        let mut prior = history[..idx].to_vec();
+        while prior.last().is_some_and(|turn| turn["role"] == "divider") {
+            prior.pop();
+        }
+        Some((prompt, prior))
+    }
+
+    pub(super) fn retry_inline_request(
+        &mut self,
+        state: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_request_busy() {
+            return;
+        }
+        let Some((prompt, prior_history)) = Self::extract_retry_request_payload(state) else {
+            return;
+        };
+        let project_id = self.session.project().id;
+        let page_id = state["pageId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let size_id = state["sizeId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let expected_owner = if state["owner"].is_null() {
+            json!(self.request_owner_id())
+        } else {
+            state["owner"].clone()
+        };
+        let generation_mode = if state["generationMode"].is_null() {
+            json!(self.session.project().generation_mode)
+        } else {
+            state["generationMode"].clone()
+        };
+        let requested_variations = state["variationCount"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|v| matches!(v, 1 | 3))
+            .or_else(|| {
+                (state["variations"].as_array().is_some_and(|v| v.len() == 3)
+                    || state["variationFinishReasons"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == 3))
+                .then_some(3)
+            })
+            .unwrap_or(1);
+        let variations = if generation_mode == json!("global") {
+            1u8
+        } else {
+            requested_variations
+        };
+        let retry_thread_id = state["threadId"]
+            .as_str()
+            .or_else(|| state["requestId"].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let mut request_args = json!({
+            "projectId": project_id,
+            "pageId": state["pageId"],
+            "sizeId": state["sizeId"],
+            "areaRect": state["areaRect"],
+            "elementIds": state["elementIds"],
+            "prompt": prompt,
+            "history": if prior_history.is_empty() {
+                Value::Null
+            } else {
+                Value::Array(prior_history)
+            },
+            "retryThreadId": retry_thread_id,
+            "expectedOwner": expected_owner,
+            "generationMode": generation_mode,
+            "variations": variations,
+        });
+        if state["pointerIds"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            request_args["pointerIds"] = state["pointerIds"].clone();
+        }
+        self.cache
+            .remove(&format!("inline-dismissed:{project_id}"));
+        let pending = super::code_drawer::PendingAfterCodeApply {
+            project: project_id,
+            request_args,
+            notice: None,
+            clear_request_draft: false,
+            clear_inline_followup: false,
+            clear_open_element_request: false,
+        };
+        self.run_request_after_code_drafts(page_id.zip(size_id), pending, window, cx);
+    }
+
+    pub(super) fn apply_inline_proposed_code_action(
+        &mut self,
+        state: &Value,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_request_busy() {
+            return;
+        }
+        let Some(layouts) = state["proposedLayouts"].as_array().filter(|l| !l.is_empty()) else {
+            return;
+        };
+        let project_id = self.session.project().id;
+        let expected_owner = if state["owner"].is_null() {
+            json!(self.request_owner_id())
+        } else {
+            state["owner"].clone()
+        };
+        let thread_id = state["threadId"]
+            .as_str()
+            .or_else(|| state["requestId"].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        self.invoke(
+            "apply_inline_proposed_code",
+            json!({
+                "projectId": project_id,
+                "expectedOwner": expected_owner,
+                "threadId": thread_id,
+                "layouts": layouts,
+            }),
+            cx,
+        );
     }
 
     fn send_inline_followup(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1683,7 +2246,6 @@ impl AppView {
                 "prompt": prompt,
                 "expectedOwner": state["owner"],
                 "generationMode": generation_mode,
-                // Reply has no variation selector or upfront estimate.
                 "variations": 1,
             }),
             notice: None,
@@ -2220,6 +2782,8 @@ impl AppView {
 
             let frame = div()
                 .id(SharedString::from(format!("inline-variation-frame-{index}")))
+                .occlude()
+                .cursor(CursorStyle::Arrow)
                 .absolute()
                 .left(px(screen_left as f32))
                 .top(px((screen_top - header_h) as f32))
@@ -2368,10 +2932,6 @@ impl AppView {
         (picker, enabled_handles)
     }
 
-    /// UI-only card anchor. Use the same live oriented geometry that
-    /// presents the editor selection (including auto-fit groups and the
-    /// released drag projection). This must not redefine request scope,
-    /// edit validation bounds, or saved target identity.
     fn request_card_target_rect(&self,target:&RequestTarget)->Option<Rect>{
         let RequestTarget::Element{page,size,id}=target else{
             return self.request_target_rect(target);
@@ -2383,8 +2943,6 @@ impl AppView {
             .or_else(||self.hits.iter().find(|h|matches(h)).cloned())?;
         let artboard=(hit.page,hit.size);
         let quad=if let Some(group)=self.auto_fit_group_quad(&hit){group}else{
-            // A hidden or boxless element remains a legal Request target,
-            // but its prior model/DOM bounds are not a current visible box.
             if self.is_dormant_hit(&hit)||self.cef_canvas.is_hidden_in_dom(artboard,*id)||!hit.painted{return None;}
             self.scene_quad_for(&hit)
         };
@@ -2414,8 +2972,13 @@ impl AppView {
         let position_key = id.map_or_else(|| "request-draft-pos".to_owned(), |id| format!("request-draft-pos:{id}"));
         let focus_on_open = id.is_none() || self.input_router.overlays.open_element_request() == id;
         let initial_text = element.as_ref().map(|(_, draft)| draft.text.as_str()).unwrap_or_default();
-        let draft_empty = !self.fields.contains(&key)
-            || self.fields.value(&key, cx).trim().is_empty();
+        let has_attachments = self
+            .request_draft_attachments
+            .get(&key)
+            .is_some_and(|list| !list.is_empty());
+        let draft_empty = (!self.fields.contains(&key)
+            || self.fields.value(&key, cx).trim().is_empty())
+            && !has_attachments;
         let target_selected = request_draft_target_selected(
             &draft, self.selected, &self.additional, self.boundary, self.reference, self.pointer,
         );
@@ -2437,9 +3000,6 @@ impl AppView {
             .as_ref()
             .map(|area| area.shape.bounds())
             .or(anchor)
-            // A selected hidden or boxless layer still owns a valid Request.
-            // Position its card beside that exact artboard, not a different
-            // active layout. This is UI placement only (no fabricated areaRect).
             .or_else(|| draft.targets.iter().find_map(|target| {
                 target_layout_in_project(self.session.project(), target)
                     .and_then(|(page, size)| self.canvas_target_rect(self.session.project(), page, size, None))
@@ -2520,9 +3080,6 @@ impl AppView {
         };
         let element_request = draft.area.is_none()
             && matches!(draft.targets.as_slice(), [RequestTarget::Element { .. }]);
-        // Rulers and the floating tool strip are painted above the canvas.
-        // Their hit regions are not usable composer space. Reserve them and
-        // the status/dock edges before choosing an initial position.
         let ruler = if self.show_rulers { f64::from(super::view::RULER) } else { 0. };
         let min_left = if element_request && !self.panels_hidden {
             (20. + f64::from(crate::theme::SPACE_4) + 44. + f64::from(crate::theme::SPACE_3))
@@ -2539,6 +3096,7 @@ impl AppView {
         let compact = element_request && width < base_width;
         let show_variation_estimate = self.effective_request_variations() == 3;
         let height = REQUEST_EDITOR_HEIGHT
+            + if has_attachments { 30. } else { 0. }
             + if show_variation_estimate { 22. } else { 0. }
             + if overlay_action.is_some() || scroll_action.is_some() { 32. } else { 0. }
             + if compact {
@@ -2558,8 +3116,6 @@ impl AppView {
         let initial = if element_anchor {
             request_card_inside_bounds(target, (width, height), limits)
         } else {
-            // Drawn areas, pointers, references and unpainted elements retain
-            // their existing placement/fallback; no fabricated target box.
             let right = target.x + target.width + 10.;
             let above = target.y - height - 6.;
             let left = if right <= max_left {
@@ -2594,7 +3150,7 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let save = crate::ui::primary_button(SharedString::from(format!("{ctrl_prefix}save")), "Send", cx);
         let busy = self.inline_request_busy() || self.request_draft_scope_changing();
-        let send_enabled = !text.trim().is_empty() && !busy;
+        let send_enabled = (!text.trim().is_empty() || has_attachments) && !busy;
         let send_handle = self
             .fields
             .control_handle(format!("{ctrl_prefix}save"), send_enabled, cx);
@@ -2781,7 +3337,13 @@ impl AppView {
                     cx.notify();
                 }),
             );
+        let attachment_chips = self.render_composer_attachment_chips(&key, cx);
+        let drop_key = key.clone();
+        let bounds_key = key.clone();
+        let bounds_registry = self.open_request_composer_bounds.clone();
         let card = div()
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .size_full()
             .overflow_hidden()
             .flex()
@@ -2794,6 +3356,23 @@ impl AppView {
             .shadow_lg()
             .opacity(if active { 1.0 } else { 0.55 })
             .p(px(crate::theme::POPUP_PADDING))
+            .child(
+                gpui::canvas(
+                    move |painted: Bounds<Pixels>, _, _| {
+                        bounds_registry
+                            .borrow_mut()
+                            .push((bounds_key.clone(), painted));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_drop::<ExternalPaths>(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                s.drop_files_on_request_composer(drop_key.clone(), paths.paths().to_vec(), cx);
+                cx.stop_propagation();
+            }))
             .child(handle)
             .when(active, |card| {
                 let ctrl_prefix_key = ctrl_prefix.clone();
@@ -2823,6 +3402,7 @@ impl AppView {
                             .w_full()
                             .h(px(REQUEST_EDITOR_INPUT_HEIGHT)),
                     )
+                    .when_some(attachment_chips, |card, chips| card.child(chips))
                     .when_some(variation_estimate, |card, (label, over_limit)| {
                         card.child(
                             div()
@@ -2939,6 +3519,311 @@ impl AppView {
             .child(card.id(SharedString::from(key)));
         Some(div().absolute().size_full().children(connector)
             .child(positioned))
+    }
+
+    pub(super) fn request_composer_at_point(&self, point: Point<Pixels>) -> Option<String> {
+        self.open_request_composer_bounds
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(_, bounds)| bounds.contains(&point))
+            .map(|(key, _)| key.clone())
+    }
+
+    pub(super) fn drop_files_on_request_composer(
+        &mut self,
+        composer_key: String,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cache.remove("file-drop-target").is_some() {
+            cx.notify();
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let project = self.session.project().id;
+        let session_id = self.workspace["history"]["sessionId"].clone();
+        cx.spawn(async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut loaded = Vec::new();
+                    for path in paths.into_iter().take(desegnos_core::limits::MAX_REQUEST_ATTACHMENTS + 1) {
+                        let file_name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let meta = std::fs::metadata(&path)
+                            .map_err(|_| anyhow::anyhow!("Could not read {file_name}."))?;
+                        anyhow::ensure!(
+                            meta.len() <= desegnos_core::limits::MAX_REQUEST_FILE_BYTES as u64,
+                            "{file_name} exceeds the request attachment size limit."
+                        );
+                        let bytes = std::fs::read(&path)
+                            .map_err(|_| anyhow::anyhow!("Could not read {file_name}."))?;
+                        if image::guess_format(&bytes).is_ok()
+                            || path.extension().is_some_and(|s| s.eq_ignore_ascii_case("svg"))
+                        {
+                            let (uri, width, height) = super::files::read_picture(&path)?;
+                            let source_path = path.to_string_lossy().into_owned();
+                            loaded.push(DraftComposerAttachment {
+                                name: file_name,
+                                payload: DraftAttachmentPayload::Picture {
+                                    uri,
+                                    width,
+                                    height,
+                                    source_path,
+                                },
+                            });
+                        } else {
+                            let text = String::from_utf8(bytes).map_err(|_| {
+                                anyhow::anyhow!(
+                                    "{file_name} is not a supported image or plain text file."
+                                )
+                            })?;
+                            anyhow::ensure!(
+                                !text.trim().is_empty(),
+                                "{file_name} is empty."
+                            );
+                            anyhow::ensure!(
+                                text.chars().count() <= desegnos_core::limits::MAX_PROMPT_CHARS,
+                                "{file_name} is too long to attach to a request."
+                            );
+                            loaded.push(DraftComposerAttachment {
+                                name: file_name,
+                                payload: DraftAttachmentPayload::Text(text),
+                            });
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(loaded)
+                })
+                .await;
+            let _ = app.update(cx, |s, cx| {
+                if s.session.project().id != project
+                    || s.workspace["history"]["sessionId"] != session_id
+                {
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        let list = s
+                            .request_draft_attachments
+                            .entry(composer_key)
+                            .or_default();
+                        for item in items {
+                            if list.len() >= desegnos_core::limits::MAX_REQUEST_ATTACHMENTS {
+                                s.set_notice(
+                                    "A request holds at most 8 context attachments.",
+                                    true,
+                                    cx,
+                                );
+                                break;
+                            }
+                            list.push(item);
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        s.set_notice(&format!("Couldn't attach file: {e}"), true, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_composer_attachment_chips(
+        &self,
+        composer_key: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let items = self.request_draft_attachments.get(composer_key)?;
+        if items.is_empty() {
+            return None;
+        }
+        let t = crate::theme::tokens(cx);
+        let mut row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.));
+        for (idx, item) in items.iter().enumerate() {
+            let icon_name = match item.payload {
+                DraftAttachmentPayload::Picture { .. } => "image",
+                DraftAttachmentPayload::Text(_) => "tool-note",
+            };
+            let key_owned = composer_key.to_owned();
+            let chip = div()
+                .id(SharedString::from(format!(
+                    "request-attachment-chip-{composer_key}-{idx}"
+                )))
+                .max_w(px(172.))
+                .h(px(22.))
+                .px(px(6.))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .bg(t.surface_muted)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(crate::icons::icon(icon_name, 11., t.muted))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(t.text)
+                        .child(item.name.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "request-attachment-remove-{composer_key}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(t.muted)
+                        .hover(move |d| d.text_color(t.text))
+                        .child("×")
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(list) = s.request_draft_attachments.get_mut(&key_owned) {
+                                if idx < list.len() {
+                                    list.remove(idx);
+                                }
+                                if list.is_empty() {
+                                    s.request_draft_attachments.remove(&key_owned);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            row = row.child(chip);
+        }
+        Some(row)
+    }
+
+    pub(super) fn composer_prompt_exceeds_limit(
+        &self,
+        composer_key: &str,
+        base_prompt: &str,
+    ) -> bool {
+        let mut count = base_prompt.trim().chars().count();
+        if let Some(attachments) = self.request_draft_attachments.get(composer_key)
+            && !attachments.is_empty()
+        {
+            if count == 0 {
+                count = "Use the attached context to update this design.".chars().count();
+            }
+            for att in attachments {
+                match &att.payload {
+                    DraftAttachmentPayload::Text(text) => {
+                        count += 40 + att.name.chars().count() + text.trim().chars().count();
+                    }
+                    DraftAttachmentPayload::Picture { .. } => {
+                        count += 48 + att.name.chars().count();
+                    }
+                }
+            }
+        }
+        count > desegnos_core::limits::MAX_PROMPT_CHARS
+    }
+
+    pub(super) fn consume_composer_attachments_into_prompt(
+        &mut self,
+        composer_key: &str,
+        base_prompt: String,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Some(attachments) = self.request_draft_attachments.remove(composer_key) else {
+            return base_prompt;
+        };
+        if attachments.is_empty() {
+            return base_prompt;
+        }
+        let mut out = base_prompt.trim().to_owned();
+        if out.is_empty() {
+            out.push_str("Use the attached context to update this design.");
+        }
+        let max_right = self
+            .session
+            .project()
+            .pages
+            .iter()
+            .flat_map(|p| &p.sizes)
+            .map(|s| s.x + f64::from(s.width))
+            .chain(
+                self.session
+                    .project()
+                    .reference
+                    .iter()
+                    .map(|r| r.rect.x + r.rect.width),
+            )
+            .fold(0.0_f64, f64::max);
+        let mut ref_y = 0.0_f64;
+        for att in attachments {
+            match att.payload {
+                DraftAttachmentPayload::Text(text) => {
+                    out.push_str(&format!(
+                        "\n\n<attached-file name=\"{}\">\n{}\n</attached-file>",
+                        att.name,
+                        text.trim()
+                    ));
+                }
+                DraftAttachmentPayload::Picture {
+                    uri,
+                    width,
+                    height,
+                    source_path,
+                } => {
+                    let scale = (480. / width.max(1) as f64).min(1.);
+                    let w = width.max(1) as f64 * scale;
+                    let h = height.max(1) as f64 * scale;
+                    let ref_id = Uuid::new_v4();
+                    let label = if att.name.trim().is_empty() {
+                        source_path
+                    } else {
+                        att.name.clone()
+                    };
+                    self.execute(
+                        Command::AddReferenceItem {
+                            item: desegnos_core::ReferenceItem {
+                                id: ref_id,
+                                rect: Rect {
+                                    x: max_right + 48.0,
+                                    y: ref_y,
+                                    width: w,
+                                    height: h,
+                                },
+                                kind: desegnos_core::ReferenceKind::Image {
+                                    artwork: None,
+                                    picture: Uuid::nil(),
+                                    name: label.clone(),
+                                },
+                            },
+                            picture_data_uri: Some(uri),
+                        },
+                        cx,
+                    );
+                    ref_y += h + 24.0;
+                    if let Some(draft) = &mut self.request_draft {
+                        let target = RequestTarget::Reference { id: ref_id };
+                        if !draft.targets.contains(&target) {
+                            draft.targets.push(target);
+                        }
+                    }
+                    out.push_str(&format!(
+                        "\n\n[Attached reference image: \"{}\" (reference item {})]",
+                        label, ref_id
+                    ));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -3120,13 +4005,11 @@ pub(in crate::app) fn variation_strip_origin_for_zoom(
         !occupied.iter().any(|r| rects_intersect(candidate, *r))
     };
 
-    // (a) Directly right of the target boundary.
     let direct_x = boundary.x + boundary.width + eff_gap;
     if is_free(direct_x, boundary.y) {
         return (direct_x, boundary.y);
     }
 
-    // (b) Right of the rightmost occupied rect overlapping the strip's vertical band.
     let band_top = boundary.y - eff_header_h;
     let band_bottom = boundary.y + eff_h;
     let max_band_right = occupied
@@ -3139,7 +4022,6 @@ pub(in crate::app) fn variation_strip_origin_for_zoom(
         return (band_x, boundary.y);
     }
 
-    // (c) Below all occupied rects overlapping the boundary's horizontal span.
     let max_col_bottom = occupied
         .iter()
         .filter(|r| r.x < boundary.x + strip_w && r.x + r.width > boundary.x)
@@ -3150,7 +4032,6 @@ pub(in crate::app) fn variation_strip_origin_for_zoom(
         return (boundary.x, below_y);
     }
 
-    // (d) Global rightmost fallback.
     let global_max_right = occupied
         .iter()
         .map(|r| r.x + r.width)
@@ -3424,10 +4305,6 @@ fn conflict_value(value: &Value) -> String {
     }
 }
 
-/// Work in visible canvas pixels. If both intervals can contain the
-/// whole card, center it inside the selection and the canvas. For a small
-/// or partially visible target, center on its visible portion before
-/// clamping the usable composer. An offscreen target uses the nearest edge.
 fn request_card_inside_bounds(
     target: Rect, card: (f64,f64), limits:(f64,f64,f64,f64),
 )->(f64,f64){
@@ -3449,9 +4326,6 @@ fn request_card_inside_bounds(
         axis(target.y,target.height,card.1,limits.2,limits.3))
 }
 
-/// The overview map occupies the bottom-right corner only. Keep the
-/// card usable by taking the nearest feasible position above or beside
-/// it, instead of reserving the full right or bottom stripe.
 fn request_card_clear_minimap(
     position: (f64, f64),
     card: (f64, f64),
@@ -3551,8 +4425,6 @@ mod tests {
         let target=Rect{x:100.,y:100.,width:440.,height:240.};
         let initial=super::request_card_inside_bounds(target,size,limits);
         assert_eq!(initial,(172.,142.));
-        // The old and new target positions differ; recompute, never keep
-        // a stale screen/card offset or anchor to another artboard.
         let moved=Rect{x:550.,y:10.,width:420.,height:240.};
         let next=super::request_card_inside_bounds(moved,size,limits);
         assert!(next.0>=moved.x&&next.0+size.0<=moved.x+moved.width);
@@ -3578,7 +4450,6 @@ mod tests {
         assert_eq!(request_card_clear_minimap((200., 200.), card, limits, map), (200., 200.));
         assert_eq!(request_card_clear_minimap((690., 420.), card, limits, map), (690., 306.));
         assert_eq!(request_card_clear_minimap((520., 440.), card, limits, map), (506., 440.));
-        // Even with a very narrow canvas the card can move above the map.
         let narrow = (78., 78., 36., 420.);
         let narrow_map = Rect { x: 8., ..map };
         assert_eq!(request_card_clear_minimap((78., 400.), (112., 256.), narrow, narrow_map), (78., 206.));
@@ -3628,8 +4499,6 @@ mod tests {
         let state = serde_json::json!({"pageId":page_id,"sizeId":mobile_id,"areaRect":local});
         assert_eq!(super::active_request_world_rect(&project, &state), Some(world));
 
-        // When a running request targets an element whose current live position moved
-        // since the original Request History snapshot, the outline uses the current position.
         let el_id = Uuid::new_v4();
         let moved_world = Rect { x: -320., y: 240., width: 210., height: 95. };
         let state_with_el = serde_json::json!({
@@ -3644,7 +4513,6 @@ mod tests {
             }),
             Some(moved_world)
         );
-        // Pure area requests without element targets still use the drawn areaRect.
         assert_eq!(
             super::resolve_active_request_rect(&project, &state, |_, _, _| None),
             Some(world)
@@ -3987,7 +4855,6 @@ mod tests {
         assert_eq!(super::format_request_turn_for_display(&source, "user", &batch), displayed);
         assert!(source.pages[0].size(size_id).unwrap().elements().is_empty());
 
-        // Single request stays unchanged.
         assert_eq!(
             super::format_request_turn_for_display(&project, "user", "Make the button blue"),
             "Make the button blue"
@@ -4112,8 +4979,6 @@ mod tests {
         )
         .unwrap();
         let desktop = project.pages[0].sizes[0].rect();
-        // Add Tablet and Phone artboards directly to the right of Desktop,
-        // plus an existing Reference item further right.
         let tablet_x = desktop.x + desktop.width + 80.;
         let phone_x = tablet_x + 768. + 80.;
         let mut tablet = project.pages[0].sizes[0].clone();
@@ -4161,7 +5026,6 @@ mod tests {
         assert!(r1.x >= r0.x + r0.width + 48.);
         assert!(r2.x >= r1.x + r1.width + 48.);
 
-        // Pinning into an occupied spot shifts into free space.
         let pin1 = super::variation_pin_world_rect(&project, tablet_rect);
         assert!(!super::rects_intersect(pin1, tablet_rect));
         assert!(!super::rects_intersect(pin1, phone_rect));
@@ -4251,9 +5115,6 @@ mod tests {
             }
         }
 
-        // An origin directly to the right of Phone is valid at zoom 0.50,
-        // but zooming out to 0.37 expands projected card width into Coral,
-        // so variation_strip_is_free_for_zoom must trigger recomputation.
         let origin_at_half = super::variation_strip_origin_for_zoom(&project, phone, 3, 0.50);
         assert!(super::variation_strip_is_free_for_zoom(&project, phone, origin_at_half, 3, 0.50));
         assert!(
@@ -4261,9 +5122,6 @@ mod tests {
             "origin {origin_at_half:?} must be invalidated when zooming out to 0.37"
         );
 
-        // Pinning candidates 0, 1, and 2 at zoom 0.37 must place references in
-        // genuinely free world space outside the active projected strip so the
-        // strip origin and all button screen rects remain 100% stationary.
         let zoom = 0.37;
         let camera = [120., 80., zoom];
         let origin_before = super::variation_strip_origin_for_zoom(&project, phone, 3, zoom);

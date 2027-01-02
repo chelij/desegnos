@@ -110,6 +110,52 @@ pub(crate) fn safe_archive_name(name: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+fn is_windows_reserved_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn safe_zip_entry_name(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.starts_with(['/', '\\'])
+        || raw.contains(':')
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let canonical = safe_archive_name(&normalized)?;
+    if canonical.split('/').any(is_windows_reserved_device_name) {
+        return None;
+    }
+    Some(canonical)
+}
+
 pub(crate) fn extension(name: &str) -> String {
     Path::new(name)
         .extension()

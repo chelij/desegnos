@@ -204,20 +204,39 @@ impl AppView {
 
     pub(super) fn clipboard_can_link(&self, data: &Value, target: PasteTarget) -> bool {
         let project = self.session.project();
-        !self.pending_cut_matches(data)
-            && data["authoredCopy"].is_null()
-            && data["projectId"] == json!(project.id)
-            && data["sources"].as_array().is_some_and(|sources| {
-                !sources.is_empty()
-                    && sources.iter().all(|value| {
-                        let Ok(id) = serde_json::from_value::<Uuid>(value.clone()) else {
-                            return false;
-                        };
-                        project.element_with_size(id).is_some_and(|(page, layout, _)| {
-                            (page.id, layout.id) == (target.page, target.size)
-                        })
-                    })
-            })
+        if self.pending_cut_matches(data) || data["projectId"] != json!(project.id) {
+            return false;
+        }
+        let Some(layout) = project.page(target.page).ok().and_then(|p| p.size(target.size)) else {
+            return false;
+        };
+        if let Some(marker) = data["authoredCopy"].as_str() {
+            let Some(snapshot) = self
+                .cache
+                .get("authored-copy")
+                .filter(|s| s["marker"].as_str() == Some(marker))
+            else {
+                return false;
+            };
+            let source_ids = desegnos_core::Project::authored_clipboard_selection(&snapshot["bundle"]);
+            let Some(index) = layout.document_source().and_then(|c| c.layer_index().ok()) else {
+                return false;
+            };
+            return !source_ids.is_empty()
+                && source_ids.iter().all(|id| index.get(*id).is_some());
+        }
+        data["sources"].as_array().is_some_and(|sources| {
+            !sources.is_empty()
+                && sources.iter().all(|value| {
+                    let Ok(id) = serde_json::from_value::<Uuid>(value.clone()) else {
+                        return false;
+                    };
+                    layout
+                        .document_source()
+                        .and_then(|c| c.layer_index().ok())
+                        .is_some_and(|index| index.get(id).is_some())
+                })
+        })
     }
 
     pub(super) fn open_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -267,8 +286,13 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let left = f32::from(choice.at.x)
             .clamp(8., (f32::from(window.viewport_size().width) - 300.).max(8.));
-        let top = f32::from(choice.at.y).max(8.);
-        let button = |id: &'static str| {
+        let vh = f32::from(window.viewport_size().height);
+        let top = f32::from(choice.at.y).clamp(
+            (TOP as f32) + 8.,
+            (vh - crate::theme::STATUS_BAR_HEIGHT - 84.).max((TOP as f32) + 8.),
+        );
+        let focus_accent = t.accent;
+        let button = move |id: &'static str| {
             div()
                 .id(id)
                 .flex()
@@ -280,29 +304,31 @@ impl AppView {
                 .rounded(px(crate::theme::RADIUS_SM))
                 .text_size(px(crate::theme::TEXT_SM))
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(focus_accent))
         };
-        let mut row = div()
-            .id("paste-choice")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .max_w(px(288.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(crate::theme::SPACE_2))
-            .p(px(crate::theme::POPUP_PADDING))
-            .rounded(px(crate::theme::RADIUS_LG))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.surface_raised)
-            .text_size(px(crate::theme::TEXT_SM))
-            .text_color(t.text)
-            .shadow(t.shadow_2())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
+        let mut row = crate::ui::isolate_floating(
+            div()
+                .id("paste-choice")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .max_w(px(288.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2))
+                .p(px(crate::theme::POPUP_PADDING))
+                .rounded(px(crate::theme::RADIUS_LG))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(t.text)
+                .shadow(t.shadow_2()),
+        )
+        .child(
                 div()
                     .px(px(crate::theme::SPACE_2))
                     .text_size(px(crate::theme::TEXT_XS))
@@ -339,9 +365,15 @@ impl AppView {
                 .items_center()
                 .gap(px(crate::theme::SPACE_1))
                 .px(px(crate::theme::SPACE_1))
+                .rounded(px(crate::theme::RADIUS_XS))
+                .border_1()
+                .border_color(rgba(0x00000000))
                 .text_size(px(crate::theme::TEXT_XS))
                 .text_color(t.muted)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .on_click(cx.listener(|s, _, _, cx| {
                     if let Some(choice) = s.input_router.overlays.paste_choice_mut() {
                         choice.use_default = !choice.use_default;
@@ -364,10 +396,491 @@ impl AppView {
     }
 }
 
+fn url_display_title(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim());
+    let cleaned = trimmed.trim_end_matches('/');
+    if cleaned.is_empty() {
+        raw.trim().chars().take(120).collect()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SpatialInsertionTarget {
+    AttachToPendingRequest { request_id: Uuid, reference_world: (f64, f64) },
+    AttachToDraftRequest { reference_world: (f64, f64) },
+    InsideBoundary { page: Uuid, size: Uuid, local: (f64, f64) },
+    OutsideBoundaries { world: (f64, f64) },
+}
+
 impl AppView {
     pub(super) fn paste_offset(&mut self) -> f64 {
         self.paste_count += 1;
         16. * self.paste_count as f64
+    }
+
+    fn non_overlapping_reference_world(&self, desired: (f64, f64), item_size: (f64, f64)) -> (f64, f64) {
+        let (mut wx, wy) = desired;
+        for page in &self.session.project().pages {
+            for size in &page.sizes {
+                let bx0 = size.x;
+                let by0 = size.y;
+                let bx1 = size.x + f64::from(size.width);
+                let by1 = size.y + f64::from(size.height);
+                let overlaps = wx < bx1
+                    && wx + item_size.0 > bx0
+                    && wy < by1
+                    && wy + item_size.1 > by0;
+                if overlaps {
+                    wx = bx1 + 32.0;
+                }
+            }
+        }
+        (wx, wy)
+    }
+
+    pub(super) fn resolve_spatial_insertion_target(
+        &self,
+        explicit_world: Option<(f64, f64)>,
+        item_size: (f64, f64),
+        window: Option<&Window>,
+    ) -> SpatialInsertionTarget {
+        let [cam_x, cam_y, zoom] = self.camera;
+        let (left, top, right, bottom) = self.canvas_bounds.get();
+        let (wx, wy) = if let Some(world) = explicit_world {
+            world
+        } else if let Some(win) = window {
+            let mouse = win.mouse_position();
+            let (mx, my) = (f64::from(mouse.x), f64::from(mouse.y));
+            if (left..right).contains(&mx) && (top..bottom).contains(&my) {
+                ((mx - cam_x) / zoom, (my - cam_y) / zoom)
+            } else {
+                let cx_screen = if right > left { (left + right) * 0.5 } else { 400.0 };
+                let cy_screen = if bottom > top { (top + bottom) * 0.5 } else { 300.0 };
+                ((cx_screen - cam_x) / zoom, (cy_screen - cam_y) / zoom)
+            }
+        } else {
+            let cx_screen = if right > left { (left + right) * 0.5 } else { 400.0 };
+            let cy_screen = if bottom > top { (top + bottom) * 0.5 } else { 300.0 };
+            ((cx_screen - cam_x) / zoom, (cy_screen - cam_y) / zoom)
+        };
+
+        if explicit_world.is_some() {
+            if let Some(draft) = &self.request_draft
+                && let Some(area) = &draft.area
+            {
+                let bounds = area.shape.bounds();
+                let (ax, ay) = area
+                    .page
+                    .and_then(|p| self.session.project().page(p).ok())
+                    .and_then(|p| area.size.and_then(|s| p.size(s)).or_else(|| p.sizes.first()))
+                    .map_or((0.0, 0.0), |s| (s.x, s.y));
+                if wx >= ax + bounds.x
+                    && wx <= ax + bounds.x + bounds.width
+                    && wy >= ay + bounds.y
+                    && wy <= ay + bounds.y + bounds.height
+                {
+                    let ref_world = self.non_overlapping_reference_world((wx, wy), item_size);
+                    return SpatialInsertionTarget::AttachToDraftRequest {
+                        reference_world: ref_world,
+                    };
+                }
+            }
+            for req in &self.session.project().requests {
+                if let Some(area) = &req.area {
+                    let bounds = area.shape.bounds();
+                    let (ax, ay) = area
+                        .page
+                        .and_then(|p| self.session.project().page(p).ok())
+                        .and_then(|p| area.size.and_then(|s| p.size(s)).or_else(|| p.sizes.first()))
+                        .map_or((0.0, 0.0), |s| (s.x, s.y));
+                    if wx >= ax + bounds.x
+                        && wx <= ax + bounds.x + bounds.width
+                        && wy >= ay + bounds.y
+                        && wy <= ay + bounds.y + bounds.height
+                    {
+                        let ref_world = self.non_overlapping_reference_world((wx, wy), item_size);
+                        return SpatialInsertionTarget::AttachToPendingRequest {
+                            request_id: req.id,
+                            reference_world: ref_world,
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some((page, size)) = self.boundary_at(wx, wy) {
+            let max_x = (f64::from(size.width) - item_size.0).max(0.0);
+            let max_y = (f64::from(size.height) - item_size.1).max(0.0);
+            let local_x = (wx - size.x).clamp(0.0, max_x);
+            let local_y = (wy - size.y).clamp(0.0, max_y);
+            return SpatialInsertionTarget::InsideBoundary {
+                page,
+                size: size.id,
+                local: (local_x, local_y),
+            };
+        }
+
+        let safe_world = self.non_overlapping_reference_world((wx, wy), item_size);
+        SpatialInsertionTarget::OutsideBoundaries { world: safe_world }
+    }
+
+    pub(super) fn place_external_picture_spatial(
+        &mut self,
+        uri: String,
+        width: u32,
+        height: u32,
+        name: &str,
+        source_path: Option<String>,
+        explicit_world: Option<(f64, f64)>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = (480. / width.max(1) as f64).min(1.);
+        let w = width.max(1) as f64 * scale;
+        let h = height.max(1) as f64 * scale;
+        match self.resolve_spatial_insertion_target(explicit_world, (w, h), window) {
+            SpatialInsertionTarget::InsideBoundary { page, size, local } => {
+                if self.request_locks_page(page) {
+                    self.error = Some("Wait for the active AI request on this page to finish before adding layers.".into());
+                    cx.notify();
+                    return;
+                }
+                let rect = Rect {
+                    x: local.0,
+                    y: local.1,
+                    width: w,
+                    height: h,
+                };
+                let mut element = empty_element(ElementKind::Image, rect);
+                if !name.trim().is_empty() {
+                    element.name = Some(name.chars().take(120).collect());
+                }
+                element.meta.image_source = source_path;
+                let page_ref = self.session.project().page(page).ok();
+                let element = Self::for_background(element, page_ref);
+                let element = self.with_picked_colours(
+                    element,
+                    page_ref.map(|p| p.background.as_str()),
+                );
+                let id = element.id;
+                let index = self.insertion_index(page, size);
+                self.execute(
+                    Command::InsertElements {
+                        page_id: page,
+                        parent_id: None,
+                        index,
+                        elements: vec![element],
+                        picture_data_uri: Some(uri),
+                        size_id: Some(size),
+                    },
+                    cx,
+                );
+                self.set_selected_element((page, id, size));
+            }
+            SpatialInsertionTarget::OutsideBoundaries { world } => {
+                let id = Uuid::new_v4();
+                let label = source_path.unwrap_or_else(|| {
+                    if name.trim().is_empty() {
+                        "Pasted picture".to_owned()
+                    } else {
+                        name.to_owned()
+                    }
+                });
+                self.execute(
+                    Command::AddReferenceItem {
+                        item: desegnos_core::ReferenceItem {
+                            id,
+                            rect: Rect {
+                                x: world.0,
+                                y: world.1,
+                                width: w,
+                                height: h,
+                            },
+                            kind: desegnos_core::ReferenceKind::Image {
+                                artwork: None,
+                                picture: Uuid::nil(),
+                                name: label,
+                            },
+                        },
+                        picture_data_uri: Some(uri),
+                    },
+                    cx,
+                );
+                self.clear_elements();
+                self.reference = Some(id);
+            }
+            SpatialInsertionTarget::AttachToPendingRequest {
+                request_id,
+                reference_world,
+            } => {
+                let id = Uuid::new_v4();
+                let label = source_path.unwrap_or_else(|| {
+                    if name.trim().is_empty() {
+                        "Attached picture".to_owned()
+                    } else {
+                        name.to_owned()
+                    }
+                });
+                self.execute_edit_commands(
+                    vec![
+                        Command::AddReferenceItem {
+                            item: desegnos_core::ReferenceItem {
+                                id,
+                                rect: Rect {
+                                    x: reference_world.0,
+                                    y: reference_world.1,
+                                    width: w,
+                                    height: h,
+                                },
+                                kind: desegnos_core::ReferenceKind::Image {
+                                    artwork: None,
+                                    picture: Uuid::nil(),
+                                    name: label,
+                                },
+                            },
+                            picture_data_uri: Some(uri),
+                        },
+                        Command::AttachReferenceContext {
+                            request_ids: vec![request_id],
+                            item_ids: vec![id],
+                        },
+                    ],
+                    cx,
+                );
+                self.clear_elements();
+                self.reference = Some(id);
+            }
+            SpatialInsertionTarget::AttachToDraftRequest { reference_world } => {
+                let id = Uuid::new_v4();
+                let label = source_path.unwrap_or_else(|| {
+                    if name.trim().is_empty() {
+                        "Attached picture".to_owned()
+                    } else {
+                        name.to_owned()
+                    }
+                });
+                self.execute(
+                    Command::AddReferenceItem {
+                        item: desegnos_core::ReferenceItem {
+                            id,
+                            rect: Rect {
+                                x: reference_world.0,
+                                y: reference_world.1,
+                                width: w,
+                                height: h,
+                            },
+                            kind: desegnos_core::ReferenceKind::Image {
+                                artwork: None,
+                                picture: Uuid::nil(),
+                                name: label,
+                            },
+                        },
+                        picture_data_uri: Some(uri),
+                    },
+                    cx,
+                );
+                if let Some(draft) = &mut self.request_draft {
+                    let target = desegnos_core::RequestTarget::Reference { id };
+                    if !draft.targets.contains(&target) {
+                        draft.targets.push(target);
+                        self.cache
+                            .insert("request-targets".into(), json!(draft.targets));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn place_external_text_or_url_spatial(
+        &mut self,
+        raw_text: String,
+        explicit_world: Option<(f64, f64)>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let single_http_url = (!trimmed.contains(char::is_whitespace))
+            .then(|| {
+                desegnos_core::limits::validate_http_url(trimmed)
+                    .ok()
+                    .map(|_| trimmed.to_owned())
+            })
+            .flatten();
+
+        let item_size = if single_http_url.is_some() {
+            (280.0, 88.0)
+        } else {
+            (260.0, 160.0)
+        };
+        match self.resolve_spatial_insertion_target(explicit_world, item_size, window) {
+            SpatialInsertionTarget::InsideBoundary { page, size, local } => {
+                if self.request_locks_page(page) {
+                    self.error = Some("Wait for the active AI request on this page to finish before adding layers.".into());
+                    cx.notify();
+                    return;
+                }
+                let layout_width = self
+                    .session
+                    .project()
+                    .page(page)
+                    .ok()
+                    .and_then(|p| p.size(size))
+                    .map_or(800.0, |s| f64::from(s.width));
+                let box_width = (layout_width - local.0 - 24.0).clamp(140.0, 520.0);
+                let mut element = if let Some(url) = single_http_url {
+                    let mut el = empty_element(
+                        ElementKind::Link,
+                        Rect {
+                            x: local.0,
+                            y: local.1,
+                            width: box_width.min(320.0),
+                            height: 28.0,
+                        },
+                    );
+                    el.text = url_display_title(&url);
+                    el.url = Some(url);
+                    el
+                } else {
+                    let line_count = raw_text.lines().count().max(1) as f64;
+                    let mut el = empty_element(
+                        ElementKind::Text,
+                        Rect {
+                            x: local.0,
+                            y: local.1,
+                            width: box_width,
+                            height: (line_count * 24.0).clamp(28.0, 320.0),
+                        },
+                    );
+                    el.text = raw_text;
+                    el
+                };
+                let page_ref = self.session.project().page(page).ok();
+                element = Self::for_background(element, page_ref);
+                element = self.with_picked_colours(
+                    element,
+                    page_ref.map(|p| p.background.as_str()),
+                );
+                let id = element.id;
+                let index = self.insertion_index(page, size);
+                self.execute(
+                    Command::InsertElements {
+                        page_id: page,
+                        parent_id: None,
+                        index,
+                        elements: vec![element],
+                        picture_data_uri: None,
+                        size_id: Some(size),
+                    },
+                    cx,
+                );
+                self.set_selected_element((page, id, size));
+            }
+            SpatialInsertionTarget::OutsideBoundaries { world } => {
+                let id = Uuid::new_v4();
+                let kind = if let Some(url) = single_http_url {
+                    let title = url_display_title(&url);
+                    desegnos_core::ReferenceKind::Link { url, title }
+                } else {
+                    desegnos_core::ReferenceKind::Note { text: raw_text }
+                };
+                self.execute(
+                    Command::AddReferenceItem {
+                        item: desegnos_core::ReferenceItem {
+                            id,
+                            rect: Rect {
+                                x: world.0,
+                                y: world.1,
+                                width: item_size.0,
+                                height: item_size.1,
+                            },
+                            kind,
+                        },
+                        picture_data_uri: None,
+                    },
+                    cx,
+                );
+                self.clear_elements();
+                self.reference = Some(id);
+            }
+            SpatialInsertionTarget::AttachToPendingRequest {
+                request_id,
+                reference_world,
+            } => {
+                let id = Uuid::new_v4();
+                let kind = if let Some(url) = single_http_url {
+                    let title = url_display_title(&url);
+                    desegnos_core::ReferenceKind::Link { url, title }
+                } else {
+                    desegnos_core::ReferenceKind::Note { text: raw_text }
+                };
+                self.execute_edit_commands(
+                    vec![
+                        Command::AddReferenceItem {
+                            item: desegnos_core::ReferenceItem {
+                                id,
+                                rect: Rect {
+                                    x: reference_world.0,
+                                    y: reference_world.1,
+                                    width: item_size.0,
+                                    height: item_size.1,
+                                },
+                                kind,
+                            },
+                            picture_data_uri: None,
+                        },
+                        Command::AttachReferenceContext {
+                            request_ids: vec![request_id],
+                            item_ids: vec![id],
+                        },
+                    ],
+                    cx,
+                );
+                self.clear_elements();
+                self.reference = Some(id);
+            }
+            SpatialInsertionTarget::AttachToDraftRequest { reference_world } => {
+                let id = Uuid::new_v4();
+                let kind = if let Some(url) = single_http_url {
+                    let title = url_display_title(&url);
+                    desegnos_core::ReferenceKind::Link { url, title }
+                } else {
+                    desegnos_core::ReferenceKind::Note { text: raw_text }
+                };
+                self.execute(
+                    Command::AddReferenceItem {
+                        item: desegnos_core::ReferenceItem {
+                            id,
+                            rect: Rect {
+                                x: reference_world.0,
+                                y: reference_world.1,
+                                width: item_size.0,
+                                height: item_size.1,
+                            },
+                            kind,
+                        },
+                        picture_data_uri: None,
+                    },
+                    cx,
+                );
+                if let Some(draft) = &mut self.request_draft {
+                    let target = desegnos_core::RequestTarget::Reference { id };
+                    if !draft.targets.contains(&target) {
+                        draft.targets.push(target);
+                        self.cache
+                            .insert("request-targets".into(), json!(draft.targets));
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn paste_target(&self, window: &Window) -> Option<PasteTarget> {
@@ -384,17 +897,7 @@ impl AppView {
         let (mx, my) = (f64::from(mouse.x), f64::from(mouse.y));
         let cursor_world = ((left..right).contains(&mx) && (top..bottom).contains(&my))
             .then_some(((mx - x) / zoom, (my - y) / zoom));
-        if let Some((wx, wy)) = cursor_world
-            && let Some((page, size)) = self.boundary_at(wx, wy)
-        {
-            return Some(PasteTarget {
-                page,
-                size: size.id,
-                parent: None,
-                origin: (0., 0.),
-                cursor_world: Some((wx, wy)),
-            });
-        }
+        let cursor_boundary = cursor_world.and_then(|(wx, wy)| self.boundary_at(wx, wy).map(|(p, s)| (p, s.id)));
         let selected = self.hits.iter().filter(|hit| {
             let target = (hit.page, hit.element.id, hit.size);
             self.selected == Some(target) || self.additional.contains(&target)
@@ -403,6 +906,7 @@ impl AppView {
             .clone()
             .find(|hit| self.selected == Some((hit.page, hit.element.id, hit.size)))
             .or_else(|| selected.clone().next())
+            && cursor_boundary.is_none_or(|b| b == (hit.page, hit.size))
         {
             let parent = hit.parent.filter(|parent| {
                 selected.clone().all(|other| {
@@ -413,6 +917,17 @@ impl AppView {
                 target.cursor_world = cursor_world;
                 return Some(target);
             }
+        }
+        if let Some((wx, wy)) = cursor_world
+            && let Some((page, size)) = self.boundary_at(wx, wy)
+        {
+            return Some(PasteTarget {
+                page,
+                size: size.id,
+                parent: None,
+                origin: (0., 0.),
+                cursor_world: Some((wx, wy)),
+            });
         }
         if let Some((page, size)) = self.boundary.filter(|&(page, size)| has(page, size)) {
             return Some(PasteTarget {
@@ -627,8 +1142,6 @@ impl AppView {
             item.rect.y += extras;
             match &mut item.kind {
                 ReferenceKind::Element { element } => renew(element, &mut ids, cross_project),
-                // A duplicated reference may keep the picture, but must not
-                // create another owner for the original editable hook IDs.
                 ReferenceKind::Image { artwork,.. } => *artwork=None,
                 _ => {}
             }

@@ -49,7 +49,6 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
  const points=[dayPt,nightPt];
  const baseline=await save();
  await waitPaint('both-light-default',points,[[245,34,99],[245,34,99]]);
- // Blank canvas, not the artwork, exposes Project Styles.
  await key('Escape');await click(canvas.right-14,canvas.bottom-14);await key('Escape');await delay(350);
  const initialRows=await panel('project-styles-current');
  if(!phrase(initialRows,'Colours')){
@@ -63,15 +62,12 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
  await at(darkAction);await delay(350);
  let added=await save();assert.equal(record(added)?.value,colour);assert.deepEqual(added.code,baseline.code);
  let darkRow=await locate('Dark','dark-row');
- // The actual Dark swatch sits at the left of the row, independent of its hex label.
  await click(dock.left+36,darkRow.top+darkRow.height/2);await delay(230);
  await shot('dark-picker');await key('a',['Control']);await input({action:'text',text:dark});await key('Return');await delay(500);
  let configured=await save();assert.equal(record(configured)?.value,dark);assert.deepEqual(configured.code,baseline.code);
  assert.equal(configured.styles.colours.find(x=>x.id===pin).value,colour);
  [dayPt,nightPt]=await (async()=>{const [a,b]=await waitMarkers();return [point(a,420,280),point(b,420,280)]})();
  await waitPaint('separate-boundary-modes',[dayPt,nightPt],[[245,34,99],[40,107,217]]);
- // Selection on Dark artwork shows the effective Dark value and the same
- // canonical Fill style, rather than losing its link to Custom.
  await click(nightPt.x,nightPt.y);await delay(550);
  const [activeDay,activeNight]=await waitMarkers();nightPt=point(activeNight,420,280);dayPt=point(activeDay,420,280);
  await click(nightPt.x,nightPt.y);await delay(400);
@@ -86,13 +82,10 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
  await locate('Authored CSS','night-gradient-authored');await shot('night-gradient-inspector');
  const gradRow=await panel('night-gradient-row');assert.ok(phrase(gradRow,'Gradient'),'variable-gradient is truthful authored gradient, not Solid');
 
- // Undo and Redo the actual variant edit, no source rewrite.
  await key('Escape');await key('z',['Control']);await delay(450);
  let undone=await save();assert.equal(record(undone)?.value,colour);assert.deepEqual(undone.code,baseline.code);
  await key('z',['Control','Shift']);await delay(500);assert.deepEqual(await save(),configured);
  await waitPaint('variant-redo',[dayPt,nightPt],[[245,34,99],[40,107,217]]);
- // After removing Dark, a scoped custom property must not suppress the
- // ordinary root default on both separate artboards.
  await key('Escape');await click(canvas.right-14,canvas.bottom-14);await key('Escape');await delay(350);
  const currentRows=await panel('project-styles-for-remove');
  if(!phrase(currentRows,'Colours')){let styles=await locate('Styles','remove-styles');await at(styles);await delay(250);}
@@ -105,8 +98,6 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
  await waitPaint('removed-dark-undo',[dayPt,nightPt],[[245,34,99],[40,107,217]]);
  console.log('Native actual initial/add/edit/remove Dark, local override intact, same pin/source, separate boundary paint, shorthand stroke and exact one-step Undo/Redo passed');
  if(inertArchive){
-   // Whole-token Delete uses the actual × next to the name; its optional
-   // Dark variant's × is a separate action and history step.
    await wheel('up',12);let row=await locate('Archive','archive-unused-dual');
    const version=()=>execFileSync('python3',['-c',"import sqlite3,sys;from pathlib import Path;d=sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True);print(d.execute('select version from head').fetchone()[0])",path],{encoding:'utf8'}).trim();
    const beforeArchive=version();
@@ -131,8 +122,6 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
    assert.equal(version(),previousVersion,'actual rejected deletion creates no history version');
    console.log('Actual unused dual Website Delete and exact UndoRedo; genuine Surface dependency refuses with unchanged source/paint');
  }
- // Stress physical events while the exact owned backend is paused. A second
- // committed color cannot silently vanish just because the first is pending.
  const stylesOpen=async()=>{await key('Escape');await click(canvas.right-14,canvas.bottom-14);await key('Escape');await delay(250);const r=await panel('stress-project-styles');if(!phrase(r,'Colours')){let st=await locate('Styles','stress-styles');await at(st);await delay(160)}await locate('Colours','stress-colours')};
  const pickerAt=async(r,hex,commit=true)=>{await click(dock.left+36,r.top+r.height/2);await delay(100);await key('a',['Control']);await input({action:'text',text:hex});if(commit)await key('Return')};
  if(process.env.DES295_SCOPE_ONLY!=='1'){
@@ -151,14 +140,11 @@ print(json.dumps([im.getpixel((p['x'],p['y'])) for p in json.loads(sys.argv[2])]
  await key('z',['Control']);await delay(500);assert.deepEqual(await save(),configured,'one Undo removes independent addition');
  console.log('Rapid two commits/Save/UndoRedo and queued Add/Remove/Undo passed');
  }
- // An open, uncommitted picker must cancel on selecting another artboard.
  await stylesOpen();let scopeRow=await locate('Dark','layout-open-picker');await pickerAt(scopeRow,'#115533',false);await shot('layout-draft-open');
  const [layoutDay,layoutNight]=await waitMarkers();nightPt=point(layoutNight,420,280);dayPt=point(layoutDay,420,280);
  await click(nightPt.x,nightPt.y);await delay(450);await click(nightPt.x,nightPt.y);await delay(450);
  await locate('Fill style','layout-dismissed-picker');assert.deepEqual(await save(),configured,'layout switch cancelled uncommitted swatch draft');
  await waitPaint('layout-switch-no-stale',[dayPt,nightPt],[[245,34,99],[40,107,217]]);
- // Open a second actual file with deliberately equal palette IDs, then use the
- // tabs (not simulated project state) while an A swatch draft and Save are open.
  await stylesOpen();
  const menu=phrase(await panel('stress-menu',{...all,bottom:window.y+44}),'Menu');assert.ok(menu);await at(menu);await delay(200);
  const home=phrase(await panel('stress-home',all),'Home');assert.ok(home);await at(home);await delay(500);

@@ -484,8 +484,6 @@ pub fn canvas_snapshot_for_elements_borrowed(project:&Project,page_id:uuid::Uuid
     Ok(canvas(project,page,size.width as f64,size.height as f64,elements))
 }
 
-/// The same page-local layout rectangles used for editor hit regions,
-/// without serializing a second SVG or outlining glyphs just to obtain the rectangles.
 pub fn canvas_layout_bounds(
     _project: &Project,
     _page: &Page,
@@ -1140,8 +1138,6 @@ fn inset_clip_rect(base: &DomClipRect, insets: [f64; 4]) -> DomClipRect {
 }
 
 fn dom_node_boxes(node: &DomPaintNode, bounds: Rect) -> (DomClipRect, DomClipRect, DomClipRect) {
-    // CSS Backgrounds & Borders Level 3 §4.5: normalize overlapping outer corner radii
-    // on the border box BEFORE subtracting border and padding insets.
     let border_box = DomClipRect {
         x: bounds.x,
         y: bounds.y,
@@ -1402,9 +1398,6 @@ impl DomSvgCtx {
             self.defs.push_str(&format!(
                 "<clipPath id=\"clip{cid}\" clipPathUnits=\"userSpaceOnUse\">{shape_xml}</clipPath>"
             ));
-            // CSS clip-path clips all descendants. The only nodes carrying
-            // their own matrix are synthetic, childless pseudo-elements;
-            // keep those clips inside their translated coordinate space.
             let attrs = if node.children.is_empty() && node.transform.is_some() {
                 &mut own_g_attrs
             } else {
@@ -1698,7 +1691,6 @@ impl DomSvgCtx {
                 self.body.push_str(inline_svg);
             }
 
-            // Inset CSS box-shadows painted inside the element's border box.
             for shadow in node.box_shadows.iter().rev() {
                 if !shadow.inset {
                     continue;
@@ -2004,10 +1996,6 @@ impl DomSvgCtx {
     }
 }
 
-/// Renders a Chromium paint-order tree of DOM nodes into a self-contained vector
-/// SVG with `<defs>` (`<linearGradient>`, `<radialGradient>`, `<clipPath>`, `<filter>`),
-/// preserving CSS stacking contexts, group opacity, overflow clipping, inline SVGs,
-/// pseudo-elements, box shadows, per-corner radii, and 2D transforms.
 pub fn render_dom_paint_nodes_to_svg(
     width: u32,
     height: u32,
@@ -3502,8 +3490,6 @@ fn format_svg_stop(offset_pct: f64, r: u8, g: u8, b: u8, a: f64) -> String {
     format!("<stop offset=\"{offset}%\" stop-color=\"{color}\"{opacity_attr}/>")
 }
 
-/// Emits SVG `<stop>` elements that reproduce CSS premultiplied-sRGB gradient
-/// interpolation inside unpremultiplied SVG 1.1 / `resvg` gradients.
 pub(crate) fn svg_gradient_stops(grad: &crate::elements::CssGradient) -> String {
     let parsed: Vec<(f64, Rgba)> = grad
         .stops
@@ -3553,16 +3539,12 @@ pub(crate) fn svg_gradient_stops(grad: &crate::elements::CssGradient) -> String 
             push_stop(&mut emitted, p0, s0.r, s0.g, s0.b, s0.a);
             push_stop(&mut emitted, p1, s1.r, s1.g, s1.b, s1.a);
         } else if s0.a <= 1e-4 {
-            // Transparent -> visible: premultiplied CSS keeps the visible stop's RGB across the span.
             push_stop(&mut emitted, p0, s1.r, s1.g, s1.b, 0.0);
             push_stop(&mut emitted, p1, s1.r, s1.g, s1.b, s1.a);
         } else if s1.a <= 1e-4 {
-            // Visible -> transparent: premultiplied CSS keeps the visible stop's RGB across the span.
             push_stop(&mut emitted, p0, s0.r, s0.g, s0.b, s0.a);
             push_stop(&mut emitted, p1, s0.r, s0.g, s0.b, 0.0);
         } else {
-            // Unequal non-zero alphas: adaptively sample the exact CSS premultiplied curve
-            // until max premultiplied channel error |c_a - c_b| * |a_a - a_b| / 4 <= 0.25/255.
             let c0 = [f64::from(s0.r), f64::from(s0.g), f64::from(s0.b)];
             let c1 = [f64::from(s1.r), f64::from(s1.g), f64::from(s1.b)];
             let eval = |t: f64| -> ([f64; 3], f64) {
@@ -3845,8 +3827,6 @@ fn shadow_svg(scene: &Scene, shadow: &Shadow, blur: Option<usize>) -> String {
     }
 }
 
-// SVG and PDF have affine drawing primitives. Rasterize only the projected
-// group, from its own bounded surface, then inverse-map premultiplied pixels.
 fn projected_picture(
     scene: &Scene,
     items: &[Item],
@@ -3938,7 +3918,6 @@ fn projected_picture(
     }
     let png = out.encode_png().ok()?;
     let data = crate::PictureData::from_bytes("image/png", png).ok()?;
-    // Keep the encoded pixel aspect from applying another crop in PDF/SVG.
     Some(Picture {
         x, y, width, height,
         data,
@@ -5127,7 +5106,6 @@ mod tests {
         assert!(code.css.contains(&format!("filter: url(#{filter_id})")));
         assert!(!code.css.contains("/* desegnos-properties */"));
         let compiled = crate::CanvasDocument::for_editor_layout(project, page_id, size_id).unwrap();
-        // HTML serializes an empty SVG node as start/end tags, not XML shorthand.
         let document = dom_query::Document::from(compiled.html.as_str());
         let selector = format!("[data-desegnos-tint-defs] #{filter_id} > [type='matrix']");
         let matrix = document.select(&selector).attr("values").unwrap();
@@ -5414,7 +5392,6 @@ mod tests {
         let png3 = element_png(&project, page_id, size_id, group_id, 3).unwrap();
         let img = image::load_from_memory(&png3).unwrap().to_rgba8();
         assert_eq!((img.width(), img.height()), (720, 555));
-        // Sample center of cyan child at (38 + 40, 40 + 25) * 3 = (234, 195)
         let px = img.get_pixel(234, 195).0;
         assert_eq!(px, [0, 255, 255, 255], "expected visible cyan child pixel, got {px:?}");
     }
@@ -5471,7 +5448,6 @@ mod tests {
             crate::model::Appearance::Light,
         )
         .unwrap();
-        // Solid teal 4x4 PNG
         let mut img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 180, 180, 255]));
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgba8(std::mem::take(&mut img))
@@ -5495,13 +5471,11 @@ mod tests {
         let size_id = project.pages[0].sizes[0].id;
         project.pages[0].sizes[0].legacy_elements_mut().push(rect_el);
 
-        // Native PNG render must show teal pixels (not solid orange #f7ad32).
         let png = element_png(&project, page_id, size_id, rect_id, 1).unwrap();
         let rendered = image::load_from_memory(&png).unwrap().to_rgba8();
         let center = rendered.get_pixel(130, 95).0;
         assert!(center[0] < 30 && center[1] > 150 && center[2] > 150, "expected teal pixel, got {center:?}");
 
-        // Editor CEF canvas CSS must emit background-image: url(...) for the Box.
         let doc = crate::CanvasDocument::for_editor_layout(&project, page_id, size_id).unwrap();
         assert!(
             doc.css.contains("background-image:url(\"assets/"),

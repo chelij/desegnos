@@ -370,9 +370,6 @@ impl AppView {
                 to => self.pointer_to(self.session.project(), to).map(screen),
             };
             let (Some(from), Some(to)) = (from, to) else {
-                // One endpoint is hidden in the DOM with no known anchor (e.g. reopened
-                // while display: none). Indicate it on the visible endpoint instead of
-                // drawing an arrow to a stale or unrelated position.
                 let Some((anchor, tip_text)) = (match (from, to) {
                     (Some(p), None) => Some((p, "Pointer target hidden")),
                     (None, Some(p)) => Some((p, "Pointer source hidden")),
@@ -717,6 +714,7 @@ impl AppView {
         body = self.pointer_endpoints(body, &pointer, window, cx);
         if let Some(overlay)=self.pointer_overlay_controls(&pointer,window,cx){body=body.child(overlay);}
         if let Some(scroll)=self.pointer_scroll_controls(&pointer,window,cx){body=body.child(scroll);}
+        if let Some(goto)=self.pointer_go_to_page_controls(&pointer,cx){body=body.child(goto);}
         body = body.child(self.field_note(
             &format!("pointer-comment-{id}"),
             "Comment",
@@ -1514,17 +1512,70 @@ impl AppView {
             );
         }
         if size_id != base_id {
-            sizes = sizes.child(div().w_full().flex().child(
-                crate::ui::dock_action(
-                    "boundary-adapt-size",
-                    format!("Replace from {}", page.base_size().label),
-                    cx,
-                )
-                .tooltip(crate::ui::tip("Replace this layout's layers and code"))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.execute(Command::AdaptLayout { page_id, source_size_id: base_id, size_id }, cx);
-                })),
-            ));
+            let base_label = page.base_size().label.clone();
+            let target_label = size.label.clone();
+            sizes = sizes.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(
+                        crate::ui::dock_action(
+                            "boundary-adapt-size",
+                            format!("Replace from {base_label}"),
+                            cx,
+                        )
+                        .tooltip(crate::ui::tip(
+                            "Copy layers and code verbatim from the base layout",
+                        ))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.execute(
+                                Command::AdaptLayout {
+                                    page_id,
+                                    source_size_id: base_id,
+                                    size_id,
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        crate::ui::dock_action(
+                            "boundary-ai-adapt-size",
+                            format!("Adapt from {} with AI", page.base_size().label),
+                            cx,
+                        )
+                        .tooltip(crate::ui::tip(
+                            "Open an AI request to adapt the base layout for this width",
+                        ))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            let targets = vec![desegnos_core::RequestTarget::Boundary {
+                                page: page_id,
+                                size: Some(size_id),
+                            }];
+                            s.request_draft = Some(RequestDraft {
+                                targets: targets.clone(),
+                                area: None,
+                            });
+                            s.cache.insert("request-targets".into(), json!(targets));
+                            s.cache.remove("request-area");
+                            let prompt = format!("Adapt {base_label} to {target_label}");
+                            let input = s.fields.state(
+                                "request-draft",
+                                &prompt,
+                                FieldMode::Multiline,
+                                window,
+                                cx,
+                            );
+                            input.update(cx, |input, cx| {
+                                input.set_value(&prompt, window, cx);
+                                input.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
+                    ),
+            );
         }
         if page.output == desegnos_core::OutputType::Slide && page.sizes.len() == 1 {
             if self.session.project().pages.len() < desegnos_core::limits::MAX_PAGES {
@@ -1746,6 +1797,7 @@ impl AppView {
     fn choose_image(&mut self, replacement: Option<(Uuid, Uuid, Uuid)>, cx: &mut Context<Self>) {
         self.flush_properties(cx);
         let project = self.session.project().id;
+        let session_id = self.workspace["history"]["sessionId"].clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1759,13 +1811,15 @@ impl AppView {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let source_path = path.to_string_lossy().into_owned();
+            let source_path = super::files::display_user_path(&path);
             let result = cx
                 .background_executor()
                 .spawn(async move { super::files::read_picture(&path) })
                 .await;
             let _ = app.update(cx, |s, cx| {
-                if s.session.project().id != project {
+                if s.session.project().id != project
+                    || s.workspace["history"]["sessionId"] != session_id
+                {
                     return;
                 }
                 match result {

@@ -1,4 +1,3 @@
-//! FreeBSD and NetBSD xattr support.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -70,7 +69,6 @@ extern "C" {
     ) -> ssize_t;
 }
 
-/// An iterator over a set of extended attributes names.
 pub struct XAttrs {
     user_attrs: Box<[u8]>,
     system_attrs: Box<[u8]>,
@@ -235,9 +233,6 @@ pub fn list_fd(fd: RawFd) -> io::Result<XAttrs> {
                 len as size_t,
             )
         });
-        // On FreeBSD, system attributes require root privileges to view. However,
-        // to mimic the behavior of listxattr in linux and osx, we need to query
-        // them anyway and return empty results if we get EPERM
         match res {
             Ok(v) => v,
             Err(err) => {
@@ -329,9 +324,6 @@ pub fn list_path(path: &Path) -> io::Result<XAttrs> {
                 len as size_t,
             )
         });
-        // On FreeBSD, system attributes require root privileges to view. However,
-        // to mimic the behavior of listxattr in linux and osx, we need to query
-        // them anyway and return empty results if we get EPERM
         match res {
             Ok(v) => v,
             Err(err) => {

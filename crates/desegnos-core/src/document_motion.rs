@@ -1,5 +1,3 @@
-//! Layout-owned viewport entrance metadata. It never changes the editable
-//! document's paint; only the interactive web compiler wires the effect.
 use crate::{CascadeLens,CascadeState,Error,OutputType,Project,Result,RuleOrigin,SharedPageCode};
 use serde::{Deserialize,Serialize};
 use uuid::Uuid;
@@ -46,10 +44,8 @@ impl EntranceEasing{
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct AppearOnScroll{
     pub preset:EntrancePreset,
-    /// Seconds. A zero duration reveals immediately after its optional delay.
     pub duration:f64,
     pub delay:f64,
-    /// Web pixels for directional presets; percentage reduction for Scale in.
     pub offset:f64,
     pub easing:EntranceEasing,
     pub replay:bool,
@@ -96,26 +92,29 @@ fn target_node<'a>(doc:&'a dom_query::Document,id:Uuid)->Option<dom_query::NodeR
 }
 pub fn read_appear_on_scroll(code:&SharedPageCode,id:Uuid)->Result<Option<AppearOnScroll>>{
     if !code.html.contains(APPEAR_ON_SCROLL_ATTR){return Ok(None)}
-    let doc=dom_query::Document::from(code.html.as_str());
-    target_node(&doc,id).and_then(|node|node.attr(APPEAR_ON_SCROLL_ATTR))
-        .map(|raw|parse_settings(raw.as_ref())).transpose()
+    code.with_dom(|doc| {
+        target_node(doc,id).and_then(|node|node.attr(APPEAR_ON_SCROLL_ATTR))
+            .map(|raw|parse_settings(raw.as_ref())).transpose()
+    })
 }
 
-/// Read valid configured actual visible hooks in one layout parse; invalid
-/// manually authored metadata never hides content or blocks unrelated export.
 pub(crate) fn layout_appear_on_scroll(code:&SharedPageCode)->Vec<(Uuid,AppearOnScroll)>{
     if !code.html.contains(APPEAR_ON_SCROLL_ATTR){return vec![]}
     let Ok(index)=code.layer_index()else{return vec![]};
-    let doc=dom_query::Document::from(code.html.as_str());
-    doc.select(&format!("body [{APPEAR_ON_SCROLL_ATTR}]")).nodes().iter().filter_map(|node|{
-        let id=crate::layer_index::layer_hook(node).ok()??;
-        index.get(id)?;
-        let settings=parse_settings(node.attr(APPEAR_ON_SCROLL_ATTR)?.as_ref()).ok()?;
-        Some((id,settings))
-    }).collect()
+    code.with_dom(|doc| {
+        doc.select(&format!("body [{APPEAR_ON_SCROLL_ATTR}]")).nodes().iter().filter_map(|node|{
+            let id=crate::layer_index::layer_hook(node).ok()??;
+            index.get(id)?;
+            let settings=parse_settings(node.attr(APPEAR_ON_SCROLL_ATTR)?.as_ref()).ok()?;
+            Some((id,settings))
+        }).collect()
+    })
 }
-fn important(origin:&RuleOrigin)->bool{
-    match origin{RuleOrigin::AuthorRule{important,..}|RuleOrigin::InlineStyle{important}|RuleOrigin::ManagedOverride{important,..}=>*important}
+fn authored_important(origin:&RuleOrigin)->bool{
+    match origin{
+        RuleOrigin::AuthorRule{important,..}|RuleOrigin::InlineStyle{important}=>*important,
+        RuleOrigin::ManagedOverride{..}=>false,
+    }
 }
 pub(crate) fn validate_entrance_target(code:&SharedPageCode,id:Uuid,width:f64,settings:AppearOnScroll)->Result<()>{
     settings.validate()?;
@@ -129,13 +128,10 @@ pub(crate) fn validate_entrance_target(code:&SharedPageCode,id:Uuid,width:f64,se
     for state in [CascadeState::Default,CascadeState::Hover,CascadeState::Focus,CascadeState::FocusVisible,
         CascadeState::Active,CascadeState::Disabled,CascadeState::Checked]{
         for prop in ["filter"].into_iter().chain(property){
-            crate::validation::ensure(!lens.get(id,state,prop).is_some_and(|decl|important(&decl.origin)),
+            crate::validation::ensure(!lens.get(id,state,prop).is_some_and(|decl|authored_important(&decl.origin)),
                 format!("Appear on scroll cannot animate the authored !important {prop}. Adjust it in Code first."))?;
         }
     }
-    // An opacity filter changes the containing block of fixed descendants.
-    // Do not configure a known conflicting target; dynamic CSS is also
-    // checked by the browser before starting an effect.
     let doc=dom_query::Document::from(code.html.as_str());
     if let Some(node)=target_node(&doc,id){
         for child in node.descendants_it(){
@@ -155,9 +151,6 @@ impl Project{
         let layout=page_ref.size(size).ok_or_else(||Error("The selected layout no longer exists.".into()))?;
         let base=layout.document_source().cloned().ok_or_else(||Error("Appear on scroll needs an editable document.".into()))?;
         let index=base.layer_index()?;
-        // Resolve every target against the current canonical document before
-        // editing anything. This protects stale inspector callbacks, direct
-        // commands, mixed selections and logical/physical ancestor locks alike.
         for &id in &ids{
             crate::validation::ensure(index.get(id).is_some(),"The selected layer no longer exists in this layout.")?;
             crate::validation::ensure(!index.locked_by_ancestry(id),

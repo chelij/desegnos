@@ -57,6 +57,7 @@ pub fn read(directory: &Path) -> Result<Vec<RecentProject>, String> {
     let mut entries: Vec<RecentProject> = entries
         .into_iter()
         .map(|mut entry| {
+            entry.path = desegnos_storage::strip_verbatim_prefix(&entry.path);
             if entry.opened_at_ms == 0 {
                 entry.opened_at_ms = file_time(&entry.path);
             }
@@ -82,7 +83,11 @@ fn remember_destination(
     opened: bool,
 ) -> Result<(), String> {
     let _lock = lock(directory)?;
-    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    let path = desegnos_storage::strip_verbatim_prefix(
+        &path
+            .canonicalize()
+            .map_err(|error| desegnos_storage::humanize_io_error(&error))?,
+    );
     if path.as_os_str().len() > 4096 {
         return Err("This project path is too long for the recent list.".into());
     }

@@ -181,7 +181,6 @@ print(json.dumps(sorted(groups)))
     await click(recent.x,recent.y);
     let before=await until(()=>capture('before'),'The seeded artwork was not painted');
     if (before.width<140) {
-      // Leave enough pixels to measure the displacements of both painted bounds.
       await input({action:'wheel',point:{x:before.cx,y:before.cy},count:6,direction:'up',modifiers:['Control']});
       before=await until(async()=>{
         const view=await capture('website-zoomed');
@@ -226,8 +225,6 @@ print(json.dumps(sorted(groups)))
         const all=await capture('both-after-release',true);
         return all.length===2&&all;
       },'Releasing the drag should leave exactly two painted shapes');
-      // Picture rasterization can change the antialiased edges by a pixel
-      // after restoring the source. Compare centers to measure translation.
       assert.ok(
         Math.max(Math.abs(both[0].cx-before.cx),Math.abs(both[0].cy-before.cy))<=1,
         `Alt-drag moved the original center from (${before.cx},${before.cy}) to (${both[0].cx},${both[0].cy})`,

@@ -9,7 +9,6 @@ const LIMIT: &str = "request-history-limit";
 const SCOPE_FILTER: &str = "request-history-scope-filter";
 const PAGE_SIZE: u64 = 40;
 
-/// Reserve enough vertical space for conversation above the pinned reply.
 pub(super) fn compact_history(height: f64) -> bool {
     height < 340.
 }
@@ -58,7 +57,7 @@ fn scope_label(project: &Project, job: &Value) -> String {
 pub(in crate::app) fn request_status(status: &str) -> &'static str {
     match status {
         "working" => "Running",
-        "ready" => "Ready to review",
+        "ready" | "variations" => "Ready to review",
         "applied" => "Applied",
         "message" => "No changes made",
         "review" => "Needs review",
@@ -96,12 +95,41 @@ fn time(record: &Value) -> Option<String> {
 }
 
 impl AppView {
+    pub(in crate::app) fn on_close_request_history_panel(&mut self) {
+        if self.panel != Some("generation") {
+            return;
+        }
+        let Some(started_id) = self.cache.get("inline-started-from-history").cloned() else {
+            return;
+        };
+        let should_dismiss = self.cache.get("inline-edit").is_some_and(|run| {
+            run["projectId"] == json!(self.session.project().id)
+                && (run["threadId"] == started_id || run["runId"] == started_id)
+                && matches!(
+                    run["status"].as_str(),
+                    Some("applied" | "message" | "failed" | "cancelled")
+                )
+        });
+        if should_dismiss {
+            if let Some(run) = self.cache.get("inline-edit") {
+                let dismissed = format!("inline-dismissed:{}", self.session.project().id);
+                self.cache.insert(dismissed, run["runId"].clone());
+            }
+            self.cache.remove("inline-edit");
+            self.cache.remove("inline-bar-focused");
+            self.cache.remove("inline-bar-pos");
+            self.cache.remove("inline-started-from-history");
+        }
+    }
+
     pub(in crate::app) fn clear_request_history_selection(&mut self) {
         for key in [
             SELECTION,
             DETAIL,
             "get_request_history_entry-error",
             "reply_to_request_history_entry-error",
+            "reply-failed-saved-view",
+            "last-request-history-reply-args",
         ] {
             self.cache.remove(key);
         }
@@ -133,6 +161,15 @@ impl AppView {
     }
 
     pub(in crate::app) fn select_request_history(&mut self, args: Value, cx: &mut Context<Self>) {
+        if self.request_history_matches(&args) {
+            self.cache.remove("get_request_history_entry-error");
+            self.cache.remove("reply_to_request_history_entry-error");
+            self.cache.remove("reply-failed-saved-view");
+            self.cache.remove("last-request-history-reply-args");
+            self.invoke(DETAIL, args, cx);
+            cx.notify();
+            return;
+        }
         self.clear_request_history_selection();
         self.cache.insert(SELECTION.into(), args.clone());
         self.invoke(DETAIL, args, cx);
@@ -333,13 +370,171 @@ impl AppView {
                         .text_color(t.danger),
                 );
             }
-            // Keep metadata available without squeezing the Back and
-            // status controls out of a narrow header.
+            if let Some(conflicts) = entry["conflicts"].as_array().filter(|c| !c.is_empty()) {
+                let mut box_div = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_muted);
+                for (idx, conflict) in conflicts.iter().enumerate() {
+                    let target = conflict["target"].as_str().unwrap_or("Conflict");
+                    let summary = conflict["summary"].as_str().unwrap_or_default();
+                    let text = if summary.is_empty() {
+                        target.to_owned()
+                    } else {
+                        format!("{target}: {summary}")
+                    };
+                    box_div = box_div.child(
+                        selectable_text(
+                            SharedString::from(format!("request-detail-conflict:{request_id}:{idx}")),
+                            &text,
+                            window,
+                            cx,
+                        )
+                        .text_xs()
+                        .text_color(t.text),
+                    );
+                }
+                content = content.child(box_div);
+            } else if status == "review" {
+                content = content.child(
+                    div()
+                        .text_xs()
+                        .text_color(t.muted)
+                        .child("No changes were applied because of a conflict while this request ran. Retry to run it again on the current canvas."),
+                );
+            }
+            let proposed_layouts = entry["proposedLayouts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !proposed_layouts.is_empty() && status != "applied" {
+                let proposed_key = format!("request-history-proposed-open:{request_id}");
+                let proposed_open = self
+                    .cache
+                    .get(&proposed_key)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                content = content.child(self.render_proposed_layouts(
+                    proposed_layouts,
+                    "request-history-proposed",
+                    proposed_key,
+                    proposed_open,
+                    180.,
+                    window,
+                    cx,
+                ));
+            }
+            let can_override =
+                status != "working" && status != "applied" && !proposed_layouts.is_empty() && !entry["owner"].is_null();
+            let can_retry = status != "working"
+                && !entry["owner"].is_null()
+                && Self::inline_request_has_error(&entry)
+                && Self::extract_retry_request_payload(&entry).is_some();
+            let mut history_action_handles: Vec<FocusHandle> = Vec::new();
+            if can_override || can_retry {
+                let action_busy = self.inline_request_busy();
+                let mut action_row = div().flex().flex_wrap().items_center().gap_2();
+                if can_override {
+                    let override_entry = entry.clone();
+                    action_row = action_row.child(self.focusable_panel_button(
+                        "request-history-override",
+                        if action_busy { "Applying…" } else { "Apply anyway" },
+                        true,
+                        action_busy,
+                        move |s, window, cx| {
+                            s.input_router.overlays.close_element_request();
+                            let thread_id = override_entry
+                                .get("threadId")
+                                .filter(|v| v.is_string())
+                                .unwrap_or(&override_entry["requestId"])
+                                .clone();
+                            s.cache.insert("inline-started-from-history".into(), thread_id);
+                            s.apply_inline_proposed_code_action(&override_entry, window, cx);
+                        },
+                        cx,
+                    ));
+                    if !action_busy
+                        && let Some(h) = self.panel_button_focus_handle("request-history-override")
+                    {
+                        history_action_handles.push(h);
+                    }
+                }
+                if can_retry {
+                    let retry_entry = entry.clone();
+                    action_row = action_row.child(self.focusable_panel_button(
+                        "request-history-retry",
+                        if action_busy { "Running…" } else { "Retry" },
+                        !can_override,
+                        action_busy,
+                        move |s, window, cx| {
+                            s.input_router.overlays.close_element_request();
+                            let thread_id = retry_entry
+                                .get("threadId")
+                                .filter(|v| v.is_string())
+                                .unwrap_or(&retry_entry["requestId"])
+                                .clone();
+                            s.cache.insert("inline-started-from-history".into(), thread_id);
+                            s.cache.remove("reply_to_request_history_entry-error");
+                            s.cache.remove("reply-failed-saved-view");
+                            s.cache.insert(
+                                "pending-retry-focus".into(),
+                                json!("request-history-retry"),
+                            );
+                            s.retry_inline_request(&retry_entry, window, cx);
+                        },
+                        cx,
+                    ));
+                    self.restore_pending_retry_focus("request-history-retry", action_busy, window);
+                    if !action_busy
+                        && let Some(h) = self.panel_button_focus_handle("request-history-retry")
+                    {
+                        history_action_handles.push(h);
+                    }
+                }
+                content = content.child(action_row);
+            }
             if let Some(when) = time_text.filter(|_| narrow) {
                 content = content.child(div().text_xs().text_color(t.faint).child(when));
             }
             if status == "working" {
-                return (Some(top_bar), content, None);
+                let cancel_footer = self
+                    .cache
+                    .get("inline-edit")
+                    .filter(|run| {
+                        run["projectId"] == project_id
+                            && run["status"] == "working"
+                            && (run["threadId"] == args["requestId"]
+                                || run["runId"] == args["requestId"])
+                    })
+                    .and_then(|run| run["runId"].as_str().map(str::to_owned))
+                    .map(|live_run_id| {
+                        let cancel_project = self.session.project().id;
+                        self.focusable_panel_button(
+                            "request-history-cancel",
+                            "Cancel",
+                            false,
+                            false,
+                            move |s, _, cx| {
+                                s.invoke(
+                                    "cancel_inline_edit",
+                                    json!({
+                                        "projectId": cancel_project,
+                                        "runId": live_run_id,
+                                    }),
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                        .into_any_element()
+                    });
+                return (Some(top_bar), content, cancel_footer);
             }
             if entry["owner"].is_null() {
                 let note = div()
@@ -400,12 +595,40 @@ impl AppView {
                             cx.stop_propagation();
                             return;
                         }
-                        let prompt = s.fields.value(&field_for_enter, cx);
-                        if !prompt.trim().is_empty() {
+                        let raw_prompt = s.fields.value(&field_for_enter, cx);
+                        let has_att = s
+                            .request_draft_attachments
+                            .get(&field_for_enter)
+                            .is_some_and(|list| !list.is_empty());
+                        if !raw_prompt.trim().is_empty() || has_att {
+                            if s.composer_prompt_exceeds_limit(&field_for_enter, &raw_prompt) {
+                                s.set_notice(
+                                    "Shorten the reply or attach smaller files.",
+                                    true,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                return;
+                            }
+                            let prompt = s.consume_composer_attachments_into_prompt(
+                                &field_for_enter,
+                                raw_prompt,
+                                cx,
+                            );
+                            s.input_router.overlays.close_element_request();
+                            s.cache.insert(
+                                "inline-started-from-history".into(),
+                                args_for_enter["requestId"].clone(),
+                            );
                             s.cache.remove("reply_to_request_history_entry-error");
+                            s.cache.remove("reply-failed-saved-view");
                             let mut reply = args_for_enter.clone();
                             reply["prompt"] = json!(prompt);
                             reply["generationMode"] = json!(s.session.project().generation_mode);
+                            s.cache.insert(
+                                "last-request-history-reply-args".into(),
+                                reply.clone(),
+                            );
                             s.invoke(REPLY, reply, cx);
                         }
                         cx.stop_propagation();
@@ -413,32 +636,148 @@ impl AppView {
                 })
                 .detach();
             }
+            let attachment_chips = self.render_composer_attachment_chips(&field, cx);
+            let drop_field_for_content = field.clone();
+            content = content.on_drop::<ExternalPaths>(cx.listener(
+                move |s, paths: &ExternalPaths, _, cx| {
+                    s.drop_files_on_request_composer(
+                        drop_field_for_content.clone(),
+                        paths.paths().to_vec(),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                },
+            ));
+            let drop_field_for_footer = field.clone();
+            let bounds_field = field.clone();
+            let bounds_registry = self.open_request_composer_bounds.clone();
             let mut reply_footer = div()
+                .id("request-history-reply-composer")
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(if compact { crate::theme::SPACE_2 } else { crate::theme::SPACE_4 }))
                 .w(width)
-                .flex_none();
+                .flex_none()
+                .child(
+                    gpui::canvas(
+                        move |painted: Bounds<Pixels>, _, _| {
+                            bounds_registry
+                                .borrow_mut()
+                                .push((bounds_field.clone(), painted));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .on_drop::<ExternalPaths>(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                    s.drop_files_on_request_composer(
+                        drop_field_for_footer.clone(),
+                        paths.paths().to_vec(),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }));
             if let Some(error) = reply_error {
-                // Long errors must not consume the conversation's viewport.
-                // Show a short visible status and retain the selectable full
-                // error in scrollable content for compact panels.
+                let retry_args = args.clone();
+                let retry_entry = entry.clone();
+                let retry_btn = self.focusable_panel_button(
+                    "request-history-reply-retry",
+                    "Retry",
+                    false,
+                    busy,
+                    move |s, window, cx| {
+                        if s.inline_request_busy() || s.cache.get(SELECTION) != Some(&retry_args) {
+                            return;
+                        }
+                        let req_id = &retry_args["requestId"];
+                        let saved_failed = s
+                            .cache
+                            .get("reply-failed-saved-view")
+                            .filter(|v| v["threadId"] == *req_id || v["runId"] == *req_id)
+                            .cloned()
+                            .or_else(|| {
+                                let last_prompt = s
+                                    .cache
+                                    .get("last-request-history-reply-args")
+                                    .filter(|last| last["requestId"] == *req_id)
+                                    .and_then(|last| last["prompt"].as_str())
+                                    .map(str::trim);
+                                let entry_failed = retry_entry["status"] == "failed"
+                                    && last_prompt.is_some_and(|p| {
+                                        Self::extract_retry_request_payload(&retry_entry)
+                                            .is_some_and(|(ep, _)| ep == p)
+                                    });
+                                entry_failed.then(|| retry_entry.clone())
+                            });
+                        if let Some(failed_view) = saved_failed {
+                            s.input_router.overlays.close_element_request();
+                            s.cache.insert("inline-started-from-history".into(), req_id.clone());
+                            s.cache.insert(
+                                "pending-retry-focus".into(),
+                                json!("request-history-reply-retry"),
+                            );
+                            s.retry_inline_request(&failed_view, window, cx);
+                            return;
+                        }
+                        let reply = s
+                            .cache
+                            .get("last-request-history-reply-args")
+                            .filter(|last| last["requestId"] == *req_id)
+                            .cloned();
+                        if let Some(reply) = reply {
+                            s.input_router.overlays.close_element_request();
+                            s.cache.insert("inline-started-from-history".into(), req_id.clone());
+                            s.cache.insert(
+                                "pending-retry-focus".into(),
+                                json!("request-history-reply-retry"),
+                            );
+                            s.cache.remove("reply_to_request_history_entry-error");
+                            s.invoke(REPLY, reply, cx);
+                        }
+                    },
+                    cx,
+                );
+                self.restore_pending_retry_focus("request-history-reply-retry", busy, window);
+                if !busy
+                    && let Some(h) = self.panel_button_focus_handle("request-history-reply-retry")
+                {
+                    history_action_handles.push(h);
+                }
                 if compact {
                     content = content.child(
                         selectable_text("request-reply-error", &error, window, cx)
                             .text_sm().text_color(t.danger),
                     );
                     reply_footer = reply_footer.child(
-                        div().id("request-reply-error-compact").text_xs()
-                            .text_color(t.danger).child("Reply failed")
-                            .tooltip(crate::ui::tip(error)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div().id("request-reply-error-compact").text_xs()
+                                    .text_color(t.danger).child("Reply failed")
+                                    .tooltip(crate::ui::tip(error)),
+                            )
+                            .child(retry_btn),
                     );
                 } else {
                     reply_footer = reply_footer.child(
-                        div().id("request-reply-error-scroll").max_h(px(48.))
-                            .overflow_y_scroll()
-                            .child(selectable_text("request-reply-error", &error, window, cx)
-                                .text_sm().text_color(t.danger)),
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div().id("request-reply-error-scroll").flex_1().min_w_0().max_h(px(48.))
+                                    .overflow_y_scroll()
+                                    .child(selectable_text("request-reply-error", &error, window, cx)
+                                        .text_sm().text_color(t.danger)),
+                            )
+                            .child(retry_btn),
                     );
                 }
             }
@@ -451,6 +790,7 @@ impl AppView {
                 ))
                 .child(
                     div()
+                        .id("request-history-reply-input")
                         .w(width)
                         .flex_none()
                         .border_1()
@@ -464,13 +804,15 @@ impl AppView {
                                 .h(px(if compact { 34. } else { 72. })),
                         ),
                 )
+                .when_some(attachment_chips, |footer, chips| footer.child(chips))
                 .child({
                     let t_focus = crate::theme::tokens(cx);
                     let (scope_picker, scope_handles) =
                         self.request_scope_picker("request-history-scope", busy, cx);
                     let send_handle =
                         self.fields.control_handle("request-history-send".into(), !busy, cx);
-                    let mut ring = vec![state.read(cx).focus_handle(cx)];
+                    let mut ring = history_action_handles;
+                    ring.push(state.read(cx).focus_handle(cx));
                     ring.extend(scope_handles);
                     if !busy {
                         ring.push(send_handle.clone());
@@ -497,23 +839,50 @@ impl AppView {
                                 busy,
                                 move |s, _, cx| {
                                     if s.inline_request_busy() || s.cache.get(SELECTION) != Some(&args) {
-                                    return;
-                                }
-                                let prompt = s.fields.value(&field, cx);
-                                if prompt.trim().is_empty() {
-                                    return;
-                                }
-                                s.cache.remove("reply_to_request_history_entry-error");
-                                let mut reply = args.clone();
-                                reply["prompt"] = json!(prompt);
-                                reply["generationMode"] = json!(s.session.project().generation_mode);
-                                s.invoke(REPLY, reply, cx);
-                            },
-                            cx,
+                                        return;
+                                    }
+                                    let raw_prompt = s.fields.value(&field, cx);
+                                    let has_att = s
+                                        .request_draft_attachments
+                                        .get(&field)
+                                        .is_some_and(|list| !list.is_empty());
+                                    if raw_prompt.trim().is_empty() && !has_att {
+                                        return;
+                                    }
+                                    if s.composer_prompt_exceeds_limit(&field, &raw_prompt) {
+                                        s.set_notice(
+                                            "Shorten the reply or attach smaller files.",
+                                            true,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    let prompt = s.consume_composer_attachments_into_prompt(
+                                        &field,
+                                        raw_prompt,
+                                        cx,
+                                    );
+                                    s.input_router.overlays.close_element_request();
+                                    s.cache.insert(
+                                        "inline-started-from-history".into(),
+                                        args["requestId"].clone(),
+                                    );
+                                    s.cache.remove("reply_to_request_history_entry-error");
+                                    s.cache.remove("reply-failed-saved-view");
+                                    let mut reply = args.clone();
+                                    reply["prompt"] = json!(prompt);
+                                    reply["generationMode"] = json!(s.session.project().generation_mode);
+                                    s.cache.insert(
+                                        "last-request-history-reply-args".into(),
+                                        reply.clone(),
+                                    );
+                                    s.invoke(REPLY, reply, cx);
+                                },
+                                cx,
+                            )
+                            .track_focus(&send_handle)
+                            .focus(move |s| s.border_color(t_focus.text)),
                         )
-                        .track_focus(&send_handle)
-                        .focus(move |s| s.border_color(t_focus.text)),
-                    )
                 });
             return (Some(top_bar), content, Some(reply_footer.into_any_element()));
         }
@@ -596,8 +965,13 @@ impl AppView {
                         .px(px(6.))
                         .py(px(3.))
                         .rounded(px(crate::theme::RADIUS_SM - 1.))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
                         .text_size(px(crate::theme::TEXT_XS))
                         .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |s| s.border_color(t.accent))
                         .when(active, |d| {
                             d.bg(t.surface_raised)
                                 .text_color(t.text)
@@ -666,7 +1040,12 @@ impl AppView {
                     .px(px(crate::theme::SPACE_3))
                     .py(px(crate::theme::SPACE_2))
                     .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(move |s| s.border_color(t.accent))
                     .hover(move |d| d.bg(t.surface_muted))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.select_request_history(selection.clone(), cx)

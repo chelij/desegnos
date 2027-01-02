@@ -162,6 +162,55 @@ pub(super) fn field_input(input: Input, height: f32, cx: &App) -> Input {
         .text_size(px(crate::theme::TEXT_SM))
 }
 
+thread_local! {
+    static PROJECT_FONTS_CACHE: std::cell::RefCell<Option<(Uuid, u64, u64, Arc<Vec<String>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cached_project_fonts(project: &desegnos_core::Project) -> Arc<Vec<String>> {
+    let fp = super::property_colour::project_layout_fingerprint(project);
+    let key = (project.id, project.revision, fp);
+    if let Some(hit) = PROJECT_FONTS_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(id, rev, f, _)| (*id, *rev, *f) == key)
+            .map(|(_, _, _, list)| Arc::clone(list))
+    }) {
+        return hit;
+    }
+    fn collect_fonts(elements: &[desegnos_core::Element], out: &mut Vec<String>) {
+        for el in elements {
+            let family = el
+                .style
+                .text_style
+                .font_family
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_owned();
+            if !family.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(&family)) {
+                out.push(family);
+            }
+            collect_fonts(&el.children, out);
+        }
+    }
+    let mut project_fonts: Vec<String> = Vec::new();
+    for page in &project.pages {
+        for layout in &page.sizes {
+            desegnos_core::with_editor_layout_elements(project, page, layout.id, |layers| {
+                collect_fonts(layers, &mut project_fonts)
+            });
+        }
+    }
+    let computed = Arc::new(project_fonts);
+    PROJECT_FONTS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key.0, key.1, key.2, Arc::clone(&computed)));
+    });
+    computed
+}
+
 impl AppView {
     pub(super) fn font_field(
         &mut self,
@@ -201,6 +250,7 @@ impl AppView {
         let open = self.input_router.overlays.has_font_picker(&open_key);
         let t = crate::theme::tokens(cx);
         let column = field_column().min_w(px(0.));
+        let locked = self.properties_ownership_locked();
         let row = div()
             .w_full()
             .min_w(px(0.))
@@ -213,7 +263,7 @@ impl AppView {
                     .min_w(px(0.))
                     .child(
                         field_input(Input::new(&state), crate::theme::PROPS_FIELD, cx)
-                            .disabled(busy),
+                            .disabled(locked),
                     ),
             )
             .child(
@@ -231,14 +281,21 @@ impl AppView {
                     .border_color(t.border)
                     .bg(t.surface_raised)
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(!locked)
+                    .focus(move |s| s.border_color(t.accent))
+                    .tooltip(crate::ui::tip("Choose font"))
                     .hover(move |style| style.bg(t.surface_muted))
                     .child(icon("chevron-down", 12., t.muted))
-                    .when(!busy, |toggle| {
+                    .when(!locked, |toggle| {
                         toggle.on_click(cx.listener({
                             let open_key = open_key.clone();
                             let search_key = search_key.clone();
                             let index_key = format!("{key}:font-index");
                             move |s, _, _window, cx| {
+                                if s.properties_busy() {
+                                    return;
+                                }
                                 let open = s.input_router.overlays.has_font_picker(&open_key);
                                 if !open {
                                     s.input_router.overlays.open_font_picker(open_key.clone());
@@ -257,7 +314,7 @@ impl AppView {
                     }),
             );
         let mut column = column
-            .when(busy, |column| column.opacity(0.4).cursor_default())
+            .when(locked, |column| column.opacity(0.4).cursor_default())
             .child(
                 div()
                     .relative()
@@ -279,8 +336,10 @@ impl AppView {
                 cx,
             );
             if fresh_search {
-                cx.subscribe_in(&search, window, move |_, _, event, _, cx| {
+                let index_key_for_change = format!("{key}:font-index");
+                cx.subscribe_in(&search, window, move |s, _, event, _, cx| {
                     if matches!(event, InputEvent::Change) {
+                        s.cache.remove(&index_key_for_change);
                         cx.notify();
                     }
                 })
@@ -297,32 +356,9 @@ impl AppView {
                 .map(|field| field.state.read(cx).value().to_string())
                 .unwrap_or_default();
             let query = query.trim().to_ascii_lowercase();
-            let mut project_fonts: Vec<String> = Vec::new();
-            fn collect_fonts(elements: &[desegnos_core::Element], out: &mut Vec<String>) {
-                for el in elements {
-                    let family = el
-                        .style
-                        .text_style
-                        .font_family
-                        .split(',')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .trim_matches(['"', '\''])
-                        .to_owned();
-                    if !family.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(&family)) {
-                        out.push(family);
-                    }
-                    collect_fonts(&el.children, out);
-                }
-            }
-            let project=self.session.project();
-            for page in &project.pages {
-                for layout in &page.sizes {
-                    desegnos_core::with_editor_layout_elements(project,page,layout.id,|layers|
-                        collect_fonts(layers,&mut project_fonts));
-                }
-            }
+            let project = self.session.project();
+            let style_guide_fonts = super::style_guide::style_guide_role_fonts(project);
+            let project_fonts = cached_project_fonts(project);
             let mut fonts =
                 canvas_fonts(self.cache.get("list_canvas_fonts").unwrap_or(&Value::Null));
             for &google in GOOGLE_FONTS {
@@ -330,15 +366,36 @@ impl AppView {
                     fonts.push(google.to_owned());
                 }
             }
+            for guide_font in &style_guide_fonts {
+                if !fonts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(guide_font))
+                {
+                    fonts.push(guide_font.clone());
+                }
+            }
+            for project_font in project_fonts.iter() {
+                if !fonts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(project_font))
+                {
+                    fonts.push(project_font.clone());
+                }
+            }
             fonts.sort_by(|a, b| {
+                let a_guide = style_guide_fonts.iter().any(|f| f.eq_ignore_ascii_case(a));
+                let b_guide = style_guide_fonts.iter().any(|f| f.eq_ignore_ascii_case(b));
                 let a_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(a));
                 let b_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(b));
-                b_used.cmp(&a_used).then_with(|| match (a.as_str(), b.as_str()) {
-                    ("Archivo", "Archivo") => std::cmp::Ordering::Equal,
-                    ("Archivo", _) => std::cmp::Ordering::Less,
-                    (_, "Archivo") => std::cmp::Ordering::Greater,
-                    _ => a.cmp(b),
-                })
+                b_guide
+                    .cmp(&a_guide)
+                    .then_with(|| b_used.cmp(&a_used))
+                    .then_with(|| match (a.as_str(), b.as_str()) {
+                        ("Archivo", "Archivo") => std::cmp::Ordering::Equal,
+                        ("Archivo", _) => std::cmp::Ordering::Less,
+                        (_, "Archivo") => std::cmp::Ordering::Greater,
+                        _ => a.cmp(b),
+                    })
             });
             if !query.is_empty() {
                 fonts.retain(|family| family.to_ascii_lowercase().contains(&query));
@@ -355,6 +412,7 @@ impl AppView {
                 .w_full()
                 .max_h(px(240.))
                 .overflow_y_scroll()
+                .track_scroll(&self.font_picker_scroll)
                 .flex()
                 .flex_col();
             let empty = fonts.is_empty();
@@ -450,11 +508,12 @@ impl AppView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .occlude()
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
                     let key_name = e.keystroke.key.as_str();
                     match key_name {
-                        "down" | "up" if !nav_fonts.is_empty() => {
+                        "down" | "up" if !busy && !nav_fonts.is_empty() => {
                             let len = nav_fonts.len();
                             let current = s
                                 .cache
@@ -468,6 +527,7 @@ impl AppView {
                                 (Some(i), _) => (i + len - 1) % len,
                             };
                             s.cache.insert(nav_index_key.clone(), json!(next));
+                            s.font_picker_scroll.scroll_to_item(next);
                             let family = &nav_fonts[next];
                             s.cache.insert(
                                 "property-hover-preview".into(),
@@ -479,7 +539,7 @@ impl AppView {
                             cx.stop_propagation();
                             cx.notify();
                         }
-                        "enter" if !nav_fonts.is_empty() => {
+                        "enter" if !busy && !nav_fonts.is_empty() => {
                             let idx = s
                                 .cache
                                 .get(&nav_index_key)
@@ -555,8 +615,6 @@ impl AppView {
         )
     }
 
-    /// Compact text-transform (`Aa / AA / aa`), list toggle, and text-shadow controls
-    /// for Text Properties (DES-126).
     pub(super) fn text_format_extras(
         &mut self,
         hits: &[Hit],
@@ -567,54 +625,65 @@ impl AppView {
         let Some(first) = hits.first() else {
             return body;
         };
-        let page_id = first.page;
-        let size_id = first.size;
-        let current_css = self
-            .session
-            .project()
-            .page(page_id)
-            .ok()
-            .and_then(|page| page.size(size_id))
-            .and_then(|size| size.code())
-            .map(|code| code.css.as_str())
-            .unwrap_or("");
-        let decls = desegnos_core::read_managed_css(
-            current_css,
-            &first.element.id.to_string(),
-            None,
-        );
-        let current_case = match decls
-            .get("text-transform")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("uppercase") => "uppercase",
-            Some("lowercase") => "lowercase",
-            Some("capitalize") => "capitalize",
-            _ => "none",
+        let decls_per_hit: Vec<BTreeMap<String, String>> = hits
+            .iter()
+            .map(|hit| self.read_hit_managed_css(hit))
+            .collect();
+        let case_for = |decls: &BTreeMap<String, String>| -> &'static str {
+            match decls
+                .get("text-transform")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("uppercase") => "uppercase",
+                Some("lowercase") => "lowercase",
+                Some("capitalize") => "capitalize",
+                _ => "none",
+            }
         };
-        let current_list = match decls
-            .get("list-style-type")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("disc") => "disc",
-            Some("decimal") => "decimal",
-            _ => "none",
+        let list_for = |decls: &BTreeMap<String, String>| -> &'static str {
+            match decls
+                .get("list-style-type")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("disc" | "circle" | "square") => "disc",
+                Some(
+                    "decimal"
+                    | "decimal-leading-zero"
+                    | "lower-alpha"
+                    | "upper-alpha"
+                    | "lower-latin"
+                    | "upper-latin"
+                    | "lower-roman"
+                    | "upper-roman",
+                ) => "decimal",
+                _ => "none",
+            }
         };
-        let current_shadow = match decls.get("text-shadow").map(|v| v.trim()) {
-            Some("0 1px 2px rgba(0, 0, 0, 0.25)") => "subtle",
-            Some("0 2px 8px rgba(0, 0, 0, 0.35)") => "soft",
-            Some("2px 2px 0 rgba(0, 0, 0, 0.45)") => "hard",
-            Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("none") => "soft",
-            _ => "none",
+        let shadow_for = |decls: &BTreeMap<String, String>| -> &'static str {
+            match decls.get("text-shadow").map(|v| v.trim()) {
+                Some("0 1px 2px rgba(0, 0, 0, 0.25)") => "subtle",
+                Some("0 2px 8px rgba(0, 0, 0, 0.35)") => "soft",
+                Some("2px 2px 0 rgba(0, 0, 0, 0.45)") => "hard",
+                Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("none") => "soft",
+                _ => "none",
+            }
         };
-        let targets: Vec<Uuid> = hits.iter().map(|hit| hit.element.id).collect();
+        let first_decls = &decls_per_hit[0];
+        let first_case = case_for(first_decls);
+        let current_case = decls_per_hit.iter().all(|d| case_for(d) == first_case).then_some(first_case);
+        let first_list = list_for(first_decls);
+        let current_list = decls_per_hit.iter().all(|d| list_for(d) == first_list).then_some(first_list);
+        let first_shadow = shadow_for(first_decls);
+        let current_shadow = decls_per_hit.iter().all(|d| shadow_for(d) == first_shadow).then_some(first_shadow);
+        let _ = first;
+        let targets = hits.to_vec();
 
         let case_choice = self.field_choice(
             "property-text-transform",
             "Case",
-            Some(current_case),
+            current_case,
             &[
                 ("none", "—"),
                 ("uppercase", "AA"),
@@ -624,19 +693,12 @@ impl AppView {
             {
                 let targets = targets.clone();
                 move |s, value, cx| {
-                    let mut code = s.code_for_layout(page_id, size_id);
                     let next = (value != "none").then(|| value.to_owned());
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("text-transform".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             cx,
@@ -645,22 +707,24 @@ impl AppView {
         let list_choice = self.field_choice(
             "property-text-list",
             "List",
-            Some(current_list),
+            current_list,
             &[("none", "None"), ("disc", "Bulleted"), ("decimal", "Numbered")],
             {
                 let targets = targets.clone();
                 move |s, value, cx| {
-                    let selected=s.selection();
-                    if value!="none" && s.text_has_max_lines(&selected){
-                        s.error=Some("Remove Max lines before adding a list.".into());cx.notify();return;
+                    let selected = s.selection();
+                    if value != "none" && s.text_has_max_lines(&selected) {
+                        s.error = Some("Remove Max lines before adding a list.".into());
+                        cx.notify();
+                        return;
                     }
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    let val = value.to_owned();
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
-                        match value {
+                        match val.as_str() {
                             "disc" | "decimal" => {
                                 patch.insert("display".into(), Some("list-item".into()));
-                                patch.insert("list-style-type".into(), Some(value.to_owned()));
+                                patch.insert("list-style-type".into(), Some(val.clone()));
                                 patch.insert("list-style-position".into(), Some("inside".into()));
                             }
                             _ => {
@@ -669,14 +733,8 @@ impl AppView {
                                 patch.insert("list-style-position".into(), None);
                             }
                         }
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             cx,
@@ -686,8 +744,8 @@ impl AppView {
             property_fields::LabeledText {
                 key: "property-text-shadow",
                 label: "Text shadow",
-                value: Some(current_shadow),
-                placeholder: "None",
+                value: current_shadow,
+                placeholder: if current_shadow.is_none() { "Mixed" } else { "None" },
             },
             &[
                 ("none", "None"),
@@ -698,24 +756,17 @@ impl AppView {
             {
                 let targets = targets.clone();
                 move |s, value, cx| {
-                    let mut code = s.code_for_layout(page_id, size_id);
                     let next = match value {
                         "subtle" => Some("0 1px 2px rgba(0, 0, 0, 0.25)".to_owned()),
                         "soft" => Some("0 2px 8px rgba(0, 0, 0, 0.35)".to_owned()),
                         "hard" => Some("2px 2px 0 rgba(0, 0, 0, 0.45)".to_owned()),
                         _ => None,
                     };
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("text-shadow".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             window,
@@ -730,6 +781,7 @@ impl AppView {
     }
 }
 
+#[cfg(test)]
 fn close_font_popover_cache(
     cache: &mut BTreeMap<String, Value>,
     open_key: &str,

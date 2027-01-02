@@ -362,7 +362,6 @@ fn parse_css_ident_unescaped(css: &str, mut i: usize) -> (String, bool, usize) {
                 if let Ok(code) = u32::from_str_radix(&css[hex_start..i], 16) {
                     unescaped.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 }
-                // CSS Syntax Level 3: optional single whitespace after hex escape.
                 if i < bytes.len() {
                     if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                         i += 2;
@@ -599,7 +598,6 @@ fn collect_unrenamable_html_embedded_classes(
         let tag_bytes = &bytes[tag_start..i];
         let is_style = tag_bytes.eq_ignore_ascii_case(b"style");
         let is_script = tag_bytes.eq_ignore_ascii_case(b"script");
-        // Advance to end of opening tag, respecting quoted attribute values.
         while i < bytes.len() {
             if bytes[i] == b'"' || bytes[i] == b'\'' {
                 let q = bytes[i];
@@ -689,9 +687,6 @@ fn collect_d_tokens_in_slice(
     }
 }
 
-/// Returns `true` when `slice` ends with a standalone `d-` prefix (e.g. `".d-"`, `"d-"`,
-/// `"button.d-"`, `" d-"`), indicating JS is constructing a generated `d-<32hex>` class
-/// name or selector dynamically at runtime.
 fn ends_with_dynamic_d_prefix(slice: &[u8]) -> bool {
     if !slice.ends_with(b"d-") {
         return false;
@@ -703,10 +698,6 @@ fn ends_with_dynamic_d_prefix(slice: &[u8]) -> bool {
     !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
 }
 
-/// Collects generated `d-<32hex>` classes referenced in JS outside direct, traceable DOM
-/// selector/class API calls (for example `const sel = '.d-...'; document.querySelector(sel);`
-/// or template literals). Skipping those classes keeps HTML, CSS, and JS in sync without
-/// rewriting arbitrary strings or page copy.
 fn collect_unrenamable_js_classes(
     js: &str,
     replacements: &std::collections::HashMap<&str, (usize, &str)>,
@@ -855,7 +846,6 @@ fn replace_html_class_tokens(
             i += 1;
             continue;
         }
-        // Skip HTML comments verbatim.
         if bytes[i..].starts_with(b"<!--") {
             if let Some(end) = html[i + 4..].find("-->") {
                 i = i + 4 + end + 3;
@@ -878,7 +868,6 @@ fn replace_html_class_tokens(
             i += 1;
         }
         let tag_name = &html[tag_start..i];
-        // Parse attributes inside opening tag.
         while i < bytes.len() {
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
@@ -964,7 +953,6 @@ fn replace_html_class_tokens(
                 }
             }
         }
-        // Skip raw text bodies of <script> and <style> elements.
         if tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("style") {
             let needle: &[u8] = if tag_name.eq_ignore_ascii_case("script") {
                 b"</script"
@@ -1027,7 +1015,6 @@ fn replace_css_class_tokens(
             }
             continue;
         }
-        // Skip url(...) values so filenames like url(d-<hex>.png) are never touched.
         if (bytes[i] == b'u' || bytes[i] == b'U')
             && i + 4 <= bytes.len()
             && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
@@ -1112,13 +1099,9 @@ fn js_ident_before(bytes: &[u8], end: usize) -> Option<(usize, &str)> {
     std::str::from_utf8(&bytes[i..ident_end]).ok().map(|s| (i, s))
 }
 
-/// Inspects the token context immediately preceding a JS string literal at `quote_pos`.
-/// Only returns `SelectorCall` or `ClassNameCall` when the literal is a direct argument
-/// to a known DOM selector or `classList` / `getElementsByClassName` API call.
 fn js_string_call_context(js: &str, quote_pos: usize) -> JsStringContext {
     let bytes = js.as_bytes();
     let mut i = quote_pos;
-    // Walk backwards across whitespace and earlier simple arguments in the same call `(...)`.
     loop {
         while i > 0 && bytes[i - 1].is_ascii_whitespace() {
             i -= 1;
@@ -1131,7 +1114,6 @@ fn js_string_call_context(js: &str, quote_pos: usize) -> JsStringContext {
             break;
         }
         if bytes[i - 1] == b',' {
-            // Skip backwards over preceding simple string/identifier argument.
             i -= 1;
             while i > 0 && bytes[i - 1].is_ascii_whitespace() {
                 i -= 1;
@@ -1144,7 +1126,6 @@ fn js_string_call_context(js: &str, quote_pos: usize) -> JsStringContext {
                 i -= 1;
                 while i > 0 {
                     if bytes[i - 1] == q {
-                        // Count preceding backslashes to distinguish escaped quote.
                         let mut bs = 0usize;
                         let mut k = i - 1;
                         while k > 0 && bytes[k - 1] == b'\\' {
@@ -1175,7 +1156,6 @@ fn js_string_call_context(js: &str, quote_pos: usize) -> JsStringContext {
         return JsStringContext::ClassNameCall;
     }
     if matches!(callee, "add" | "remove" | "toggle" | "contains" | "replace") {
-        // Require `.classList.<method>(...)` so unrelated `.add(...)` / `.replace(...)` calls stay untouched.
         let mut p = callee_start;
         while p > 0 && bytes[p - 1].is_ascii_whitespace() {
             p -= 1;
@@ -1224,7 +1204,6 @@ fn replace_js_literal_segment(
         }
         JsStringContext::SelectorCall => {}
     }
-    // Selector-like `.d-<32hex>` inside known selector call arguments (e.g. querySelector('.d-...')).
     let bytes = js.as_bytes();
     let mut i = seg_start;
     while i < seg_end {
@@ -1270,7 +1249,6 @@ fn replace_js_string_tokens(
     let mut cursor = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        // Skip line comments.
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -1278,7 +1256,6 @@ fn replace_js_string_tokens(
             }
             continue;
         }
-        // Skip block comments.
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -1320,7 +1297,6 @@ fn replace_js_string_tokens(
             }
             continue;
         }
-        // Skip template literals verbatim (may contain dynamic expressions or user-visible copy).
         if bytes[i] == b'`' {
             i += 1;
             while i < bytes.len() {
@@ -1370,8 +1346,6 @@ fn replace_js_string_tokens(
     }
 }
 
-/// Rename legacy `.d-<uuid>` generated class names across HTML, CSS, and JS
-/// to readable semantic names derived from each element's name (or text/kind).
 pub fn humanize_class_names(code: &crate::PageCode, elements: &[Element]) -> (crate::PageCode, usize) {
     let mut existing = std::collections::HashSet::new();
     let doc = dom_query::Document::from(code.html.as_str());
@@ -1394,9 +1368,6 @@ pub fn humanize_class_names(code: &crate::PageCode, elements: &[Element]) -> (cr
         .enumerate()
         .map(|(slot, (old, semantic))| (old.as_str(), (slot, *semantic)))
         .collect();
-    // Skip renaming any generated class referenced via escaped CSS selectors,
-    // `[class...]` attribute selectors, or inline `<style>` / `<script>` blocks
-    // so HTML and CSS/JS stay in sync.
     let unrenamable = find_unrenamable_classes(&code.html, &code.css, &code.js, &replacements);
     for skipped in &unrenamable {
         replacements.remove(skipped.as_str());
@@ -1412,14 +1383,8 @@ pub fn humanize_class_names(code: &crate::PageCode, elements: &[Element]) -> (cr
     (crate::PageCode { html, css, js }, count)
 }
 
-/// Ensures the generated reset rule for `[data-desegnos-id]` has zero
-/// specificity (`:where(.desegnos-page [data-desegnos-id])`) so single-class
-/// semantic rules (e.g. `.button-1`, `.navbar`) always override base defaults.
-/// Returns `true` if `css` was modified.
 fn upgrade_model_reset_selector(css: &mut String, upgrade_legacy_d_prefix: bool) -> bool {
     let mut changed = false;
-    // Self-heal any high-specificity `.desegnos-page [data-desegnos-id]` reset
-    // emitted by earlier versions.
     for (bad, good) in [
         (
             ".desegnos-page [data-desegnos-id],\n[class^=\"d-\"] {",
@@ -1488,7 +1453,6 @@ fn strip_important_decl(val: &str) -> &str {
 }
 
 fn extract_id_from_selector_list(header: &str) -> Option<(Uuid, bool, bool)> {
-    // Recognize `inspector_visual_selector(id)` (used by `patch_inspector_css` for visual properties).
     if header.contains(":not(:has(> :is(") {
         let mut found: Option<Uuid> = None;
         for part in header.split(", [") {
@@ -1845,9 +1809,6 @@ impl CssConflictIndex {
     }
 }
 
-/// Fold standalone `/* desegnos-position:... */` and `/* desegnos-properties */`
-/// blocks into each element's unique named class rule (e.g. `.download` / `.download:hover`)
-/// so all CSS for an element lives in one readable place.
 pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, usize) {
     let doc = dom_query::Document::from(html);
     let mut class_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1895,7 +1856,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
             }
         }
     }
-    // Map each element UUID to its unique class name (only when used by exactly 1 element).
     let mut unique_class: BTreeMap<Uuid, String> = BTreeMap::new();
     for (id, classes) in &id_classes {
         if let Some(cls) = classes
@@ -1911,7 +1871,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
 
     let blocks = crate::page_code::scan_blocks(css);
     let mut conflict_index = CssConflictIndex::build(css, &blocks);
-    // Find the first exact `.class` block (and optional `.class:hover` block) per unique class.
     let mut class_base_block: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut class_hover_block: std::collections::HashMap<String, usize> =
@@ -1929,10 +1888,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
         }
     }
 
-    // Collect foldable `/* desegnos-position:... */` and `/* desegnos-properties */` blocks.
-    // A stylesheet with a responsive `--desegnos-unit` (`100cqw`) cannot fold fixed-`px`
-    // `translate`/`width`/`height` into `var(--desegnos-unit)` without shifting layout at
-    // non-reference viewport widths.
     let responsive_design_unit = css.contains("--desegnos-unit") && css.contains("100cqw");
     let mut removals: Vec<std::ops::Range<usize>> = Vec::new();
     let mut base_additions: std::collections::HashMap<usize, Vec<(String, String)>> =
@@ -1998,8 +1953,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
             ) {
                 continue;
             }
-            // Only fold a position block if the target `.class` rule has `left: calc(... * var(--desegnos-unit))`
-            // and `top: calc(... * var(--desegnos-unit))` so we can bake `translate` cleanly without leaving `translate:`.
             let target_decls = crate::page_code::parse_declarations(
                 &css[blocks[target_base_idx].body_start..blocks[target_base_idx].body_end],
             );
@@ -2143,7 +2096,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
         return (css.to_owned(), 0);
     }
 
-    // Build replacement edits (range -> replacement string).
     let mut edits: Vec<(std::ops::Range<usize>, String)> = removals
         .into_iter()
         .map(|r| (r, String::new()))
@@ -2265,10 +2217,6 @@ pub(crate) fn consolidate_generated_blocks(html: &str, css: &str) -> (String, us
     (collapsed.trim_end().to_owned() + "\n", folded)
 }
 
-/// Update an authored element's CSS `left`/`top` to its new parent-relative `(x, y)`
-/// after DOM reparenting so `position: absolute` children stay in place visually.
-/// Supports unique `#id`, `[data-d]`/`[data-desegnos-id]`, and unique `.class` rules,
-/// picking the highest-specificity positioned rule and preserving its unit style.
 pub(crate) fn set_reparented_position(
     html: &str,
     css: &str,
@@ -3237,8 +3185,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     ] {
         match mode {
             crate::elements::SizingMode::Fixed => {}
-            // Match the measured image box, including a single hugged axis.
-            // A viewBox-only SVG has no browser intrinsic width in CSS pixels.
             crate::elements::SizingMode::Fit if element.kind == ElementKind::Image => {}
             crate::elements::SizingMode::Fit => css.set(
                 axis,
@@ -3726,9 +3672,6 @@ fn rules(
     }
 }
 
-/// Take only editable appearance/layout declarations from the same CSS mapping
-/// as model artwork. Geometry, transforms, author markup and animation have
-/// separate owners. The caller diffs this projection before/after an edit.
 pub fn sidebar_style(element: &Element) -> BTreeMap<String, String> {
     let mut fonts = Fonts { system_only: true, ..Fonts::default() };
     let css = declarations(element, &ElementLayout::Free, &mut fonts);
@@ -3753,7 +3696,8 @@ pub fn sidebar_style(element: &Element) -> BTreeMap<String, String> {
     for (property, value, _) in css.effective() {
         let name = match property {
             "background" if crate::elements::CssGradient::parse(value).is_some() => "background",
-            "background" => "background-color", // Do not drop an authored background image.
+            "background" if crate::elements::is_css_dot_pattern(value) => "background-image",
+            "background" => "background-color",
             "opacity" | "filter" | "backdrop-filter" | "-webkit-backdrop-filter"
             | "mix-blend-mode" | "overflow" | "border" | "border-top" | "border-right"
             | "border-bottom" | "border-left" | "border-color" | "border-radius" | "box-shadow"
@@ -3762,8 +3706,6 @@ pub fn sidebar_style(element: &Element) -> BTreeMap<String, String> {
             | "text-align" | "text-decoration" | "line-height" | "letter-spacing"
             | "display" | "gap" | "align-items" | "justify-content" | "flex-direction"
             | "flex-wrap" | "grid-template-columns" | "--desegnos-initial-display" => property,
-            // The inspector's explicit limits are independent of the browser's
-            // default max-content width of a text run.
             _ => continue,
         };
         props.insert(name.into(), value.replace("var(--desegnos-unit)", "var(--desegnos-unit,1px)"));
@@ -3816,8 +3758,6 @@ fn replace_desegnos_units(value: &str) -> String {
     out
 }
 
-/// Produce standalone "Copy CSS" declaration lines from the exact same [`declarations`] mapping
-/// that drives website export and [`sidebar_style`], resolving unit expressions to concrete `px`.
 pub(crate) fn element_css_snippet_declarations(
     element: &Element,
     resolved_rect: crate::Rect,
@@ -4048,8 +3988,6 @@ pub(super) fn color_scheme<'a>(page: &crate::model::Page, ai: Option<&'a str>) -
     }
 }
 
-/// WebKit only resolves SVG filters in the same document. Keep the generated
-/// definitions out of saved PageCode and include them in each rendered layout.
 const PINNED_TINT_PREFIX: &str = "desegnos-tint-pin-";
 
 pub(crate) fn pinned_tint_id(style: &crate::ElementStyle) -> Option<String> {
@@ -4059,10 +3997,7 @@ pub(crate) fn pinned_tint_id(style: &crate::ElementStyle) -> Option<String> {
         .then(|| format!("{PINNED_TINT_PREFIX}{}-{:016x}", pin.simple(), filter.strength.to_bits()))
 }
 
-/// A reserved, generated source filter can keep its identity while its SVG
-/// matrix follows the current project colour. Filters authored by hand are
-/// left untouched; CSS filter ordering (including blur) need not be rewritten.
-pub(super) fn refresh_document_pinned_tints(project: &Project, html: &str, materialized_palette:bool) -> Option<String> {
+pub(crate) fn refresh_document_pinned_tints(project: &Project, html: &str, materialized_palette:bool) -> Option<String> {
     let refreshed=update_document_pinned_tints(html, |pin| {
         let style = project.styles.colours.iter().find(|style| style.id == pin)?;
         Some((crate::ColorFilterKind::tint_from_hex(&style.value)?, false))
@@ -4078,17 +4013,12 @@ pub(super) fn refresh_document_pinned_tints(project: &Project, html: &str, mater
         let Ok(bits)=u64::from_str_radix(bits,16)else{continue};
         let strength=f64::from_bits(bits);
         if !(0.001..=1.).contains(&strength){continue}
-        // Same premultiplied RGB/alpha as the committed matrix: retain
-        // source*(1-tintAlpha), add tint*sourceAlpha. CSS flood colour
-        // follows the actual token cascade in both media modes without JS.
         node.set_html(format!(r#"<feFlood style="flood-color:var(--colour-{pin});flood-opacity:{strength}" result="ink"></feFlood><feComposite in="SourceGraphic" in2="ink" operator="out" result="base"></feComposite><feComposite in="ink" in2="SourceAlpha" operator="in" result="paint"></feComposite><feComposite in="base" in2="paint" operator="arithmetic" k2="1" k3="1"></feComposite>"#));
         changed=true;
     }
     if changed{Some(doc.html().to_string())}else{refreshed}
 }
 
-/// Detach this pin while preserving its currently evaluated tint, including
-/// the existing CSS filter URL, strength, blur and ordering.
 pub(crate) fn freeze_document_pinned_tints(html: &str, pin: Uuid, colour: &str) -> Option<String> {
     let tint = crate::ColorFilterKind::tint_from_hex(colour)?;
     update_document_pinned_tints(html, |candidate| (candidate == pin).then_some((tint, true)))
@@ -4258,8 +4188,6 @@ pub(super) fn authored_artwork_css(
 const EMBED_QUERY: &str = "new URLSearchParams(location.search).get('__desegnosEmbed')";
 const EMBED_FROM_SHELL: &str = "||(()=>{try{return new URLSearchParams(parent.location.search).get('__desegnosEmbed')}catch{try{return new URL(document.referrer).searchParams.get('__desegnosEmbed')}catch{return ''}}})()";
 
-/// The inspector can only retarget an iframe that already uses the scoped
-/// generated runtime, not one whose author supplied a different script.
 pub(crate) fn contains_managed_embed_guard(html: &str, page: Uuid) -> bool {
     [false, true].into_iter().any(|framed| {
         let guard = embed_guard(html, page, framed);
@@ -4267,8 +4195,6 @@ pub(crate) fn contains_managed_embed_guard(html: &str, page: Uuid) -> bool {
     })
 }
 
-/// A layout may own HTML generated by Code mode, including the existing Desegnos
-/// embed cycle guard. Update that exact generated guard, not arbitrary author JS.
 pub(super) fn inherit_saved_embed_chain(script: &str) -> Option<String> {
     if script.contains("for(const frame of document.querySelectorAll('[data-desegnos-embed-src]'))")
         && script.contains(EMBED_QUERY)
@@ -4310,8 +4236,6 @@ pub(super) struct WebPage<'a> {
     pub bind_pinned_tints: bool,
 }
 
-/// Compile explicit model slots in an authored document. Untracked or
-/// deliberately omitted model layers in existing authored pages stay omitted.
 pub(super) fn render_model_slots(
     project: &Project,
     plan: &ExportPlan,
@@ -4397,8 +4321,6 @@ pub(super) fn render_model_slots(
     if declarations.is_empty() {
         return (projected, String::new());
     }
-    // Only model-projected artwork gets the native resets. Authored CSS has
-    // precedence even with a low-specificity selector.
     let mut css = String::from("\n@layer desegnos-model {\n");
     css.push_str(&fonts.css());
     css.push_str(".desegnos-model-layer{--desegnos-unit:1px;}\n");
@@ -4417,8 +4339,6 @@ pub(super) fn render_model_slots(
     (projected, css)
 }
 
-/// Materialize `<template data-d="..." data-desegnos-model></template>` placeholders
-/// in a layout's authored `PageCode` into real editable HTML elements and readable CSS rules.
 pub fn materialize_model_slots(
     project: &Project,
     page_id: Uuid,
@@ -4487,16 +4407,11 @@ pub fn materialize_model_slots(
     )
 }
 
-/// Render known native layer IDs into authored fragments without creating
-/// placeholders. This is shared with the historical slot decoder so both
-/// paths use the same class allocation, fonts and scoped compatibility CSS.
 pub(crate) fn render_legacy_fragments(
     project: &Project, page_id: Uuid, size_id: Uuid, code: &crate::PageCode, ids: &[Uuid],
 ) -> Option<(BTreeMap<Uuid, String>, String)> {
     let page = project.page(page_id).ok()?;
     page.size(size_id)?;
-    // Build a layout-local single-size project slice so duplicate widths on sibling layouts
-    // never block editor Code Format/Clean up while website export still rejects them.
     let mut local_project = project.clone();
     if let Ok(local_page) = local_project.page_mut(page_id) {
         local_page.sizes.retain(|s| s.id == size_id);
@@ -4551,9 +4466,6 @@ pub(crate) fn render_legacy_fragments(
     }
     let mut css = code.css.clone();
     if !declarations.is_empty() {
-        // Scope the base model reset strictly to materialized `[data-desegnos-layer]`
-        // roots and their descendants so expanding an inserted layer never alters
-        // existing authored elements on the page.
         const MODEL_RESET_SELECTOR: &str =
             ":where([data-desegnos-layer],[data-desegnos-layer] [data-desegnos-id])";
         if !css.contains(MODEL_RESET_SELECTOR) {
@@ -4588,8 +4500,6 @@ pub(crate) fn render_legacy_fragments(
     Some((fragments, css))
 }
 
-/// Render a transient tool result directly into document source. The
-/// draft Elements aren't installed in PageSize, not even as model slots.
 pub(crate) fn document_insert_fragment(
     project: &Project, page: &crate::Page, code: &crate::PageCode, drafts: &[Element],
     parent_layout: &ElementLayout,
@@ -4623,6 +4533,25 @@ pub(crate) fn document_insert_fragment(
     crate::document_component::bind_components_in_fragment(project, drafts, &mut html)?;
     let mut declarations = BTreeMap::new();
     rules(&elements, parent_layout, &mut fonts, &mut declarations);
+    fn apply_svg_image_fit(
+        project: &Project,
+        elements: &[Element],
+        declarations: &mut BTreeMap<Uuid, Declarations>,
+    ) {
+        for element in elements {
+            if element.kind == ElementKind::Image
+                && element
+                    .image
+                    .and_then(|id| project.picture_mime(id))
+                    .is_some_and(|mime| mime.as_ref() == "image/svg+xml")
+                && let Some(values) = declarations.get_mut(&element.id)
+            {
+                values.set("object-fit", "contain");
+            }
+            apply_svg_image_fit(project, &element.children, declarations);
+        }
+    }
+    apply_svg_image_fit(project, &elements, &mut declarations);
     let mut css = String::new();
     const RESET: &str = ":where([data-desegnos-layer])";
     css.push_str(&format!("\n{RESET}{{--desegnos-unit:1px;"));
@@ -4693,8 +4622,6 @@ pub(crate) fn annotate_document_layers(
                         .next().is_some_and(|name|name.eq_ignore_ascii_case(tag))
                 })
             );
-            // A native media tag is already a semantic hook. Add kind
-            // metadata only for wrapped author controls, not old bare embeds.
             if !already_semantic && !isolate.private_kind {
                 let kind_key=if isolate.kind {crate::layer_index::ISOLATED_EDITOR_KIND} else {"data-d-kind"};
                 attrs.push((kind_key,Some(kind)));
@@ -4815,7 +4742,7 @@ pub(super) fn render_page_artwork(
     );
     css.push_str("[data-desegnos-id][hidden]{display:none!important;}\n");
     if plan.assets.iter().any(|asset| asset.path.ends_with(".svg")) {
-        css.push_str("img[data-desegnos-id][src$=\".svg\"]{object-fit:contain;}\n");
+        css.push_str("img[data-desegnos-id][src$=\".svg\"],img[data-d][src$=\".svg\"]{object-fit:contain;}\n");
     }
     css.push_str(&fonts.css());
     css.push_str(&format!(":root{{color-scheme:{scheme};"));
@@ -4876,11 +4803,56 @@ pub(super) fn render_page_artwork(
         }
     }
     apply_box_images(elements, plan, &mut sorted);
+    let mut imported_object_fits: Vec<(Uuid, String)> = Vec::new();
+    fn apply_imported_css(
+        elements: &[Element],
+        plan: &ExportPlan,
+        sorted: &mut BTreeMap<Uuid, Declarations>,
+        imported_object_fits: &mut Vec<(Uuid, String)>,
+    ) {
+        for element in elements {
+            if !element.meta.imported_css.is_empty()
+                && let Some(decls) = sorted.get_mut(&element.id)
+            {
+                for (prop, raw_val) in &element.meta.imported_css {
+                    let mut resolved = String::with_capacity(raw_val.len());
+                    let mut cursor = raw_val.as_str();
+                    while let Some(pos) = cursor.find("desegnos-pic://") {
+                        resolved.push_str(&cursor[..pos]);
+                        let after = &cursor[pos + "desegnos-pic://".len()..];
+                        if after.len() >= 36
+                            && let Ok(pic_id) = Uuid::parse_str(&after[..36])
+                            && let Some(asset) = plan.assets.iter().find(|a| a.picture_id == pic_id)
+                        {
+                            resolved.push_str(&escape(&asset.path));
+                            cursor = &after[36..];
+                            continue;
+                        }
+                        resolved.push_str("desegnos-pic://");
+                        cursor = after;
+                    }
+                    resolved.push_str(cursor);
+                    if element.kind == ElementKind::Image && prop == "object-fit" {
+                        imported_object_fits.push((element.id, resolved.clone()));
+                    }
+                    decls.set(prop, resolved);
+                }
+            }
+            apply_imported_css(&element.children, plan, sorted, imported_object_fits);
+        }
+    }
+    apply_imported_css(elements, plan, &mut sorted, &mut imported_object_fits);
     for (id, declarations) in sorted {
         let block = declarations.block();
         if !block.is_empty() {
             css.push_str(&format!(".{}{{{block}}}\n", class_for(id, &class_names)));
         }
+    }
+    for (id, fit) in imported_object_fits {
+        css.push_str(&format!(
+            "img.{}[data-desegnos-id]{{object-fit:{fit};}}\n",
+            class_for(id, &class_names)
+        ));
     }
     let behaviour_script = if !behaviours {
         ""
@@ -5404,9 +5376,6 @@ pub(super) fn apply_authored_semantics(html: String, elements: &[Element]) -> St
     doc.html().to_string()
 }
 
-/// Re-render linked component instances (including master fill/style edits,
-/// added/removed children, and per-instance/slot overrides) inside code-backed
-/// layouts so live CEF CanvasDocument and exports never go stale after Code → Format.
 pub(super) fn sync_linked_instances_in_code(
     project: &Project,
     plan: &ExportPlan,
@@ -5667,10 +5636,6 @@ fn attach_slot_ids(html: &str, slot_map: &BTreeMap<Uuid, Uuid>) -> String {
     doc.select("body").inner_html().to_string()
 }
 
-/// Preserve authored IDs, custom data/aria/role/title/name/event attributes, and
-/// extra non-generated CSS classes from the previous materialized linked-instance
-/// markup so existing JS click handlers and custom hooks keep working even after
-/// master children are reordered.
 fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
     struct OldNodeAttrs {
         id: Uuid,
@@ -5753,7 +5718,6 @@ fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
     let new_nodes: Vec<_> = new_doc.select("[data-d],[data-desegnos-id]").nodes().to_vec();
     let mut matched: Vec<Option<usize>> = vec![None; new_nodes.len()];
 
-    // Pass 1: exact stable master child `data-slot` match (reorder-proof).
     for (ni, node) in new_nodes.iter().enumerate() {
         let Some(new_slot) = node
             .attr("data-slot")
@@ -5775,8 +5739,6 @@ fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
         a == b || matches!((a, b), ("button", "a") | ("a", "button"))
     };
 
-    // Pass 2: exact `href` match (e.g. `<a href="#pricing">` stays on `<a href="#pricing">`
-    // even across a markerless swap of two buttons).
     for (ni, node) in new_nodes.iter().enumerate() {
         if matched[ni].is_some() {
             continue;
@@ -5800,7 +5762,6 @@ fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
         }
     }
 
-    // Pass 3: exact `data-d` / `data-desegnos-id` match with EXACT same tag and no text swap.
     for (ni, node) in new_nodes.iter().enumerate() {
         if matched[ni].is_some() {
             continue;
@@ -5832,8 +5793,6 @@ fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
         }
     }
 
-    // Pass 4: exact `data-d` / `data-desegnos-id` match with compatible tag (button <-> a)
-    // for adding/removing a URL before any reorder.
     for (ni, node) in new_nodes.iter().enumerate() {
         if matched[ni].is_some() {
             continue;
@@ -5865,8 +5824,6 @@ fn restore_authored_attrs(old_html: &str, new_html: &str) -> String {
         }
     }
 
-    // Pass 5: fallback for pre-data-slot materialized HTML after a reorder or button-to-link edit:
-    // match remaining old nodes to unmatched new nodes by exact tag first, then compatible tag.
     for (ni, node) in new_nodes.iter().enumerate() {
         if matched[ni].is_some() {
             continue;
@@ -5933,7 +5890,7 @@ mod tests {
     use crate::export::*;
     use crate::{
         element_edit::empty_element, elements::ElementStroke,
-        elements::InputType, model::Appearance, model::BoundaryKind, model::PageSize,
+        elements::InputType, model::Appearance, model::BoundaryKind,
         model::PointerKind, model::Rect, model::Viewport,
     };
     use crate::{model::ExportRecord, model::Pointer, model::PointerSource, model::PointerTarget};
@@ -6234,6 +6191,55 @@ mod tests {
             assert_eq!(css.matches(reset).count(), 1, "{reset}");
         }
         lightningcss::stylesheet::StyleSheet::parse(&css, Default::default()).unwrap();
+    }
+
+    #[test]
+    fn des356_document_insert_svg_uses_contain_while_png_keeps_cover() {
+        let mut project = Project::new(
+            "Logo fit".into(),
+            crate::model::Viewport { width: 1200, height: 800 },
+            crate::model::Appearance::Light,
+        )
+        .unwrap();
+        let code = crate::PageCode::default();
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 360 60"><rect width="360" height="60" fill="#111"/></svg>"##;
+        let svg_pic = crate::project_assets::PictureData::from_bytes("image/svg+xml", svg_bytes.to_vec()).unwrap();
+        let svg_id = svg_pic.content_id();
+        project.pictures.insert(svg_id, svg_pic);
+
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let png_pic = crate::project_assets::PictureData::from_bytes("image/png", png_bytes).unwrap();
+        let png_id = png_pic.content_id();
+        project.pictures.insert(png_id, png_pic);
+
+        let mut svg_el = element(ElementKind::Image);
+        svg_el.image = Some(svg_id);
+        let mut png_el = element(ElementKind::Image);
+        png_el.image = Some(png_id);
+
+        let (_svg_html, svg_css) = document_insert_fragment(
+            &project,
+            &project.pages[0],
+            &code,
+            &[svg_el],
+            &ElementLayout::Free,
+        )
+        .unwrap();
+        assert!(svg_css.contains("object-fit:contain;"), "expected object-fit:contain in {svg_css}");
+        assert!(!svg_css.contains("object-fit:cover;"), "unexpected object-fit:cover in {svg_css}");
+
+        let (_png_html, png_css) = document_insert_fragment(
+            &project,
+            &project.pages[0],
+            &code,
+            &[png_el],
+            &ElementLayout::Free,
+        )
+        .unwrap();
+        assert!(png_css.contains("object-fit:cover;"), "expected object-fit:cover in {png_css}");
     }
 
     fn rule_of(css: &str, project: &Project, id: Uuid) -> String {
@@ -7199,7 +7205,6 @@ mod tests {
         let btn_id = btn.id;
         project.pages[0].sizes[0].legacy_elements_mut().push(btn.clone());
 
-        // Case 1: Custom authored CSS without any reset or --desegnos-unit.
         let custom_code = crate::PageCode {
             html: format!(
                 "<!doctype html><html><body><div class=\"desegnos-viewport\"><main class=\"desegnos-page\"><template data-d=\"{btn_id}\" data-desegnos-model></template></main></div></body></html>"
@@ -7231,7 +7236,6 @@ mod tests {
         );
         assert!(mat.css.contains(".insert-cta {"), "{}", mat.css);
 
-        // Case 2: Self-heal an existing page that had the high-specificity reset.
         let broken_code = crate::PageCode {
             html: mat.html.clone(),
             css: ".desegnos-page [data-desegnos-id],\n[class^=\"d-\"] {\n  background: transparent;\n}\n.insert-cta {\n  background: #2563eb;\n}\n".into(),
@@ -7247,9 +7251,6 @@ mod tests {
             healed.css
         );
 
-        // Case 3: render_model_slots (before Format/Clean up) must also wrap its
-        // reset selector in :where(...) so nested inserted children (e.g. Navbar CTA
-        // and Nav Links) are not overridden by (0, 2, 0) specificity.
         let plan = crate::export::plan_export(&project, &[page_id], Uuid::new_v4()).unwrap();
         let page = project.page(page_id).unwrap();
         let layout = page.size(size_id).unwrap();
@@ -7310,23 +7311,19 @@ mod tests {
         };
 
         let (out, count) = humanize_class_names(&code, &[hero, cta, unused]);
-        // Only hero and cta appeared in class/selector/JS literal positions; unused must not be counted.
         assert_eq!(count, 2);
-        // HTML class attribute tokens are renamed, while visible text, filenames, and Unicode-prefixed text are preserved.
         assert!(out.html.contains(&format!("<p>{old_hero}</p>")), "{}", out.html);
         assert!(out.html.contains("class=\"hero-card existing-cls\""), "{}", out.html);
         assert!(out.html.contains(&format!("src=\"assets/{old_hero}.png\"")), "{}", out.html);
         assert!(out.html.contains(&format!("alt=\"{old_cta}\"")), "{}", out.html);
         assert!(out.html.contains(&format!("é{old_cta}🦀")), "{}", out.html);
         assert!(out.html.contains(&format!(" é{old_cta}\"")), "{}", out.html);
-        // Substring / identifier-boundary collisions must remain untouched.
         assert!(out.html.contains(&format!("foo-{old_hero}")));
         assert!(out.html.contains(&format!("{old_hero}-bar")));
         assert!(out.html.contains(&format!("_{old_hero}")));
         assert!(out.html.contains(&format!("{old_hero}_x")));
         assert!(out.html.contains(&format!("x{old_hero}")));
         assert!(out.html.contains(&upper_hero));
-        // CSS & JS exact replacements and filename/collision preservation.
         assert!(
             out.css.contains(&format!(
                 ".hero-card, .hero-card:hover {{ color: #fff; background: url({old_hero}.png); }}"
@@ -7343,7 +7340,6 @@ mod tests {
             )
         );
 
-        // Empty and no-match inputs return unchanged with count 0.
         let empty = crate::PageCode::default();
         let (empty_out, empty_count) = humanize_class_names(&empty, &[]);
         assert_eq!(empty_count, 0);
@@ -7396,8 +7392,6 @@ mod tests {
         let id = btn.id;
         let old = class(id);
 
-        // Case 1: Authored `[data-d="..."]:hover` with `!important` (not preceded by
-        // `/* desegnos-properties */`) must NOT be folded or stripped.
         let authored_hover = crate::PageCode {
             html: format!("<button class=\"{old}\" data-d=\"{id}\">Go</button>"),
             css: format!(
@@ -7414,9 +7408,6 @@ mod tests {
             out1.css
         );
 
-        // Case 2: Generated `/* desegnos-properties */` with `color: purple !important`
-        // when authored `.action:hover { color: green; }` exists must NOT strip `!important`
-        // (which would let `:hover` override `color`).
         let conflicting_props = crate::PageCode {
             html: format!("<button class=\"{old}\" data-d=\"{id}\">Go</button>"),
             css: format!(
@@ -7494,7 +7485,6 @@ mod tests {
         let id = el.id;
         let old = class(id);
 
-        // Competing #id rule
         let id_conflict = crate::PageCode {
             html: format!("<div id=\"box\" class=\"{old}\" data-d=\"{id}\">Hi</div>"),
             css: format!(
@@ -7512,7 +7502,6 @@ mod tests {
             out_id.css
         );
 
-        // Competing @media rule
         let media_conflict = crate::PageCode {
             html: format!("<div class=\"{old}\" data-d=\"{id}\">Hi</div>"),
             css: format!(
@@ -7530,7 +7519,6 @@ mod tests {
             out_media.css
         );
 
-        // Competing inline style="..."
         let inline_conflict = crate::PageCode {
             html: format!("<div class=\"{old}\" style=\"color: blue\" data-d=\"{id}\">Hi</div>"),
             css: format!(
@@ -7633,7 +7621,6 @@ mod tests {
         assert!(materialized.css.contains(".about {"));
         assert!(materialized.css.contains("left:"));
 
-        // Running again is a no-op.
         let (again, count2) = materialize_model_slots(&project, page_id, size_id, &materialized);
         assert_eq!(count2, 0);
         assert_eq!(again, materialized);
@@ -7981,8 +7968,6 @@ mod tests {
             "{html}"
         );
 
-        // Give the same layout ordinary authored HTML with an unrelated author tag
-        // and verify all five SEO settings still export while preserving the author tag.
         let size_id = project.pages[0].base_size_id();
         project = project
             .apply(
@@ -8054,8 +8039,6 @@ mod tests {
             "{authored_html}"
         );
 
-        // Multi-layout responsive export: public entry `index.html` (the framed shell)
-        // must also emit lang, title, favicon, description, OG/Twitter tags, and custom head.
         project = project
             .apply(
                 project.revision,
@@ -8165,7 +8148,6 @@ mod tests {
         .into());
         project.validate().unwrap();
 
-        // Also exercise UpdateElementSemantics command on the heading.
         let heading_id = project.pages[0].sizes[0].elements()[1].id;
         project = project
             .apply(
@@ -8312,7 +8294,6 @@ mod tests {
         let code = crate::PageCode { html, css, js };
         let (out, renamed) = humanize_class_names(&code, &[el_direct, el_indirect]);
         assert_eq!(renamed, 1);
-        // Direct selector/classList reference renames cleanly.
         assert!(out.html.contains(r#"class="action""#), "{}", out.html);
         assert!(out.css.contains(".action { color: red; }"), "{}", out.css);
         assert!(
@@ -8321,7 +8302,6 @@ mod tests {
             out.js
         );
         assert!(out.js.contains("btn.classList.add('action')"), "{}", out.js);
-        // Indirect selector variable + page copy keep the generated class in sync everywhere.
         assert!(
             out.html.contains(&format!(r#"class="{indirect_old}""#)),
             "{}",
@@ -8393,7 +8373,6 @@ mod tests {
         .unwrap();
         let page_id = project.pages[0].id;
         let first_size = project.pages[0].sizes[0].id;
-        // Make a second layout on the same page with the exact same width (1440px).
         let mut second = project.pages[0].sizes[0].clone();
         second.id = Uuid::new_v4();
         second.label = "Desktop Alt".into();
@@ -8436,19 +8415,16 @@ mod tests {
         project.pages[0].sizes.as_mut()[0].replace_file_code(Some((code_a.clone()).into()));
         project.pages[0].sizes.as_mut()[1].replace_file_code(Some((code_b.clone()).into()));
 
-        // Formatting layout A expands only layout A's slot even though layout B shares width 1440px.
         let (materialized_a, count) =
             materialize_model_slots(&project, page_id, first_size, &code_a);
         assert_eq!(count, 1);
         assert!(!materialized_a.html.contains("data-desegnos-model"));
         assert!(materialized_a.html.contains("Layout A"));
         assert!(materialized_a.css.contains(".hero-title {"));
-        // Layout B remains completely untouched.
         assert_eq!(
             project.pages[0].size(second_size).unwrap().code().unwrap(),
             &code_b
         );
-        // Website export must still reject duplicate widths on the page.
         assert!(direct_export_bundle(&project, &[]).is_err());
     }
 
@@ -8482,7 +8458,6 @@ mod tests {
         let css = ".rectangle-1 {\n  position: absolute;\n  left: calc(828 * var(--desegnos-unit));\n  top: calc(352 * var(--desegnos-unit));\n  width: calc(308 * var(--desegnos-unit));\n  height: calc(379 * var(--desegnos-unit));\n}\n.text-1 {\n  position: absolute;\n  left: calc(828 * var(--desegnos-unit));\n  top: calc(352 * var(--desegnos-unit));\n  width: calc(308 * var(--desegnos-unit));\n  height: calc(379 * var(--desegnos-unit));\n}\n".to_string();
         project.pages[0].sizes.as_mut()[0].replace_file_code(Some(crate::PageCode { html, css, js: String::new() }.into()));
 
-        // Move Text 1 into Rectangle 1 at parent-relative (0, 0).
         project.move_elements(vec![crate::ElementMove {
             id: text_id,
             to_page_id: page_id,
@@ -8495,7 +8470,6 @@ mod tests {
         let code = project.pages[0].sizes[0].code().unwrap();
         assert!(code.css.contains(".text-1 {\n  position: absolute;\n  left: calc(0 * var(--desegnos-unit));\n  top: calc(0 * var(--desegnos-unit));"), "CSS after reparent:\n{}", code.css);
 
-        // Move Text 1 back out to root at (828, 352).
         project.move_elements(vec![crate::ElementMove {
             id: text_id,
             to_page_id: page_id,
@@ -8556,7 +8530,6 @@ mod tests {
         let css = ".card {\n  position: absolute;\n  left: calc(310 * var(--desegnos-unit));\n  top: calc(220 * var(--desegnos-unit));\n  width: calc(300 * var(--desegnos-unit));\n  height: calc(240 * var(--desegnos-unit));\n}\n#custom-label {\n  position: absolute;\n  left: 362px;\n  top: 278px;\n}\n".to_string();
         project.pages[0].sizes.as_mut()[0].replace_file_code(Some(crate::PageCode { html, css, js: String::new() }.into()));
 
-        // Reparent #custom-label into .card at parent-relative (52, 58).
         project.move_elements(vec![crate::ElementMove {
             id: text_id,
             to_page_id: page_id,
@@ -8568,7 +8541,6 @@ mod tests {
         let code = project.pages[0].sizes[0].code().unwrap();
         assert!(code.css.contains("#custom-label {\n  position: absolute;\n  left: 52px;\n  top: 58px;\n}"), "CSS:\n{}", code.css);
 
-        // Reparent back out to root at (362, 278).
         project.move_elements(vec![crate::ElementMove {
             id: text_id,
             to_page_id: page_id,
@@ -8580,7 +8552,6 @@ mod tests {
         let code = project.pages[0].sizes[0].code().unwrap();
         assert!(code.css.contains("#custom-label {\n  position: absolute;\n  left: 362px;\n  top: 278px;\n}"), "CSS:\n{}", code.css);
 
-        // If positioned only by a shared class, reparenting must decline instead of jumping.
         let shared_html = format!(
             "<!doctype html><html><body><main>\n<div class=\"card\" data-desegnos-layer data-d=\"{rect_id}\"></div>\n<div class=\"shared-pos\" data-desegnos-layer data-d=\"{text_id}\">Hello</div>\n<div class=\"shared-pos\">Other</div>\n</main></body></html>"
         );
@@ -8622,7 +8593,6 @@ mod tests {
         let page_id = session.project().pages[0].id;
         let desktop_id = session.project().pages[0].sizes[0].id;
 
-        // 1. Closed irregular blob (mix of corner + cubic Bézier curve)
         let blob_nodes = vec![
             PathNode::corner(40.0, 40.0),
             PathNode {
@@ -8638,7 +8608,6 @@ mod tests {
         blob.style.fill = Some("#2563eb".into());
         let blob_id = blob.id;
 
-        // 2. Open squiggle
         let squiggle_nodes = vec![
             PathNode::corner(280.0, 60.0),
             PathNode {
@@ -8653,7 +8622,6 @@ mod tests {
         let squiggle = empty_element(ElementKind::Path { path: sq_path }, sq_rect);
         let squiggle_id = squiggle.id;
 
-        // 3. Linked button with custom closed clip shape
         let mut btn = empty_element(
             ElementKind::Button,
             Rect { x: 40.0, y: 240.0, width: 180.0, height: 56.0 },
@@ -8676,10 +8644,8 @@ mod tests {
             )
             .unwrap();
 
-        // Sibling layout remains untouched.
         assert!(session.project().pages[0].size(sibling_id).unwrap().elements().is_empty());
 
-        // Apply custom clip shape to the linked button in one undoable command.
         let clip_nodes = vec![
             PathNode::corner(40.0, 240.0),
             PathNode::corner(220.0, 250.0),
@@ -8709,8 +8675,6 @@ mod tests {
             )
             .unwrap();
 
-        // Verify exported website contains crisp SVG vector paths + scalable objectBoundingBox clipPath
-        // while preserving the linked button's `<a href="https://example.com">`.
         let exported = direct_export_bundle(session.project(), &[]).unwrap();
         let desktop_html_key = format!("index.desegnos-layout-{}.html", desktop_id.simple());
         let desktop_css_key = format!("index.desegnos-layout-{}.css", desktop_id.simple());
@@ -8722,12 +8686,10 @@ mod tests {
         assert!(index_html.contains("href=\"https://example.com\""), "HTML:\n{index_html}");
         assert!(index_css.contains(&format!("clip-path:url(#d-clip-{btn_id});")), "CSS:\n{index_css}");
 
-        // Verify native SVG canvas render also succeeds for both paths and clipped button.
         let canvas_svg = crate::render::boundary_svg(session.project(), &session.project().pages[0], desktop_id).unwrap();
         assert!(canvas_svg.contains("<clipPath"), "Canvas SVG:\n{canvas_svg}");
         assert!(canvas_svg.contains("<path d="), "Canvas SVG:\n{canvas_svg}");
 
-        // Edit a point on the closed blob in one Undo step.
         let mut edited_nodes = blob_nodes.clone();
         edited_nodes[0] = PathNode::corner(10.0, 20.0);
         let (edited_rect, edited_path) = VectorPath::from_world_nodes(&edited_nodes, true).unwrap();
@@ -8748,7 +8710,6 @@ mod tests {
             .unwrap();
         assert_eq!(session.project().element(blob_id).unwrap().1.rect.x, 10.0);
 
-        // One Undo restores the blob's previous point; a second Undo unclips the button.
         session.undo().unwrap();
         assert_eq!(session.project().element(blob_id).unwrap().1.rect.x, blob_rect.x);
         session.undo().unwrap();
@@ -8801,7 +8762,6 @@ mod tests {
             )
             .unwrap();
 
-        // Open the path without touching style (preserving custom fill & stroke-free state).
         vp.closed = false;
         session
             .execute(
@@ -8818,7 +8778,6 @@ mod tests {
             )
             .unwrap();
 
-        // Canvas SVG and exported HTML must render stroke-only (fill="none", 2px fallback stroke).
         let open_svg =
             crate::render::boundary_svg(session.project(), &session.project().pages[0], desktop_id)
                 .unwrap();
@@ -8844,7 +8803,6 @@ mod tests {
             "Open exported HTML should have fill=\"none\" and 2px fallback stroke:\n{open_html}"
         );
 
-        // Reclosing restores the preserved #f1269b fill with no synthesized stroke.
         vp.closed = true;
         session
             .execute(
@@ -8892,7 +8850,6 @@ mod tests {
         let page_id = session.project().pages[0].id;
         let desktop_id = session.project().pages[0].sizes[0].id;
 
-        // Hand-drawn 4-corner rectangle (200x100) with radius=20, drop shadow, and link URL.
         let (rect, vp) = crate::elements::VectorPath::from_world_nodes(
             &[
                 crate::elements::PathNode::corner(100.0, 100.0),
@@ -8940,7 +8897,6 @@ mod tests {
             )
             .unwrap();
 
-        // Canvas SVG should contain cubic Bézier fillet commands (`C`), drop shadow blur, and clipped inner shadow.
         let canvas_svg =
             crate::render::boundary_svg(session.project(), &session.project().pages[0], desktop_id)
                 .unwrap();
@@ -8951,7 +8907,6 @@ mod tests {
             "Canvas SVG should render rounded corners, drop shadow, and clipped inner shadow:\n{canvas_svg}"
         );
 
-        // Exported HTML/CSS should emit rounded SVG path (`C`), `drop-shadow(...)`, and `<a ... href="https://example.com">`.
         let bundle = direct_export_bundle(session.project(), &[]).unwrap();
         let desktop_html_key = format!("index.desegnos-layout-{}.html", desktop_id.simple());
         let html = String::from_utf8(
@@ -9005,26 +8960,20 @@ mod tests {
             el.style.fill = Some(fill.to_owned());
             el
         };
-        // Paired 0.8px gutter: green [410..430] & [430..450] touch at x=430;
-        // magenta [450.8..470.8] & [470.8..490.8] touch at x=470.8.
         let g1 = make_rect_path(410.0, 420.0, 20.0, 120.0, "#17c781");
         let g2 = make_rect_path(430.0, 420.0, 20.0, 120.0, "#17c781");
         let m1 = make_rect_path(450.8, 420.0, 20.0, 120.0, "#f739b7");
         let m2 = make_rect_path(470.8, 420.0, 20.0, 120.0, "#f739b7");
-        // Partial edge contact: tall [100..120, y=0..120] touches short [120..140, y=0..60] only on top half.
         let tall = make_rect_path(100.0, 0.0, 20.0, 120.0, "#17c781");
         let short = make_rect_path(120.0, 0.0, 20.0, 60.0, "#f739b7");
 
         let segs = super::collect_touching_seam_segments(&[g1.clone(), g2.clone(), m1.clone(), m2.clone(), tall.clone(), short.clone()]);
-        // Inner green (g2) must ONLY have a seam on its left edge (x=0), never its right edge (x=1000) facing the 0.8px gutter.
         let g2_segs = segs.get(&g2.id).expect("g2 touches g1");
         assert_eq!(g2_segs.len(), 1);
         assert!((g2_segs[0].0.0 - 0.0).abs() < 1e-3 && (g2_segs[0].1.0 - 0.0).abs() < 1e-3);
-        // Inner magenta (m1) must ONLY have a seam on its right edge (x=1000), never its left edge (x=0) facing the 0.8px gutter.
         let m1_segs = segs.get(&m1.id).expect("m1 touches m2");
         assert_eq!(m1_segs.len(), 1);
         assert!((m1_segs[0].0.0 - 1000.0).abs() < 1e-3 && (m1_segs[0].1.0 - 1000.0).abs() < 1e-3);
-        // Partial contact on tall: seam runs ONLY y=0..500 in viewBox coords, never 500..1000.
         let tall_segs = segs.get(&tall.id).expect("tall touches short");
         assert_eq!(tall_segs.len(), 1);
         assert!((tall_segs[0].0.0 - 1000.0).abs() < 1e-3 && (tall_segs[0].1.0 - 1000.0).abs() < 1e-3);

@@ -41,8 +41,6 @@ export async function verifyStrokeGeometry({folder,path,input,shot,key,window,pi
  const redo=async(st)=>{await deselect();await key('z',['Control','Shift']);await delay(350);assert.deepEqual(await save(),st)};
  if(cssOwned){
   await selectLayer('Open curve');
-  // Both values are accurately visible but non-interactive when authored CSS
-  // owns the actual SVG path, not the wrapper.
   const verifyLocked=async(label,value)=>{
    const row=await find(label);const name='owned-'+label;const visible=await panel(name);
    const nearby=visible.filter(w=>Math.abs(w.top-row.top)<40);
@@ -62,14 +60,11 @@ im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int,sys.argv[3:7])));Imag
   assert.ok(source(marker).c.includes('stroke:var(--project-stroke);stroke-width:16px'));
   await choose('Start','Circle');let both=await save();assert.match(source(both).h,/data-d-stroke-start="circle"/);await undo(marker);await redo(both);
   await writeFile(join(folder,'stylesheet-source.json'),JSON.stringify(source(both)));
-  // Actual CSS-only marker ink must remain near the nominal strokeWidth
-  // geometry, not expand when generic authored path CSS matches a glyph.
   await deselect();await shot('owned-marker-paint');
   const [ink]=await pixelBounds([[237,67,103]],{...canvas,tolerance:4});
   assert.ok(ink,'CSS-only marker artwork visible');
   const a=world(145,355),b=world(481,462);
   assert.ok(Math.abs(ink.x-a.x)<=5&&Math.abs(ink.y-a.y)<=5&&Math.abs(ink.x+ink.width-b.x)<=6&&Math.abs(ink.y+ink.height-b.y)<=6,'nominal marker paint bounds: '+JSON.stringify(ink));
-  // Layered CSS owns only stroke colour. Width remains independently editable.
   await selectLayer('Closed vector');await verifyLocked('Stroke','#13bf85');await numeric('Stroke width',20);let widened=await save();
   assert.notDeepEqual(widened,both);assert.match(source(widened).h,/stroke-width="20"/);assert.equal(source(widened).c,source(both).c);
   await undo(both);await redo(widened);await writeFile(join(folder,'mixed-owned-source.json'),JSON.stringify(source(widened)));
@@ -91,7 +86,6 @@ im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int,sys.argv[3:7])));Imag
   assert.deepEqual(defs(width24),defs(angled),'paint-only width preserves measured marker transforms');
   await undo(angled);await redo(width24);
   await writeFile(join(folder,'width24-source.json'),JSON.stringify(source(width24)));await selectLayer('Straight line');
-  // Layout width moves the line's midpoint; update selection to the moved artwork.
   await numeric('Width',510);let resized=await save();assert.notDeepEqual(resized,width24);assert.ok(/width:\s*510px/.test(source(resized).c)||/width:\s*510px/.test(source(resized).h));
   assert.notDeepEqual(defs(resized),defs(width24),'resize recomputes marker transforms');await writeFile(join(folder,'resized-source.json'),JSON.stringify(source(resized)));
   await selectLayer('Straight line');let point=world(815,436);await input({action:'click',point,button:3});await delay(350);await shot('stroke-copy-menu');
@@ -100,7 +94,6 @@ im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int,sys.argv[3:7])));Imag
   await writeFile(join(folder,'selection.svg'),standalone);await deselect();await shot('stroke-final');console.log('DES287 actual V5 regression workflow complete');return;
  }
  if(process.env.GPUI_EDITOR_STROKE_PHASE!=='vector'){
- // Actual CSS box border and SVG closed outline share the alignment geometry.
  await select(300,170);await choose('Align','Outside');let boxOutside=await save();assert.match(source(boxOutside).h,/data-d-stroke-box-align="outside"/);let p=await pixels('box-outside',[[175,170],[185,170],[192,170],[300,170]]);
  console.log('box outside',p);assert.ok(near(p[0],[237,51,68])&&near(p[1],[55,181,69])&&near(p[2],[55,181,69]));
  await select(300,170);await choose('Align','Center');let boxCenter=await save();assert.match(source(boxCenter).h,/data-d-stroke-box-align="center"/);await undo(boxOutside);await redo(boxCenter);await select(300,170);await choose('Align','Inside');let boxInside=await save();assert.ok(!source(boxInside).h.includes('data-d-stroke-box-align'));
@@ -120,7 +113,6 @@ im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int,sys.argv[3:7])));Imag
  await select(650,390);await numeric('Width',360);let resized=await save();assert.notDeepEqual(resized,wide,'actual non-square line resize persists');assert.ok(/width:\s*360px/.test(source(resized).c)||/width:\s*360px/.test(source(resized).h),'width persists on target');
  assert.match(source(resized).h,/data-d-stroke-end="diamond"/);
  await writeFile(join(folder,'stroke-source.json'),JSON.stringify(source(resized)));
- // Actual selection SVG command, using the editor's context menu and clipboard.
  await select(650,390);let point=world(650,390);await input({action:'click',point,button:3});await delay(350);await shot('stroke-copy-menu');
  const menu=await words(join(folder,'stroke-copy-menu.png'),{left:window.x,top:window.y,right:window.x+window.width,bottom:window.y+window.height});const copy=phrase(menu,'Copy as SVG');assert.ok(copy,'selection Copy as SVG menu');await at(copy);await delay(1200);
  const standalone=await clipboardText();assert.ok(standalone.includes('<marker')&&standalone.includes('context-stroke')&&!standalone.includes('data:image/png'),'real editable SVG, not raster');

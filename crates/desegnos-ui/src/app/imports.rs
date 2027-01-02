@@ -14,6 +14,15 @@ impl AppView {
             )
         })
     }
+
+    pub(super) fn identity_analysis_active(&self) -> bool {
+        self.cache.get("identity-analysis").is_some_and(|v| {
+            matches!(
+                v["status"].as_str(),
+                Some("reading" | "analyzing" | "sending" | "generating")
+            )
+        })
+    }
 }
 
 impl AppView {
@@ -34,7 +43,13 @@ impl AppView {
             })
             .detach();
         }
-        let reading = self.reading_website();
+        let reading = self.reading_website()
+            || self.command_in_flight("prepare_website_import_url")
+            || self.command_in_flight("pick_website_import_source");
+        let capturing = self.import_worker.is_some()
+            || self.import_html.is_some()
+            || self.cache.contains_key("import-token");
+        let url_empty = self.fields.value("import-url", cx).trim().is_empty();
         content = content
             .child(self.fields.surface_input(
                 "import-url",
@@ -44,11 +59,16 @@ impl AppView {
                 window,
                 cx,
             ))
-            .child(self.button(
+            .child(self.panel_button(
                 "read-website",
                 if reading { "Reading…" } else { "Read" },
+                false,
+                reading || capturing || url_empty,
                 |s, _, cx| {
                     let url = s.fields.value("import-url", cx);
+                    if url.trim().is_empty() {
+                        return;
+                    }
                     s.invoke(
                         "prepare_website_import_url",
                         json!({"url":url,"extractor":EXTRACTOR}),
@@ -62,9 +82,11 @@ impl AppView {
             ("zip", "Choose ZIP…"),
             ("file", "Choose HTML files…"),
         ] {
-            content = content.child(self.button(
+            content = content.child(self.panel_button(
                 &format!("import-{kind}"),
                 label,
+                false,
+                reading || capturing,
                 move |s, _, cx| {
                     s.invoke(
                         "pick_website_import_source",
@@ -88,8 +110,17 @@ impl AppView {
                 .font_weight(FontWeight::BOLD)
                 .child(source["name"].as_str().unwrap_or("Source").to_owned()),
         );
+        let pages_list = source["pages"].as_array().cloned().unwrap_or_default();
+        if pages_list.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
+                    .child("No importable pages were found in this source."),
+            );
+        }
         let mut chosen = 0;
-        for page in source["pages"].as_array().cloned().unwrap_or_default() {
+        for page in pages_list {
             let route = page["route"].as_str().unwrap_or_default().to_owned();
             let key = format!("import-page-{route}");
             let enabled = self.cache.get(&key) != Some(&json!(false));
@@ -109,18 +140,27 @@ impl AppView {
                 })),
             );
         }
-        content = content
-            .child(self.button(
-                "render-import",
-                &if chosen == 1 {
-                    "Import page".to_owned()
-                } else {
-                    format!("Import {chosen} pages")
-                },
-                |s, _, cx| s.start_website_capture(cx),
-                cx,
-            ))
-            .child(self.button(
+        let capturing = self.import_worker.is_some()
+            || self.import_html.is_some()
+            || self.cache.contains_key("import-token");
+        let import_label = if capturing {
+            "Importing…".to_owned()
+        } else if chosen == 1 {
+            "Import page".to_owned()
+        } else if chosen > 1 {
+            format!("Import {chosen} pages")
+        } else {
+            "Import pages".to_owned()
+        };
+        let import_btn = crate::ui::primary_button("render-import", import_label, cx);
+        let import_btn = if chosen == 0 || capturing {
+            crate::ui::disabled(import_btn)
+        } else {
+            import_btn.on_click(cx.listener(|s, _, _, cx| s.start_website_capture(cx)))
+        };
+        content = content.child(import_btn);
+        if capturing {
+            content = content.child(self.button(
                 "cancel-import",
                 "Stop import",
                 |s, _, cx| {
@@ -132,6 +172,7 @@ impl AppView {
                 },
                 cx,
             ));
+        }
         if let Some(message) = self.cache.get("import-progress").and_then(Value::as_str) {
             content = content.child(
                 div()
@@ -170,10 +211,21 @@ impl AppView {
                     })),
                 );
             }
+            let checking_identity = self.command_in_flight("prepare_identity_selection");
+            let analyzing_identity =
+                self.command_in_flight("analyze_identity") || self.identity_analysis_active();
+            let canceling_identity = self.command_in_flight("cancel_identity_analysis");
+            let importing_identity = self.command_in_flight("import_context");
+            let identity_busy = checking_identity
+                || analyzing_identity
+                || canceling_identity
+                || importing_identity;
             let id = source_id.clone();
-            content = content.child(self.button(
+            content = content.child(self.panel_button(
                 "identity-pick",
-                "Check selection",
+                if checking_identity { "Checking…" } else { "Check selection" },
+                false,
+                identity_busy,
                 move |s, _, cx| {
                     let files = s
                         .cache
@@ -205,9 +257,15 @@ impl AppView {
                 content = content.child(message.to_owned());
             }
             if selection["fits"] == true {
-                content = content.child(self.button(
+                content = content.child(self.panel_button(
                     "analyze-brand",
-                    "Analyze selected files with AI",
+                    if analyzing_identity {
+                        "Analyzing…"
+                    } else {
+                        "Analyze selected files with AI"
+                    },
+                    false,
+                    identity_busy,
                     move |s, _, cx| {
                         let files = s
                             .cache
@@ -265,10 +323,17 @@ impl AppView {
                     );
                 }
                 content = self.identity_review(content, &analysis, cx);
-            } else {
-                content = content.child(self.button(
+            } else if self.identity_analysis_active() {
+                let canceling_identity = self.command_in_flight("cancel_identity_analysis");
+                content = content.child(self.panel_button(
                     "cancel-analysis",
-                    "Stop analysis",
+                    if canceling_identity {
+                        "Stopping…"
+                    } else {
+                        "Stop analysis"
+                    },
+                    false,
+                    canceling_identity,
                     |s, _, cx| {
                         let id = s
                             .cache
@@ -315,6 +380,10 @@ impl AppView {
         self.cache.insert("import-token".into(), json!(token));
         self.cache
             .insert("import-project".into(), json!(self.session.project().id));
+        self.cache.insert(
+            "import-session".into(),
+            self.workspace["history"]["sessionId"].clone(),
+        );
         let Some(site_base) = source["extractorUrl"].as_str().and_then(|raw| {
             preview_cef::loopback_origin(raw)?;
             let without_query = raw.split(['?', '#']).next()?;
@@ -451,9 +520,13 @@ impl AppView {
             self.import_worker = None;
             self.cache.remove("import-token");
             self.clear_import_progress();
-            if self.cache.get("import-project") != Some(&json!(self.session.project().id)) {
+            if self.cache.get("import-project") != Some(&json!(self.session.project().id))
+                || self.cache.get("import-session")
+                    != Some(&self.workspace["history"]["sessionId"])
+            {
+                self.invoke("cancel_website_import", json!({}), cx);
                 self.error = Some(
-                    "The active project changed. Import those pages again in the intended project."
+                    "The active project or alternative changed. Import those pages again in the intended project."
                         .into(),
                 );
                 cx.notify();

@@ -1,4 +1,3 @@
-//! The v14 shared element tree is only a source for materializing independent layouts.
 
 use crate::{
     Element, Error, PageCode, PageSize, Project, Result,
@@ -39,8 +38,6 @@ type Ids = BTreeMap<Uuid, Uuid>;
 type LayoutIds = BTreeMap<(Uuid, Uuid), Ids>;
 type Edit = (Range<usize>, String);
 
-/// The usual v14 alias for a non-base layout. A collision with an existing project ID
-/// uses a deterministic retry, so consumers that have the map should prefer it.
 pub fn legacy_layout_element_id(
     project_id: Uuid,
     page_id: Uuid,
@@ -59,14 +56,11 @@ fn derived_id(project: Uuid, page: Uuid, size: Uuid, old: Uuid, attempt: u64) ->
     hash.update(attempt.to_be_bytes());
     let result = hash.finalize();
     let mut bytes: [u8; 16] = result[..16].try_into().expect("SHA-256 has 32 bytes");
-    bytes[6] = (bytes[6] & 0x0f) | 0x80; // UUID version 8: application-defined bytes.
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC variant.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
 }
 
-/// Fill a freshly allocated destination geometry with independent data from the source.
-/// The caller inserts the returned layout through the same validated command pipeline as
-/// any other edit; this helper cannot mutate the source, another layout, or the file.
 pub fn duplicate_layout(
     project: &Project,
     page_id: Uuid,
@@ -91,8 +85,6 @@ pub(crate) fn duplicate_layout_with_ids(
     copy_content(project, page_id, source, destination, fixed, used)
 }
 
-/// Stage an explicitly requested copy to an existing layout. Keep the destination's
-/// identity and geometry, but replace its artwork and code with a fresh independent copy.
 pub fn copy_into_layout(
     project: &Project,
     page_id: Uuid,
@@ -141,9 +133,6 @@ fn copy_content(
     used.insert(destination.id);
     let reserved = used.clone();
     let ids = if let Some(from) = source.document_source() {
-        // Document layout copies do not go through the legacy Element
-        // materializer at all. Allocate all IDs first and then rewrite the
-        // visible source and its editor-only archive from the same map.
         let ids = copy_document_ids(project.id, page_id, destination.id, from, &fixed, &reserved, &mut used)?;
         let mapped = |id| ids.get(id).copied()
             .ok_or_else(|| Error(format!("The copied layout is missing logical layer {id}.")));
@@ -165,8 +154,6 @@ fn copy_content(
                 Ok((mapped(id)?,properties.clone()))).collect::<Result<_>>()?)?
             .with_logical_groups(groups)?.with_dormant_layers(dormant)?;
         code.layer_index()?;
-        // Adapt replaces a destination; no pre-existing fallback tree can
-        // remain alongside the copied document.
         destination.install_document_source(code)?;
         ids
     } else {
@@ -182,9 +169,6 @@ fn copy_content(
         #[cfg(not(feature = "legacy-layout-fixtures"))]
         return Err(Error("This layout uses an older artwork format.".into()));
     };
-    // Generated units describe the containing artboard. Keeping the old
-    // divisor exported a 100px copied layer as ~27px on a 390px board.
-    // Adapt only the generated scaffolding, never author breakpoints or CSS.
     let width = (source.width != destination.width).then_some(destination.width);
     let kind = (source.kind != destination.kind).then_some(destination.kind);
     let height = (source.height != destination.height || kind.is_some())
@@ -295,15 +279,12 @@ fn materialize(
         for node in nodes {
             let old = node.id;
             node.id = assign(old);
-            // If legacy resolved links shared a derived ID, give every concrete node a unique
-            // ID; historical references to the ambiguous old hook resolve to the first one.
             map.entry(old).or_insert(node.id);
             visit(&mut node.children, map, assign);
         }
     }
     visit(&mut roots, &mut map, &mut assign);
     for id in code_ids(code) {
-        // A generated root also carries the page ID as a hook. It is not an element.
         if !fixed.contains(&id) {
             map.entry(id).or_insert_with(|| assign(id));
         }
@@ -356,8 +337,6 @@ fn remap_project_targets(project: &mut Project, maps: &LayoutIds, bases: &BTreeM
             PointerTarget::Boundary { page_id, size_id } => lookup(*page_id, *size_id),
             _ => None,
         };
-        // Play acts on the displayed source canvas. If a swap refers to a layer in the
-        // target boundary instead, resolve that ID in the target's layout.
         let action = |id: &mut Uuid| {
             if let Some(new) = from
                 .and_then(|map| map.get(id))
@@ -621,8 +600,6 @@ fn visit_html(html: &str, mut visit: impl FnMut(&[u8], Range<usize>)) {
     }
 }
 
-/// Detach a removed pin from real CSS values, including SVG presentation
-/// attributes, without editing text, selectors, comments, or JavaScript.
 pub(crate) fn detach_document_colour(code: &mut PageCode, pin: Uuid, literal: &str) {
     let property = format!("--colour-{pin}");
     code.css = inline_colour_var(&code.css, &property, literal);
@@ -639,8 +616,96 @@ pub(crate) fn detach_document_colour(code: &mut PageCode, pin: Uuid, literal: &s
     if !html_edits.is_empty() { code.html = splice(&code.html, html_edits); }
 }
 
-/// Rename a human-readable project token rather than changing its UUID
-/// binding. Keep CSS fallback arguments, author overrides, text and URLs.
+pub(crate) fn detach_document_text_style(code: &mut PageCode, style: &crate::TextStyle) {
+    let font_family_css = if style.font_family.trim().is_empty() {
+        "sans-serif".to_owned()
+    } else if style.font_family.contains(',') {
+        style.font_family.clone()
+    } else {
+        format!("\"{}\", sans-serif", style.font_family.replace('"', ""))
+    };
+    let font_family_html_attr = if style.font_family.trim().is_empty() {
+        "sans-serif".to_owned()
+    } else if style.font_family.contains(',') {
+        style.font_family.replace('"', "'")
+    } else {
+        format!("'{}', sans-serif", style.font_family.replace(['"', '\''], ""))
+    };
+    let css_replacements = [
+        (format!("--text-{}-font-family", style.id), font_family_css),
+        (format!("--text-{}-font-size", style.id), format!("{}px", style.size)),
+        (format!("--text-{}-font-weight", style.id), style.weight.to_string()),
+        (format!("--text-{}-line-height", style.id), style.line_height.to_string()),
+        (format!("--text-{}-letter-spacing", style.id), format!("{}px", style.letter_spacing)),
+        (
+            format!("--text-{}-font-style", style.id),
+            if style.italic { "italic" } else { "normal" }.to_owned(),
+        ),
+    ];
+    for (property, literal) in &css_replacements {
+        code.css = inline_colour_var(&code.css, property, literal);
+    }
+    let html_attr_replacements = [
+        (format!("--text-{}-font-family", style.id), font_family_html_attr),
+        (format!("--text-{}-font-size", style.id), format!("{}px", style.size)),
+        (format!("--text-{}-font-weight", style.id), style.weight.to_string()),
+        (format!("--text-{}-line-height", style.id), style.line_height.to_string()),
+        (format!("--text-{}-letter-spacing", style.id), format!("{}px", style.letter_spacing)),
+        (
+            format!("--text-{}-font-style", style.id),
+            if style.italic { "italic" } else { "normal" }.to_owned(),
+        ),
+    ];
+    let mut html_edits = Vec::new();
+    visit_html(&code.html, |name, span| {
+        let is_style_tag = name.eq_ignore_ascii_case(b"<style>");
+        let is_style_attr = name.eq_ignore_ascii_case(b"style");
+        if is_style_tag || is_style_attr {
+            let before = &code.html[span.clone()];
+            let mut after = before.to_owned();
+            let attr_quote = is_style_attr
+                .then(|| span.start.checked_sub(1).and_then(|i| code.html.as_bytes().get(i).copied()))
+                .flatten();
+            let table = if is_style_tag || attr_quote == Some(b'\'') {
+                &css_replacements
+            } else {
+                &html_attr_replacements
+            };
+            for (property, literal) in table {
+                after = inline_colour_var(&after, property, literal);
+            }
+            if is_style_attr {
+                match attr_quote {
+                    Some(b'\'') => {
+                        if after.contains('\'') {
+                            after = after.replace('\'', "&#39;");
+                        }
+                    }
+                    Some(b'"') => {
+                        if after.contains('"') {
+                            after = after.replace('"', "&quot;");
+                        }
+                    }
+                    _ => {
+                        if after.contains('"') {
+                            after = after.replace('"', "&quot;");
+                        }
+                        if after.contains('\'') {
+                            after = after.replace('\'', "&#39;");
+                        }
+                    }
+                }
+            }
+            if before != after {
+                html_edits.push((span, after));
+            }
+        }
+    });
+    if !html_edits.is_empty() {
+        code.html = splice(&code.html, html_edits);
+    }
+}
+
 pub(crate) fn rename_document_colour_alias(code:&mut PageCode,old:&str,new:&str){
     fn rename(css:&str,old:&str,new:&str)->String{
         if !css.contains(old){return css.to_owned()}
@@ -746,8 +811,6 @@ fn selector_edits(source: &str, ids: &Ids) -> Vec<Edit> {
             }
             b'u' | b'U' if has(b, at, b"url(") => {
                 let end = find(b, at + 4, b")");
-                // Only the reserved internal fragment identifiers are remapped;
-                // picture URLs, stylesheets and authored URLs are untouched.
                 let raw = &source[at + 4..end];
                 let fragment = raw.trim().trim_matches(['"', '\'']);
                 if let Some(id) = fragment.strip_prefix('#')
@@ -803,7 +866,6 @@ fn selector_attribute(bytes: &[u8], start: usize) -> Option<(Range<usize>, usize
         return None;
     }
     let value = whitespace(bytes, equals + 1);
-    // A selector in a JS string or an HTML handler can use escaped or encoded quotes.
     let quote = [
         b"\\\"".as_slice(),
         b"\\'".as_slice(),
@@ -1028,8 +1090,6 @@ mod tests {
         assert!(matches!(v14_migrated.requests[0].targets[0],
             RequestTarget::Reference { id } if id == item));
 
-        // The first v15 writer could persist the old reference tree verbatim,
-        // including overrides inherited on its v14 load. Simulate that header.
         let mut saved = json!(v14_migrated);
         saved["reference"] = json!([reference]);
         normalize_v15_header(&mut saved).unwrap();

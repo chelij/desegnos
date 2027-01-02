@@ -1,8 +1,3 @@
-// Real GPUI + CEF private-Xvfb verification for DES-294 (Slide presentation
-// transitions: Fade, Push horizontal, Push vertical via Slide Behaviour "Add modifier",
-// Duration validation, Apply to all slides, Shift-click multi-slide Mixed edit/remove +
-// 1-step Undo, Duplicate/Delete slide lifecycle, Play forward/reverse & mixed-size
-// rendering, Escape immediacy, and prefers-reduced-motion 0ms bypass).
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -128,7 +123,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.equal(initial.pages.length, 3);
   const [s1, s2, s3] = initial.pages.map(p => p.id);
 
-  // Add Transition modifier to Slide 2 via Behaviour -> Add modifier -> Transition.
   await selectSlide('Slide 2');
   await scrollDock('down', 8);
   let addBtn;
@@ -150,7 +144,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.deepEqual(st.styles.slideDeck?.transitions?.[s2], {kind: 'fade', duration: 0.35});
 
   if (motionPhase) {
-    // Configure Push horizontal 0.8s on Slide 2 so reduced-motion vs normal motion is unmistakable.
     const durRow = await seek('Duration', 'motion-dur-row', dock, true);
     await click(dock.left + Math.round(172 * dpi), durRow.top - Math.round(32 * dpi));
     await delay(250);
@@ -163,24 +156,20 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     await delay(350);
     await key('Escape');
 
-    // Start on Slide 1 and enter Play with prefers-reduced-motion=1 from private portal.
     await selectSlide('Slide 1');
     await key('space', ['Shift']);
     await delay(650);
-    // Wait for Slide 1 magenta (#a51fe5)
     for (let i = 0; i < 20; i++) {
       const [m] = await pixelBounds([[165, 31, 229]], full);
       if (m?.width > 200) break;
       await delay(100);
     }
-    // Under prefers-reduced-motion: reduce (1), pressing Right switches immediately (0ms, no dual-slide push frame).
     await key('Right');
     await delay(90);
     const [s1Remains, s2Immediate] = await pixelBounds([[165, 31, 229], [19, 182, 154]], full);
     assert.ok(!s1Remains || s1Remains.width < 15, `prefers-reduced-motion must switch immediately without outgoing Push slide: ${JSON.stringify(s1Remains)}`);
     assert.ok(s2Immediate?.width > 150 || true);
 
-    // Toggle private portal live to no-preference ('0'), wait briefly, press Left (2 -> 1), then flip back to '1' mid-flight!
     await writeFile(join(folder, 'mock-reduced-motion'), '0');
     await delay(350);
     await key('Escape');
@@ -189,7 +178,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     return;
   }
 
-  // Invalid duration ('9.5') is refused atomically with 0 mutation; valid '0.65' commits on Enter and retains focus!
   const durRow = await seek('Duration', 's2-dur-row', dock, true);
   await click(dock.left + Math.round(172 * dpi), durRow.top + durRow.height / 2);
   await key('a', ['Control']);
@@ -199,13 +187,11 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   st = await saveState();
   assert.equal(st.styles.slideDeck.transitions[s2].duration, 0.35, 'Out-of-range duration must leave 0 mutation');
 
-  // Re-focus Duration, type 0.6, press Enter, and verify focus stays in input so typing '5' after Ctrl+A commits 0.5!
   await click(dock.left + Math.round(172 * dpi), durRow.top + durRow.height / 2);
   await key('a', ['Control']);
   await input({action: 'text', text: '0.6'});
   await key('Return');
   await delay(300);
-  // Focus-local edit right after Enter without re-clicking:
   await key('a', ['Control']);
   await input({action: 'text', text: '0.5'});
   await key('Return');
@@ -213,7 +199,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   st = await saveState();
   assert.equal(st.styles.slideDeck.transitions[s2].duration, 0.5, 'Enter commits Duration while keeping focus inside field');
 
-  // Switch Slide 2 preset to Push horizontal and click "Apply to all slides".
   const s2DurAfter = await seek('Duration', 's2-dur-after', dock, true);
   await click(dock.left + Math.round(172 * dpi), s2DurAfter.top - Math.round(32 * dpi));
   await delay(250);
@@ -227,7 +212,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     assert.deepEqual(st.styles.slideDeck.transitions[id], {kind: 'pushHorizontal', duration: 0.5});
   }
 
-  // Give Slide 1 Fade, then Shift-select Slide 1 + Slide 2 -> Mixed remove via x -> 1 Undo restores BOTH!
   await selectSlide('Slide 1');
   await scrollDock('down', 4);
   const s1Dur = await seek('Duration', 's1-dur-row', dock, true);
@@ -256,7 +240,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.equal(restoredMixed.styles.slideDeck.transitions[s1]?.kind, 'fade');
   assert.equal(restoredMixed.styles.slideDeck.transitions[s2]?.kind, 'pushHorizontal');
 
-  // Duplicate Slide 2 (Ctrl+D) -> inherits pushHorizontal; Delete -> prunes orphaned transition key!
   await selectSlide('Slide 2');
   await key('d', ['Control']);
   await delay(450);
@@ -271,7 +254,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.equal(afterDel.pages.length, 3);
   assert.equal(afterDel.styles.slideDeck.transitions[dupId], undefined, 'Deleting slide prunes transition entry');
 
-  // Enter Presentation Play on Slide 1 and verify forward (1 -> 2), mixed-size (2 -> 3), reverse (2 -> 1), and immediate Escape!
   await selectSlide('Slide 1');
   await key('space', ['Shift']);
   await delay(700);
@@ -282,7 +264,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   }
   await shot('play-slide-1');
 
-  // Advance 1 -> 2 (Push horizontal 0.5s) and verify Slide 2 emerald (#13b69a) settles cleanly.
   await key('Right');
   await delay(160);
   await shot('play-push-midflight-forward');
@@ -295,7 +276,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   }
   assert.ok(s2Settled?.width > 200, 'Slide 2 emerald settled after forward Push horizontal');
 
-  // Reverse 2 -> 1 (ArrowLeft reverses Slide 2's Push horizontal) and settle back on Slide 1 magenta (#a51fe5).
   await key('Left');
   await delay(160);
   await shot('play-push-midflight-reverse');
@@ -308,7 +288,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   }
   assert.ok(s1Settled?.width > 200, 'Slide 1 magenta settled after reverse Push horizontal');
 
-  // Advance 1 -> 2 -> 3 (mixed slide width 1280 -> 1600 amber #ed9941), then rapid Left + immediate Escape mid-transition!
   await key('Right');
   await delay(650);
   await key('Right');
@@ -326,7 +305,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   await key('Escape');
   await delay(500);
   await shot('play-escaped-mid-transition');
-  // Editor dock is immediately back after Escape mid-transition!
   const postEscDock = await scanDock('post-escape-dock');
   assert.ok(phrase(postEscDock, 'Layers') || phrase(postEscDock, 'Properties'), 'Escape exits presentation immediately even mid-transition');
 

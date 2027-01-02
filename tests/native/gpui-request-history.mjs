@@ -239,7 +239,6 @@ if (!process.argv.includes('--isolated')) {
     await native.call('cancel_generation', {jobId: randomUUID()}, /Unknown native operation/i);
     const owner = (await native.call('get_workspace')).requestOwner;
     assert.ok(owner);
-    // Legacy source: "generation" is retired; interrupted inline requests reconcile to "interrupted" and remain replyable.
     const retiredId = randomUUID();
     await native.call(
       'get_request_history_entry',
@@ -375,7 +374,6 @@ if (!process.argv.includes('--isolated')) {
       {x:16,y:24,width:310,height:90},'#fa7711')]);
     const getVersions = async () => (await native.call('get_project_history',{projectId:a.id})).versions;
     const beginAtomic = async () => {
-      // Saving drains earlier setup checkpoints before taking the baseline.
       const saved = await native.call('save_project_checked',{saveAs:false});
       assert.equal(saved.status,'saved');
       return {workspace:saved.workspace,versions:await getVersions()};
@@ -409,8 +407,6 @@ if (!process.argv.includes('--isolated')) {
     };
     const onePreview = (projectLayout = sizeId) => ({name:'get_canvas',args:{pageId,sizeId:projectLayout}});
 
-    // Hold a real provider request while the editor's normal edit RPCs run.
-    // The lock must leave the artwork and unrelated actions intact.
     {
       const layerAt = (state, layerId) => layoutLayers(editedLayout(state.project)).find(layer=>layer.id===layerId);
       const original = await native.call('get_workspace');
@@ -548,7 +544,6 @@ if (!process.argv.includes('--isolated')) {
     assert.deepEqual(mobileLayout(afterButton),mobileLayout(beforeButton.workspace.project));
     console.log('A selected semantic button was recolored in place; two unrequested Mobile writes were rejected.');
 
-    // Test a structural request on model-backed artwork so the layer order is authoritative.
     const beforeRedesign = await beginAtomic();
     select = [
       {name:'update_layer',args:{elementId:other,text:'Redesigned heading'},check(body) {
@@ -615,13 +610,10 @@ if (!process.argv.includes('--isolated')) {
 
     assert.match(after.code.html,new RegExp(`data-d="${id}"`));
 
-    // Add a visible layer behind the selected card. Both code-patch tools
-    // target the existing hook returned by the single insertion.
     let markerId;
     const markerRect = {x:64,y:110,width:218,height:65};
     const beforeAdd = await beginAtomic();
     select = [
-      // Reproduce a model returning origin coordinates despite Turn 0.
       {name:'add_layer',args:{pageId,kind:'box',name:'Animated card backdrop',behind:true,...markerRect,x:0,y:0}},
       {name:'patch_css',check(body) {
         const result = okTool(body);
@@ -719,16 +711,12 @@ if (!process.argv.includes('--isolated')) {
     await verifyDownload(evidence,await exportPage(batchAfter,'download-export'),desktopWidth,buttonId);
     console.log('Clicking the exported button saved sample.txt with the expected bytes.');
 
-    // Distinct scoped drafts keep the run making progress up to the budget.
     const progressTurns = count => Array.from({length:count},(_,i)=>({
       name:'patch_css',args:{pageId,appendCss:`[data-d="${id}"]::before{--harness-stage:${i}}`},
     }));
     const hasNudge = (messages,prefix) => messages.some(message=>
       typeof message.content==='string' && message.content.startsWith(prefix));
 
-    // Recreate the cutoff: the final editing turn either requests a preview,
-    // or makes a new patch after the preceding preview. Both must reach a
-    // read-only check on the current draft, without allowing another edit.
     for (const lastTool of ['get_canvas', 'patch_css']) {
       const beforeCutoff = (await native.call('get_workspace')).project;
       const cssAtCutoff = `[data-d="${id}"]::before{opacity:${lastTool === 'get_canvas' ? '.7' : '.8'}}`;
@@ -1054,7 +1042,6 @@ if (!process.argv.includes('--isolated')) {
     assert.equal(requests.length,beforeRefusal+1);
     console.log('Request drafts and History replies stay with their exact file and alternative, including after first save, rename, and close/reopen.');
 
-    // DES-316..DES-319: verify unblocked inline web/image tools and SSE whitespace-refusal normalization.
     await selectModel('local-model');
     await native.call('set_web_search_settings',{preferences:{provider:'searxng',searxngUrl:searxUrl}});
     select = [

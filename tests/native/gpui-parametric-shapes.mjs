@@ -66,7 +66,6 @@ s=BeautifulSoup(sys.stdin.read(),'html.parser');print(json.dumps([{**json.loads(
    console.log('DES289 invalid ranges, nonnumeric, exact source preservation and valid recovery, single Undo/Redo verified');return;
  }
  await arm('Polygon');let p=world(240,170);await click(p.x,p.y);await delay(450);let one=await save();let poly=shapes(one)[0];assert.equal(poly.kind,'polygon');assert.equal(poly.count,5);assert.deepEqual(poly.size,[120,120]);await shot('polygon-click');
- // Shift + Alt use same initial pointer as centre and equal viewport.
  await arm('Star');const a=world(660,420),b=world(760,600);await input({action:'drag',from:a,to:b,modifiers:['Shift','Alt'],hold:300});await delay(500);
  let two=await save(),star=shapes(two)[1];assert.equal(star.kind,'star');assert.equal(star.count,5);assert.equal(star.innerRatio,0.5);assert.equal(star.size[0],star.size[1]);assert.equal(star.rotation,15);await shot('star-shift-alt');
  let counted=await edit('Points',7);assert.equal(shapes(counted)[1].count,7);
@@ -74,7 +73,6 @@ s=BeautifulSoup(sys.stdin.read(),'html.parser');print(json.dumps([{**json.loads(
  let rounded=await edit('Corner radius',18);star=shapes(rounded)[1];assert.equal(star.cornerRadius,18);assert.match(star.d,/ C|C/);assert.equal(shapes(rounded)[0].d,poly.d);await shot('rounded-star');
  await writeFile(join(folder,'parametric-source.json'),JSON.stringify(source(rounded)));
  let wrong=await edit('Points',2);assert.deepEqual(wrong,rounded);await key('Escape');await click(a.x,a.y);await delay(420);
- // Restore the last committed value before entering point mode.
  let editPoints=await find('Edit points');await at(editPoints);await delay(650);let converted=await save();assert.equal(shapes(converted).length,1);assert.ok(source(converted).h.includes(star.d),'conversion keeps the exact rounded d');
  await shot('converted-points');await undo(rounded);await redo(converted);await shot('converted-redo');
  const otherKeys=Object.keys(base).filter(k=>!k.startsWith(source(base).k.replace('index.html','')));for(const k of otherKeys)assert.equal(converted[k],base[k],k);

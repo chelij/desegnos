@@ -1,5 +1,3 @@
-//! Draft-only analysis. The CSS cascade's actual recovery parser and the DOM's
-//! HTML5 parser remain the authorities; no editor-only HTML/CSS grammar.
 use crate::css_ast::{CssDocument,stylesheet_parser_options};
 use cssparser::{Parser,ParserInput,Token};
 use lightningcss::stylesheet::StyleSheet;
@@ -7,7 +5,6 @@ use std::{collections::BTreeMap,ops::Range,sync::{Arc,RwLock}};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct DraftDiagnostic {
-    /// UTF-8 byte position in the exact input buffer (not formatted PageCode).
     pub offset:usize,
     pub message:String,
 }
@@ -24,7 +21,6 @@ pub struct VarCompletion {
 }
 
 fn diagnostic_at(source:&str,line:u32,column:u32,message:String)->DraftDiagnostic {
-    // cssparser source columns count UTF-16 units, one-based.
     let (mut start,mut rows)=(0,0);
     let mut iter=source.char_indices().peekable();
     while rows<line{
@@ -51,10 +47,6 @@ fn normalize(diagnostics:&mut Vec<DraftDiagnostic>){
     diagnostics.dedup();
 }
 
-/// Lexical token boundaries also identify an unfinished delimiter at EOF,
-/// which CSS's specified recovery parser can implicitly close. The same
-/// cssparser used by lightningcss handles escapes, raw URLs, strings/comments,
-/// and nested blocks, so valid payload punctuation never becomes a delimiter.
 fn walk_tokens<'i,'t>(source:&str,parser:&mut Parser<'i,'t>,caret:Option<usize>,completion:&mut Option<VarCompletion>,errors:&mut Vec<DraftDiagnostic>,depth:usize,var_argument:bool){
     if depth>256{return}
     let mut first=var_argument;
@@ -82,8 +74,6 @@ fn walk_tokens<'i,'t>(source:&str,parser:&mut Parser<'i,'t>,caret:Option<usize>,
                 && name.starts_with("--")
                 && let Some(at)=caret.filter(|at|*at>=start+2&&*at<=end)
             {
-                // Replace the whole identifier even when the caret is in its
-                // middle. An existing ')' or ',' fallback is never duplicated.
                 let mut tail=ParserInput::new(&source[end..]);
                 let mut tail=Parser::new(&mut tail);
                 let next=tail.next().ok();
@@ -161,10 +151,6 @@ pub fn draft_css_analysis(css:&str)->CssDraftAnalysis{
     result
 }
 
-/// Use the same DOM sink, tree builder and tokenizer as PageCode. Feed actual
-/// source chunks to associate emitted parser errors with the input boundary
-/// where the authoritative parser detected them. No hand-maintained stack of
-/// HTML tags: insertion modes, optional end tags, SVG & raw-text are HTML5.
 pub fn draft_html_diagnostics(html:&str)->Vec<DraftDiagnostic>{
     use html5ever::{parse_document,ParseOpts,tendril::TendrilSink,tokenizer::TokenizerOpts,tree_builder::TreeBuilderOpts};
     let mut parser=parse_document(dom_query::Document::default(),ParseOpts{
@@ -176,16 +162,11 @@ pub fn draft_html_diagnostics(html:&str)->Vec<DraftDiagnostic>{
     let mut count=0;
     let mut record=|errors:&[std::borrow::Cow<'static,str>],offset:usize|{
         for error in &errors[count..]{
-            // PageCode accepts body fragments and full documents. The HTML5
-            // document parser recovers the omitted doctype in Initial mode.
             if error.contains("in insertion mode Initial"){continue;}
             let at=if offset<html.len()&&html.as_bytes()[offset]==b'>'{
                 html[..offset].rfind('<').unwrap_or(offset)
             }else{offset};
             let message=if error.starts_with("Unexpected token "){
-                // The exact parser includes an internal Debug token dump.
-                // Keep the syntax report concise, with the actual source
-                // tag at the diagnosed position where available.
                 if offset<html.len()&&html.as_bytes()[offset]==b'>'&&offset>=at{
                     format!("Unexpected HTML tag {}",html[at..=offset].chars().take(60).collect::<String>())
                 }else{"Unexpected HTML token".into()}

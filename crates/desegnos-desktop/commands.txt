@@ -36,8 +36,12 @@ inline_edit::start_inline_edit
 inline_edit::get_inline_edit
 inline_edit::cancel_inline_edit
 inline_edit::apply_inline_variation
+inline_edit::apply_inline_proposed_code
 inline_edit::discard_inline_variations
 inline_edit::pin_inline_variation
+mcp_server::get_mcp_settings
+mcp_server::set_mcp_enabled
+mcp_server::rotate_mcp_token
 identity::prepare_identity_selection
 identity::analyze_identity
 identity::get_identity_analysis
@@ -65,6 +69,10 @@ usage::record_usage
 web_reference::get_web_search_settings
 web_reference::set_web_search_settings
 web_reference::remove_web_search_key
+web_reference::check_temporary_web_search
+web_reference::pull_temporary_web_search_image
+web_reference::run_temporary_web_search_setup
+web_reference::cancel_temporary_web_search_setup
 web_reference::search_web_reference
 web_reference::cancel_web_reference_search
 web_reference::inspect_website_reference

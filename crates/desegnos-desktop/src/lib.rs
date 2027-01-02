@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod ai_access;
 mod ai_job;
 mod ai_settings;
@@ -15,6 +17,13 @@ pub mod host;
 mod identity;
 pub mod doc_ops;
 mod inline_edit;
+mod mcp_parity;
+mod mcp_parity_design;
+mod mcp_parity_structure;
+mod mcp_parity_workflow;
+mod mcp_server;
+mod mcp_tools;
+pub mod mcp_ui_bridge;
 mod request_log;
 #[cfg(target_os = "linux")]
 mod linux_startup;
@@ -30,7 +39,6 @@ mod recent;
 mod release;
 mod shutdown;
 mod system_open;
-#[cfg(target_os = "linux")]
 mod temporary_searxng;
 mod testing;
 mod updates;
@@ -93,6 +101,7 @@ pub fn initialize_host(
             },
         }
     };
+    let mcp_data_dir = data.path().to_path_buf();
     app.manage(data);
     app.manage(web_reference::WebSearchState::default());
     app.manage(std::sync::Mutex::new(services.workspace));
@@ -107,6 +116,13 @@ pub fn initialize_host(
     app.manage(std::sync::Mutex::new(services.settings));
     app.manage(std::sync::Mutex::new(services.identity));
     app.manage(std::sync::Mutex::new(inline_edit::InlineEditState::default()));
+    app.manage(mcp_ui_bridge::McpUiBridge::default());
+    app.manage(std::sync::Mutex::new(
+        mcp_parity_structure::McpClipboardState::default(),
+    ));
+    app.manage(std::sync::Mutex::new(
+        mcp_server::McpServerState::initialize(&app, mcp_data_dir),
+    ));
     let _ = shutdown::install(app.clone());
     Ok(app)
 }

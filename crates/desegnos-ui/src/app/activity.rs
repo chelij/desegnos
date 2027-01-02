@@ -84,6 +84,8 @@ impl AppView {
             }
         };
         let mut pill = div()
+            .id("activity-pill")
+            .occlude()
             .flex()
             .items_center()
             .gap(px(crate::theme::SPACE_4))
@@ -140,10 +142,16 @@ impl AppView {
             move |s, _, cx| s.show_panel("export", cx),
             cx,
         ));
+        let minimap_clearance =
+            if self.minimap_preference != "off" && !self.panels_hidden && self.play.is_none() {
+                188.
+            } else {
+                12.
+            };
         div()
             .absolute()
-            .left(px((LEFT + 12.) as f32))
-            .right(px((self.right_inset(window_width) + 12.) as f32))
+            .left(px((LEFT + 60.) as f32))
+            .right(px((self.right_inset(window_width) + minimap_clearance) as f32))
             .bottom(px(40.))
             .flex()
             .justify_center()

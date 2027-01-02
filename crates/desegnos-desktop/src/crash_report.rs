@@ -735,7 +735,6 @@ fn redact_file_urls(text: &str) -> String {
                 }
                 end += 1;
             }
-            // Trim trailing prose after an unquoted space if an extension appeared earlier.
             let candidate = &text[index..end];
             let trimmed_end = if let Some(ext_end) = find_file_ext_end_in_span(candidate) {
                 index + ext_end
@@ -979,8 +978,6 @@ fn redact_project_filenames(text: &str) -> String {
                 }
                 let prev_lower = prev.to_ascii_lowercase();
                 if matches!(prev_lower.as_str(), "for" | "of" | "in" | "on" | "at" | "to" | "by" | "and" | "or" | "the" | "a" | "an") {
-                    // Only include a preposition/article inside the filename if there is a
-                    // non-stopword filename token immediately before it (e.g. "Designs for Print.webp").
                     let has_earlier_word = back >= 2 && {
                         let (e_start, e_end) = tokens[back - 2];
                         let e_gap = &text[e_end..prev_start];
@@ -1168,7 +1165,6 @@ fn path_at(text: &str, bytes: &[u8], index: usize) -> Option<usize> {
                 break;
             }
         } else if word.ends_with(':') && bytes.get(w_end).is_none_or(|b| b.is_ascii_whitespace()) {
-            // Final segment before `: <error message>` (e.g. `/tmp/Designs for Print/Final Folder: missing`)
             end = trimmed_end;
             break;
         } else {
@@ -1613,7 +1609,6 @@ mod tests {
     #[test]
     fn diagnostics_opt_in_gates_startup_recording_and_scrubs_basenames() {
         let temp = Temp::new();
-        // Clean install (no project-settings.json): off by default, writes nothing.
         fs::create_dir_all(report_directory(&temp.0)).unwrap();
         fs::write(
             report_directory(&temp.0).join(RUNNING_FILE),
@@ -1624,7 +1619,6 @@ mod tests {
         assert!(pending_at(&temp.0).is_none());
         assert!(!report_directory(&temp.0).join(RUNNING_FILE).exists());
 
-        // Explicit opt-out: writes nothing.
         fs::write(
             temp.0.join("project-settings.json"),
             r#"{"diagnosticsOptIn":false}"#,
@@ -1633,7 +1627,6 @@ mod tests {
         start(&temp.0);
         assert!(pending_at(&temp.0).is_none());
 
-        // Opt-in enabled: records scrubbed report with basenames and secrets completely absent.
         fs::write(
             temp.0.join("project-settings.json"),
             r#"{"diagnosticsOptIn":true}"#,
@@ -1653,7 +1646,6 @@ mod tests {
         assert!(!rendered.body.contains("sk-test-secret12345"), "{}", rendered.body);
         assert!(rendered.body.contains("crates/desegnos-desktop/src/lib.rs:10:4"), "{}", rendered.body);
 
-        // Opting back out clears pending reports and marker.
         set_enabled(&temp.0, false);
         assert!(pending_at(&temp.0).is_none());
     }

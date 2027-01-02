@@ -1,5 +1,3 @@
-// Headless backend verification that DES-294 slide transitions (Fade, PushHorizontal,
-// PushVertical) leave standalone Slide PDF export intact across Pixel, Vector, and Text modes.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';

@@ -1,5 +1,3 @@
-//! Layout-local component ownership. The project owns the shared definition;
-//! PageCode owns instance identity, local placement/paint overrides and stable slots.
 use crate::elements::ComponentOverrides;
 use crate::{Element, Error, Project, Result, SharedPageCode};
 use dom_query::Document;
@@ -20,9 +18,7 @@ pub struct DocumentComponentInstance {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentComponentBinding {
     pub instance: Uuid,
-    /// Child identity in the master. The instance root has no child slot.
     pub slot: Option<Uuid>,
-    /// Current path in the master. Derived from the slot, never from DOM order.
     pub path: Vec<usize>,
 }
 
@@ -33,7 +29,6 @@ pub struct DocumentComponentIndex {
 }
 
 impl DocumentComponentIndex {
-    /// Inspect explicit PageCode bindings only. Never consult the legacy layer mirror.
     pub fn for_layout(project: &Project, page_id: Uuid, size_id: Uuid) -> Result<Self> {
         let layout = project
             .page(page_id)?
@@ -50,7 +45,7 @@ impl DocumentComponentIndex {
             return Ok(Self::default());
         }
         let layers = code.layer_index()?;
-        let doc = Document::from(code.html.as_str());
+        code.with_dom(|doc| {
         let mut index = Self::default();
         let mut slot_paths = BTreeMap::<Uuid, BTreeMap<Uuid, Vec<usize>>>::new();
         let roots = doc.select(&format!("body [{DOCUMENT_COMPONENT_ATTR}]"));
@@ -166,6 +161,7 @@ impl DocumentComponentIndex {
             }
         }
         Ok(index)
+        })
     }
 
     pub fn instance(&self, id: Uuid) -> Option<&DocumentComponentInstance> {
@@ -228,9 +224,6 @@ fn master_slots(master: &Element) -> BTreeMap<Uuid, Vec<usize>> {
     slots
 }
 
-/// Opt-in materialization helper: annotate an already-emitted, unbound root
-/// without reserializing unrelated markup. The caller remains responsible for
-/// writing its descendant slot attributes and validating the completed document.
 pub fn attach_document_component_root(
     source: &str,
     id: Uuid,
@@ -297,8 +290,6 @@ pub fn attach_document_component_root(
     Ok(result)
 }
 
-/// The deliberately supported part of master projection. Geometry, gradients,
-/// image, structure and link changes require their own checked transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentComponentSourceChange<'a> {
     Text {
@@ -315,9 +306,6 @@ pub enum DocumentComponentSourceChange<'a> {
     },
 }
 
-/// Prepare all source deltas for one shared definition change. The caller must
-/// publish the definition and these exact drafts in one project transaction.
-/// No layout, definition, or passed-in source is edited by this function.
 pub fn draft_document_component_change(
     project: &Project,
     definition: Uuid,
@@ -377,6 +365,7 @@ pub fn draft_document_component_change(
             let Some(before) = layout.code() else {
                 continue;
             };
+            let layers = before.layer_index()?;
             let index = DocumentComponentIndex::from_code(project, before)?;
             let mut changed = (**before).clone();
             for (id, bound) in &index.bindings {
@@ -389,8 +378,14 @@ pub fn draft_document_component_change(
                 if bound.slot != slot || has_local_override(instance, slot, change) {
                     continue;
                 }
+                if layers.locked_by_ancestry(*id) {
+                    return Err(Error(
+                        "Unlock every linked copy before editing this shared component.".into(),
+                    ));
+                }
                 if let Some((property, previous, next)) = style {
                     patch_shared_color(
+                        project,
                         &mut changed,
                         *id,
                         property,
@@ -493,12 +488,16 @@ fn color_matches(lhs: Option<&str>, rhs: Option<&str>) -> bool {
                 || css_solid_color(a)
                     .zip(css_solid_color(b))
                     .is_some_and(|(a, b)| a == b)
+                || crate::elements::CssGradient::parse(a)
+                    .zip(crate::elements::CssGradient::parse(b))
+                    .is_some_and(|(a, b)| a == b)
         }
         _ => false,
     }
 }
 
 fn patch_shared_color(
+    project: &Project,
     code: &mut crate::PageCode,
     id: Uuid,
     property: &str,
@@ -506,48 +505,66 @@ fn patch_shared_color(
     next: &str,
     width: f64,
 ) -> Result<()> {
-    let current = |code: &crate::PageCode| {
-        crate::resolve_element_css_property_for_width(&code.html, &code.css, id, property, width)
-            .or_else(|| {
-                (property == "background-color")
-                    .then(|| {
-                        crate::resolve_element_css_property_for_width(
-                            &code.html,
-                            &code.css,
-                            id,
-                            "background",
-                            width,
-                        )
-                    })
-                    .flatten()
-            })
+    let previous_is_gradient = previous.is_some_and(|p| p.to_ascii_lowercase().contains("gradient("));
+    let next_is_gradient = next.to_ascii_lowercase().contains("gradient(");
+    let read_effective = |code: &crate::PageCode, want_gradient: bool| -> Option<(String, String)> {
+        let shared = SharedPageCode::new(code.clone());
+        let lens = crate::CascadeLens::for_project(project, &shared, width);
+        let decl = if property == "background-color" && want_gradient {
+            lens.get(id, crate::CascadeState::Default, "background-image")
+                .or_else(|| lens.get(id, crate::CascadeState::Default, "background"))
+        } else {
+            lens.get(id, crate::CascadeState::Default, property)
+                .or_else(|| {
+                    (property == "background-color")
+                        .then(|| lens.get(id, crate::CascadeState::Default, "background"))
+                        .flatten()
+                })
+        };
+        decl.map(|d| (d.raw_value, d.resolved_value))
     };
-    let value = current(code);
-    if color_matches(value.as_deref(), Some(next)) {
+    let matches_decl = |found: Option<&(String, String)>, expected: Option<&str>| -> bool {
+        let expects_var = expected.is_some_and(|e| e.to_ascii_lowercase().contains("var("));
+        match found {
+            None => color_matches(None, expected),
+            Some((raw, resolved)) => {
+                if expects_var {
+                    color_matches(Some(raw.as_str()), expected)
+                } else {
+                    color_matches(Some(raw.as_str()), expected)
+                        || color_matches(Some(resolved.as_str()), expected)
+                }
+            }
+        }
+    };
+    let value = read_effective(code, previous_is_gradient);
+    if previous_is_gradient == next_is_gradient && matches_decl(value.as_ref(), Some(next)) {
         return Ok(());
     }
-    if !color_matches(value.as_deref(), previous) {
+    if !matches_decl(value.as_ref(), previous) {
         return Err(Error(format!(
             "Component layer {id} has local authored {property}; its source is unchanged."
         )));
     }
-    let rule = |value: &str| {
-        let value = value.trim();
-        format!(
-            r#"
-/* desegnos:component-colour {id} {property} */
-[data-d="{id}"],[data-desegnos-id="{id}"]{{{property}:{value};}}
-"#
-        )
-    };
-    if let Some(previous) = previous {
-        let old = rule(previous);
-        if let Some(span) = code.css.find(&old) {
-            code.css.replace_range(span..span + old.len(), "");
+    let mut decls = BTreeMap::new();
+    if property == "background-color" && next_is_gradient {
+        decls.insert("background-image".to_owned(), Some(next.trim().to_owned()));
+        decls.insert("background-color".to_owned(), Some("transparent".to_owned()));
+    } else {
+        decls.insert(property.to_owned(), Some(next.trim().to_owned()));
+        if property == "background-color" && previous_is_gradient {
+            decls.insert("background-image".to_owned(), Some("none".to_owned()));
         }
     }
-    code.css.push_str(&rule(next));
-    if color_matches(current(code).as_deref(), Some(next)) {
+    let mut candidate = code.clone();
+    crate::CascadeWriter::apply_inspector_declarations(&mut candidate, id, width, decls)
+        .map_err(|_| {
+            Error(format!(
+                "An authored rule still owns {property} for component layer {id}; its source is unchanged."
+            ))
+        })?;
+    if matches_decl(read_effective(&candidate, next_is_gradient).as_ref(), Some(next)) {
+        *code = candidate;
         Ok(())
     } else {
         Err(Error(format!(

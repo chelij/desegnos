@@ -1,6 +1,3 @@
-// Installed only in a compiled interactive web layout, not the editable page.
-// A native top-layer popover keeps the actual node, ancestry, scoped CSS,
-// IDs, listeners and form state. No cloning, reparenting or authored JS edits.
 (function wireOverlays(actions) {
   "use strict";
   const selector = id => `[data-d="${id}"],[data-desegnos-id="${id}"]`;
@@ -29,16 +26,13 @@
     "border-top-style","border-right-style","border-bottom-style","border-left-style",
     "border-top-color","border-right-color","border-bottom-color","border-left-color"];
   const attr = ["popover","hidden","inert","role","aria-modal","tabindex","data-d-overlay-active","data-d-overlay-measuring"];
-  // Browsing contexts are separate realms: instanceof Element in the
-  // parent is false for a real input in a same-origin iframe. Every check
-  // uses the element's own document and walks its frame ancestry.
   const isElement = el => el?.nodeType===1 && typeof el.focus==="function";
   const isFrame = el => el?.localName==="iframe";
   const frameDoc = frame => {
     try {
       const doc=frame.contentDocument;
       return doc?.defaultView && doc.documentElement ? doc : null;
-    } catch { return null; } // Browser isolation is deliberate.
+    } catch { return null; }
   };
   const hostingFrame = doc => {
     try {return doc.defaultView?.frameElement || null;} catch {return null;}
@@ -63,8 +57,6 @@
   const localFocusables = root => {
     const ordered=[...root.querySelectorAll(focusSelector)].filter(n=>n.tabIndex>=0&&isVisible(n))
       .sort((a,b)=>(a.tabIndex||Number.MAX_SAFE_INTEGER)-(b.tabIndex||Number.MAX_SAFE_INTEGER));
-    // A native named radio group is one sequential tab stop. Counting all
-    // unselected radios could miss the modal boundary before a frame.
     return ordered.filter(el=>{
       if(!el.matches('input[type="radio"][name]')||!el.name)return true;
       const group=ordered.filter(n=>n.matches('input[type="radio"]')&&n.name===el.name&&n.form===el.form);
@@ -76,9 +68,8 @@
     for(const el of localFocusables(root)){
       if(!isFrame(el)){out.push(el);continue;}
       const doc=frameDoc(el);
-      if(!doc)continue; // Inaccessible frames are not modal focus stops.
+      if(!doc)continue;
       const inside=focusables(doc);
-      // Empty but accessible scrollable frame is still a legitimate stop.
       if(inside.length)out.push(...inside);else out.push(el);
     }
     return out;
@@ -96,9 +87,6 @@
     const preferred=el.querySelector("[autofocus]");
     (preferred && isVisible(preferred) ? preferred : focusables(el)[0] || el).focus();
   };
-  // Only the active modal owns descendant frame listeners. Navigations
-  // replace Document objects; removed/replaced documents are disconnected,
-  // not retained or allowed to swallow keys after the overlay closes.
   const frameScopes=new Map(),blockedFrames=new Map();
   const restoreFrame=frame=>{
     const state=blockedFrames.get(frame);if(!state)return;
@@ -135,8 +123,6 @@
         if(declaresInaccessible(frame)){blocked.add(frame);continue;}
         const doc=frameDoc(frame);
         if(!doc){blocked.add(frame);continue;}
-        // A previously isolated frame can navigate to a same-origin page.
-        // Restore its own authored focus/pointer properties before using it.
         restoreFrame(frame);
         needed.add(doc);visit(doc);
       }
@@ -154,15 +140,11 @@
       observer.observe(doc.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["src","srcdoc","sandbox"]});
       frameScopes.set(doc,observer);
     }
-    // Removing the currently focused embedded frame can return focus to
-    // the parent BODY without a focusin event. Restore modal ownership.
     if(recoverFocus&&current?.el.isConnected&&!within(activeDeep(),current.el))focusFirst(current.el);
   };
   function onFrameLoad(ev){
     if(top()&&isFrame(ev.target)&&within(ev.target,top().el))refreshFrameScope();
   }
-  // Resolve ordinary CSS-hidden frames without flattening flex/grid. Only
-  // suspend display declarations for the measurement and immediately restore.
   const recoverDisplay = el => {
     if(getComputedStyle(el).display!=="none")return getComputedStyle(el).display;
     const saved = [], candidates=[];
@@ -252,8 +234,6 @@
       focusFirst(el);return true;
     }
     const layer=frames.get(el);
-    // Re-measure its own authored dimensions at the current viewport. Remove
-    // our transient hiding; author declarations and variables remain intact.
     const currentStyle=captureStyle(el,changed);
     currentStyle.set("display",layer.originalStyle.get("display"));
     layer.originalStyle=currentStyle;
@@ -274,11 +254,7 @@
     if(el.tabIndex<0)el.setAttribute("tabindex","-1");
     set(el,"display",display);set(el,"visibility","visible");set(el,"pointer-events","auto");
     set(el,"position","fixed");set(el,"inset","0");set(el,"margin","auto");
-    // Placement replaces the frame's own authored positioning transform;
-    // children retain their exact authored transforms and paint.
     for(const n of ["translate","rotate","scale","transform"])set(el,n,"none");
-    // The UA popover stylesheet must not introduce an unrequested border,
-    // padding, background or text colour on an otherwise plain HTML frame.
     for(const [n,v] of uaPaint)if(v&&getComputedStyle(el).getPropertyValue(n)!==v)set(el,n,v);
     set(el,"box-sizing","border-box");set(el,"min-width","0");set(el,"min-height","0");
     set(el,"max-width","100dvw");set(el,"max-height","100dvh");
@@ -289,8 +265,6 @@
     else if(record.placement==="right"){set(el,"left","auto");set(el,"margin-right","0")}
     else if(record.placement==="top"){set(el,"bottom","auto");set(el,"margin-top","0")}
     else if(record.placement==="bottom"){set(el,"top","auto");set(el,"margin-bottom","0")}
-    // A hidden ancestor in the author's document cannot be opened by moving
-    // its child alone. Do not leave a partially activated modal.
     try{el.showPopover()}catch{hide(layer);return false}
     for(const [n,v] of uaPaint)if(v&&getComputedStyle(el).getPropertyValue(n)!==v)set(el,n,v);
     if(!el.matches(":popover-open")||el.getBoundingClientRect().width<=0||el.getBoundingClientRect().height<=0){
@@ -354,8 +328,6 @@
   },true);
   function onKeydown(ev){
     const current=top();
-    // Listeners belong only to the current modal's same-origin browsing
-    // context tree. Ignore stale events after navigation/removal.
     if(ev.target?.ownerDocument!==document&&
       (!current||!frameScopes.has(ev.target?.ownerDocument)||!within(ev.target,current.el)))return;
     if(current && ev.key==="Escape"){
@@ -366,10 +338,6 @@
       const before=ev.shiftKey;
       const wrapping=!list.length||at<0||(before?at===0:at===list.length-1);
       const next=wrapping?(before?list.at(-1):list[0]):list[at+(before?-1:1)];
-      // Keep Chromium's native sequential order within each document
-      // (radio groups, native inputs, etc). Cross-document transitions and
-      // modal boundaries must be explicit: TAB does not bubble out of a
-      // child frame and otherwise can land on the parent BODY.
       if(wrapping||next?.ownerDocument!==active?.ownerDocument||isFrame(next)||isFrame(active)){
         ev.preventDefault();ev.stopImmediatePropagation();
         (next||current.el).focus();
@@ -389,8 +357,6 @@
   document.addEventListener("keydown",onKeydown,true);
   document.addEventListener("focusin",onFocusin,true);
   document.addEventListener("load",onFrameLoad,true);
-  // An authored DOM removal cannot leave the page inert, and dynamic
-  // iframe insertions/navigation update the active context tree.
   new MutationObserver(()=>{
     while(top()&&!top().el.isConnected)close();
     if(top())refreshFrameScope();

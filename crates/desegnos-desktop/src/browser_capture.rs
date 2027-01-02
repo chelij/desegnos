@@ -140,13 +140,38 @@ impl Drop for CaptureDir {
     }
 }
 
+pub fn path_to_file_url(path: &Path) -> Result<String, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Could not resolve current directory: {e}"))?
+            .join(path)
+    };
+    let clean = strip_windows_verbatim_path(&absolute);
+    url::Url::from_file_path(&clean)
+        .map(String::from)
+        .map_err(|()| format!("Could not build a file URL for {}", clean.display()))
+}
+
+fn strip_windows_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn capture_html_to_png(input: &CaptureInput<'_>) -> Result<Vec<u8>, String> {
     let browser = find_headless_browser()
         .ok_or_else(|| "No headless Chromium/Chrome binary found on PATH.".to_owned())?;
     let temp = CaptureDir::new()?;
     let index = stage_document(temp.path(), input, false)?;
     let out_png = temp.path().join("capture.png");
-    let url = format!("file://{}", index.display());
+    let url = path_to_file_url(&index)?;
     let output = Command::new(&browser)
         .args([
             "--headless=new",
@@ -175,7 +200,7 @@ pub fn capture_html_to_pdf(input: &CaptureInput<'_>) -> Result<Vec<u8>, String> 
     let temp = CaptureDir::new()?;
     let index = stage_document(temp.path(), input, true)?;
     let out_pdf = temp.path().join("capture.pdf");
-    let url = format!("file://{}", index.display());
+    let url = path_to_file_url(&index)?;
     let output = Command::new(&browser)
         .args([
             "--headless=new",
@@ -265,7 +290,7 @@ pub fn capture_slides_to_pdf(
     std::fs::write(&deck_path, deck_html.as_bytes())
         .map_err(|e| format!("Failed writing deck.html: {e}"))?;
     let out_pdf = temp.path().join("deck.pdf");
-    let url = format!("file://{}", deck_path.display());
+    let url = path_to_file_url(&deck_path)?;
     let output = Command::new(&browser)
         .args([
             "--headless=new",
@@ -399,9 +424,6 @@ fn is_pdf_page_object(obj: &[u8]) -> bool {
     has_page && !is_pages && find_bytes(obj, b"/MediaBox").is_some()
 }
 
-/// Deduplicates identical `/Subtype /Image` XObjects in a classic-xref PDF
-/// (such as multi-slide Chromium `--print-to-pdf` output) and normalizes
-/// `/MediaBox` to exact `px * 0.75` point dimensions.
 pub(crate) fn deduplicate_pdf_image_xobjects(
     pdf: Vec<u8>,
     expected_sizes: &[(u32, u32)],
@@ -422,7 +444,6 @@ pub(crate) fn deduplicate_pdf_image_xobjects(
     };
     let trailer_bytes = &pdf[trailer_pos..trailer_pos + startxref_rel];
 
-    // Parse classic xref table entries.
     let xref_text = match std::str::from_utf8(&pdf[xref_pos..trailer_pos]) {
         Ok(t) => t,
         Err(_) => return pdf,
@@ -470,7 +491,6 @@ pub(crate) fn deduplicate_pdf_image_xobjects(
         return pdf;
     }
 
-    // Extract each indirect object slice in offset order.
     let mut by_offset: Vec<(usize, usize)> = offsets.iter().map(|(&n, &o)| (o, n)).collect();
     by_offset.sort_unstable();
     let header_end = by_offset[0].0;
@@ -484,8 +504,6 @@ pub(crate) fn deduplicate_pdf_image_xobjects(
         objects.insert(obj_num, pdf[start..end].to_vec());
     }
 
-    // Two passes: first pass deduplicates leaf images (e.g. /SMask), second pass
-    // deduplicates parent images whose /SMask refs now point to the same canonical object.
     let mut aliases: BTreeMap<usize, usize> = BTreeMap::new();
     for _ in 0..2 {
         let mut seen: std::collections::HashMap<(Vec<u8>, Vec<u8>), usize> =
@@ -536,7 +554,6 @@ pub(crate) fn deduplicate_pdf_image_xobjects(
         return pdf;
     }
 
-    // Rebuild PDF with deduplicated references, exact MediaBoxes, and fresh xref table.
     let mut out = Vec::with_capacity(pdf.len());
     out.extend_from_slice(&pdf[..header_end]);
     let mut new_offsets: BTreeMap<usize, usize> = BTreeMap::new();
@@ -548,7 +565,6 @@ pub(crate) fn deduplicate_pdf_image_xobjects(
         if let Some((dict_part, stream_part, tail_part)) = split_pdf_obj_stream(obj_bytes) {
             let rewritten_dict = rewrite_pdf_refs(dict_part, &aliases);
             out.extend_from_slice(&rewritten_dict);
-            // Preserve the exact delimiter after `stream` (`\r\n` or `\n`).
             let stream_kw = find_bytes(obj_bytes, b"stream").unwrap();
             let body_start = obj_bytes.len() - tail_part.len() - stream_part.len();
             out.extend_from_slice(&obj_bytes[stream_kw..body_start]);
@@ -1545,10 +1561,26 @@ pub(crate) const DOM_PAINT_WALKER_CORE_JS: &str = r#"
     if (cs.clipPath && cs.clipPath !== 'none') flagUnsupported(`clip-path (${cs.clipPath}) on document root`);
   }
   const nodes = unsupported ? [] : collectContext(document.body, false);
-  const bodyBg = getComputedStyle(document.body).backgroundColor || '';
+  const isOpaqueOrVisible = c => c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent';
+  const htmlCs = getComputedStyle(document.documentElement);
+  const bodyCs = getComputedStyle(document.body);
+  if ((htmlCs.backgroundImage && htmlCs.backgroundImage !== 'none')
+      || (bodyCs.backgroundImage && bodyCs.backgroundImage !== 'none')) {
+    flagUnsupported('root or body background-image');
+  }
+  const htmlBg = htmlCs.backgroundColor || '';
+  const bodyBg = bodyCs.backgroundColor || '';
+  if (isOpaqueOrVisible(htmlBg) && isOpaqueOrVisible(bodyBg) && htmlBg !== bodyBg) {
+    const br = document.body.getBoundingClientRect();
+    if (br.left > 0.5 || br.top > 0.5 || br.right < innerWidth - 0.5 || br.bottom < innerHeight - 0.5) {
+      flagUnsupported('distinct html and body canvas backgrounds');
+    }
+  }
   const pageEl = document.querySelector('.desegnos-page');
   const pageBg = pageEl ? getComputedStyle(pageEl).backgroundColor : '';
-  const bg = (pageBg && pageBg !== 'rgba(0, 0, 0, 0)' && pageBg !== 'transparent') ? pageBg : bodyBg;
+  const bg = isOpaqueOrVisible(pageBg)
+    ? pageBg
+    : (isOpaqueOrVisible(htmlBg) ? htmlBg : bodyBg);
   return JSON.stringify({ background: bg, unsupported, fontFaces, nodes });
 })()
 "#;
@@ -1649,7 +1681,6 @@ pub(crate) fn finalize_dom_svg_dump(
     if let Some(reason) = check_rust_dom_paint_coverage(&dump.nodes) {
         return Err(format!("Unsupported CSS feature for vector SVG: {reason}"));
     }
-    // Inline relative asset image hrefs and @font-face URLs as data URIs so the SVG is 100% self-contained.
     inline_dom_paint_assets(&mut dump.nodes, assets);
     inline_font_face_assets(&mut dump.font_faces, assets);
     let bg = if dump.background.trim().is_empty() {
@@ -1691,7 +1722,7 @@ fn capture_html_to_vector_svg(input: &CaptureInput<'_>, fallback_bg: &str) -> Re
         scale: 1.0,
     };
     let index_path = stage_document(temp.path(), &walker_input, false)?;
-    let url = format!("file://{}", index_path.display());
+    let url = path_to_file_url(&index_path)?;
     let output = Command::new(&browser)
         .args([
             "--headless=new",
@@ -1754,6 +1785,7 @@ pub(crate) fn social_code_svg(
             &desegnos_core::page_file(page).to_lowercase(),
             (width, height),
             &page.background,
+            page.color_scheme() == "dark",
         ) {
             Ok(svg) => Ok(svg),
             Err(cef_err) if cef_err.contains("Unsupported CSS feature for vector SVG:") => {
@@ -1794,6 +1826,108 @@ pub(crate) fn social_code_svg(
     (
         wrap_png_as_svg(png_bytes, width, height),
         Some("Embedded a raster image in SVG because vector export was unavailable.".into()),
+    )
+}
+
+pub fn render_presenter_notes_pdf(
+    project: &desegnos_core::Project,
+    plan: &desegnos_core::ExportPlan,
+) -> Result<Option<Vec<u8>>, String> {
+    let requested: std::collections::BTreeSet<_> =
+        plan.pages.iter().map(|page| page.page_id).collect();
+    let slides: Vec<&desegnos_core::Page> = desegnos_core::slide_order(project)
+        .into_iter()
+        .filter(|page| {
+            page.included
+                && page.output == desegnos_core::OutputType::Slide
+                && requested.contains(&page.id)
+        })
+        .collect();
+    let has_notes = slides.iter().any(|page| {
+        project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .get(&page.id)
+            .is_some_and(|note| !note.trim().is_empty())
+    });
+    if !has_notes {
+        return Ok(None);
+    }
+    let html = presenter_notes_document_html(project, &slides);
+    if let Some(browser) = find_headless_browser() {
+        let temp = CaptureDir::new()?;
+        let html_path = temp.path().join("notes.html");
+        let pdf_path = temp.path().join("notes.pdf");
+        std::fs::write(&html_path, html.as_bytes())
+            .map_err(|e| format!("Could not stage presenter notes HTML: {e}"))?;
+        let url = path_to_file_url(&html_path)?;
+        let output = Command::new(&browser)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-pdf-header-footer",
+                &format!("--print-to-pdf={}", pdf_path.display()),
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("Could not run headless browser for presenter notes PDF: {e}"))?;
+        if output.status.success() && pdf_path.is_file() {
+            return std::fs::read(&pdf_path)
+                .map(Some)
+                .map_err(|e| format!("Could not read generated presenter notes PDF: {e}"));
+        }
+    }
+    crate::canvas_capture::print_html_to_pdf_cef(&html).map(Some)
+}
+
+fn escape_notes_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn presenter_notes_document_html(
+    project: &desegnos_core::Project,
+    slides: &[&desegnos_core::Page],
+) -> String {
+    let total = slides.len();
+    let mut sections = String::new();
+    for (index, page) in slides.iter().enumerate() {
+        let note = project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .get(&page.id)
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("No presenter notes.");
+        let heading = format!("Slide {} / {} - {}", index + 1, total, page.name);
+        sections.push_str(&format!(
+            "<section class=\"slide\"><h1>{}</h1><div class=\"note\">{}</div></section>\n",
+            escape_notes_html_text(&heading),
+            escape_notes_html_text(note),
+        ));
+    }
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
+         @page {{ size: letter; margin: 18mm; }}\
+         body {{ font-family: system-ui, -apple-system, \"Noto Sans\", \"Noto Sans CJK JP\", \"Noto Sans CJK SC\", \"DejaVu Sans\", sans-serif; font-size: 11pt; line-height: 1.5; color: #111; margin: 0; }}\
+         .slide {{ break-before: page; page-break-before: always; }}\
+         .slide:first-child {{ break-before: auto; page-break-before: auto; }}\
+         h1 {{ font-size: 14pt; font-weight: 600; margin: 0 0 12pt; }}\
+         .note {{ white-space: pre-wrap; overflow-wrap: anywhere; }}\
+         </style></head><body>{sections}</body></html>"
     )
 }
 
@@ -2004,7 +2138,6 @@ mod tests {
         let original_css = generated.css.clone();
         project.pages[0].sizes[0].replace_file_code(Some(generated.into()));
 
-        // Update light Brand to #334455 and add dark Brand #ddeeff without editing stored CSS.
         project.styles.colours[0].value = "#334455".into();
         project.styles.tokens.dark_colours.push(desegnos_core::ColourStyle {
             id: brand_id,
@@ -2373,7 +2506,6 @@ mod tests {
             )
             .unwrap();
 
-        // Reorder master children ([Title, CTA] -> [CTA, Title]), update master fill and slot text.
         let master = &mut project.linked.get_mut(&def_id).unwrap().master;
         master.style.fill = Some("#123456".into());
         master.children.reverse();
@@ -2442,8 +2574,6 @@ mod tests {
         let Some(browser) = find_headless_browser() else {
             return;
         };
-        // Case 1: materialize_model_slots (Code -> Format on an existing authored layout)
-        // must stamp `data-slot` on nested children of a linked model placeholder.
         let mut project = desegnos_core::Project::new(
             "DES-171 Materialize + Markerless".into(),
             desegnos_core::Viewport {
@@ -2527,8 +2657,6 @@ mod tests {
             materialized.html
         );
 
-        // Case 2: Already-saved MARKERLESS HTML (no data-slot), identical labels ("Action"),
-        // second button gets id="custom-cta" + click listener + #pricing URL, then swap both buttons.
         let mut markerless_html = materialized
             .html
             .replace(&format!(" data-slot=\"{btn_a_slot_id}\""), "")
@@ -2553,7 +2681,6 @@ mod tests {
             )
             .unwrap();
 
-        // Add #pricing URL to the second button via SetComponentOverrides (pre-edit stamping binds data-slot!).
         let mut overrides = desegnos_core::ComponentOverrides::default();
         overrides.children.insert(
             btn_b_slot_id,
@@ -2576,7 +2703,6 @@ mod tests {
             )
             .unwrap();
 
-        // Swap the two buttons on the master.
         project.linked.get_mut(&def_id).unwrap().master.children.reverse();
 
         let doc = desegnos_core::CanvasDocument::for_page(&project, page_id).unwrap();
@@ -2620,7 +2746,6 @@ mod tests {
             desegnos_core::Appearance::Light,
         )
         .unwrap();
-        // Page 0: code-only Social page with a red CSS-authored badge.
         let code_only_id = project.home_page_id;
         project.pages[0].name = "Code Social".into();
         project.pages[0].output = desegnos_core::OutputType::Image;
@@ -2633,7 +2758,6 @@ mod tests {
             .into(),
         ));
 
-        // Page 1: mixed model layer + CSS-authored badge Social page.
         let mixed_id = uuid::Uuid::new_v4();
         let mut box_el = desegnos_core::empty_element(
             desegnos_core::ElementKind::Box,
@@ -2731,7 +2855,6 @@ mod tests {
             desegnos_core::CanvasTemplate::SlideDeck,
         )
         .unwrap();
-        // 16x16 solid PNG shared across all 3 slides.
         let mut img_buf = image::RgbaImage::new(16, 16);
         for px in img_buf.pixels_mut() {
             *px = image::Rgba([32, 128, 220, 255]);
@@ -2779,7 +2902,6 @@ mod tests {
         let pdf = rendered.get("slides.pdf").expect("slides.pdf");
         assert!(pdf.starts_with(b"%PDF-"));
 
-        // Verify only 1 Image XObject exists across all 3 slides (shared resource deduplication).
         let image_xobjects = pdf
             .windows(b"/Subtype /Image".len())
             .filter(|w| *w == b"/Subtype /Image")
@@ -2793,7 +2915,6 @@ mod tests {
             "expected shared image across 3 slides to deduplicate to 1 PDF Image XObject, got {image_xobjects}"
         );
 
-        // Verify selectable text via pdftotext when available.
         let temp = CaptureDir::new().unwrap();
         let pdf_path = temp.path().join("slides.pdf");
         std::fs::write(&pdf_path, pdf).unwrap();
@@ -2851,7 +2972,6 @@ mod tests {
         })
         .unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgba8();
-        // Pixel inside the purple master marker at (80+60, 55+40) = (140, 95) must be #9333ea (147, 51, 234).
         let px = img.get_pixel(140, 95).0;
         assert!(
             (i16::from(px[0]) - 147).abs() <= 4
@@ -2898,7 +3018,6 @@ mod tests {
         ));
         deck.styles.slide_deck.master_page_id = Some(master_id);
 
-        // 1. Live editor doc: destination slide's .stamp stays at x=20..100 (not shifted by master CSS).
         let doc = desegnos_core::CanvasDocument::for_editor_page(&deck, slide1_id).unwrap();
         let png = capture_html_to_png(&CaptureInput {
             html: &doc.html,
@@ -2919,7 +3038,6 @@ mod tests {
             "destination .stamp at (60,60) was shifted by master CSS: got {dest_px:?}"
         );
 
-        // 2. Slide PDF /MediaBox must be exact 480 × 397.5 pt (640×530 * 0.75).
         let plan = desegnos_core::plan_export(&deck, &[slide1_id], uuid::Uuid::new_v4()).unwrap();
         let (rendered, warnings) = render_static(&deck, &plan, true, false);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
@@ -2970,8 +3088,6 @@ mod tests {
             red_pos < blue_pos,
             "blue overlay must be painted after red layer in SVG: {svg}"
         );
-        // Rasterize emitted SVG in Chromium and check overlap pixel (100,100) is opaque blue,
-        // orb center (280,100) is red, and orb corner (224,44) outside circle is transparent.
         let svg_html = format!("<!doctype html><html><body style=\"margin:0;background:transparent\">{svg}</body></html>");
         let png = capture_html_to_png(&CaptureInput {
             html: &svg_html,
@@ -3115,7 +3231,6 @@ mod tests {
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&red_buf)
         );
-        // 10x10 solid blue PNG for object-fit:contain inside a 100x40 box (must leave left/right white padding).
         red_img = image::RgbaImage::from_pixel(10, 10, image::Rgba([37, 99, 235, 255]));
         let mut blue_buf = Vec::new();
         image::DynamicImage::ImageRgba8(red_img)
@@ -3217,7 +3332,6 @@ mod tests {
             );
         }
 
-        // Unsupported multi-layer gradient must explicitly warn when falling back to raster SVG.
         let mut proj = desegnos_core::Project::untitled(
             "Fallback Warn".into(),
             desegnos_core::Appearance::Light,
@@ -3252,8 +3366,6 @@ mod tests {
         if find_headless_browser().is_none() {
             return;
         }
-        // 1. Plain underline + tight-clipped text (with real embedded @font-face TTF if present)
-        // must export as pure vector SVG with exact post-font-load vertical ink bounds.
         let mut font_face_css = String::new();
         let mut font_family = "sans-serif";
         for candidate in [
@@ -3342,8 +3454,6 @@ mod tests {
             "SVG text vertical bounds shifted after font load: ref=({ry0}..{ry1}), svg=({sy0}..{sy1})\nsvg={svg}"
         );
 
-        // 2. Styled pink dashed offset underline must trigger explicit warned raster fallback
-        // instead of silently dropping dash/offset/thickness.
         let mut proj = desegnos_core::Project::untitled(
             "Styled Underline".into(),
             desegnos_core::Appearance::Light,
@@ -3378,8 +3488,6 @@ mod tests {
         if find_headless_browser().is_none() {
             return;
         }
-        // 1. Supported typography fixture: letter-spacing:8px, word-spacing:16px, text-transform:uppercase/capitalize/lowercase,
-        // and plain control stay pure vector SVG and match Chromium pixel ink bounds.
         let html = r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
             <div class="spaced">Spacing test</div>
             <div class="upper">uppercase test</div>
@@ -3474,8 +3582,6 @@ mod tests {
             );
         }
 
-        // 2. Unmodeled CSS features (text-shadow, dashed border, writing-mode, -webkit-text-stroke)
-        // must explicitly warn and match browser pixels via raster-in-SVG fallback instead of silently dropping effects.
         for (name, extra_css, expected_reason) in [
             ("TextShadow", ".box{font:700 32px sans-serif;text-shadow:4px 4px 0 #ff0055;}", "text-shadow"),
             ("DashedBorder", ".box{width:120px;height:80px;border:4px dashed #2563eb;}", "border-style"),
@@ -3519,7 +3625,6 @@ mod tests {
         if find_headless_browser().is_none() {
             return;
         }
-        // Build an asymmetric 80x56 RGBA PNG asset (translucent pink top-left, opaque blue bottom-right).
         let mut asym = image::RgbaImage::new(80, 56);
         for y in 0..56 {
             for x in 0..80 {
@@ -3547,11 +3652,6 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&asym_png)
         );
 
-        // 1. Supported positive contract:
-        // - text-transform: capitalize on `hyphen-words <span>punctuation</span>` and `foo<span>bar</span>`
-        // - auto-kerning + plain/positive/negative word-spacing on DejaVu Serif
-        // - placed <img> with asymmetric 80x56 RGBA PNG
-        // - axis-aligned polygon(...) and circle(...) clip-paths on translucent linear gradient
         let html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
                 <div class="cap-span">hyphen-words <span>punctuation</span></div>
@@ -3641,11 +3741,6 @@ mod tests {
             "supported vector SVG diverged from browser PNG: {mismatch_gt2} px >2 channel steps (max step {max_step})"
         );
 
-        // 2. Unsupported paint combinations from Comment #25 MUST trigger warned exact raster fallback:
-        // - spaced uppercased inline ::after
-        // - font-kerning: none on AVAVA ToBy AWAY (64px DejaVu Serif)
-        // - asymmetric 80x56 RGBA URL asset in 300x150 box with background-size: auto (repeat and no-repeat)
-        // - slanted polygon(...) clipping a translucent linear gradient
         let cases = [
             (
                 "PseudoAfterText",
@@ -3738,7 +3833,6 @@ mod tests {
         use base64::Engine as _;
         use image::ImageEncoder as _;
 
-        // Asymmetric wide 80x56 RGBA asset (4 distinct quadrants: translucent pink, emerald, amber, opaque blue).
         let make_quadrant_uri = |w: u32, h: u32| -> String {
             let mut im = image::RgbaImage::new(w, h);
             for y in 0..h {
@@ -3764,12 +3858,6 @@ mod tests {
         let wide_uri = make_quadrant_uri(80, 56);
         let tall_uri = make_quadrant_uri(56, 96);
 
-        // 1080x1080 Social Image layout exercising:
-        // - wide 80x56 in 300x150 box (aspect 1.428 in 2.0 box: crops vertically on cover, pads horizontally on contain)
-        //   at default (omitted -> 0% 0%), 50% 50% (center), and 100% 100% (bottom right), both cover & contain
-        // - tall 56x96 in 200x160 box (aspect 0.583 in 1.25 box) + wide 80x56 in tall 140x240 box (crops horizontally on cover, pads vertically on contain)
-        // - rounded border-radius: 24px + axis-aligned clip-path: circle(50% at 50% 50%)
-        // - <img> object-fit: cover & contain at 0% 0% and 100% 100%
         let html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
                 <div class="b cov-tl"></div>
@@ -3869,7 +3957,6 @@ mod tests {
             "1080x1080 image crop alignments diverged from browser PNG: {mismatch_gt2} px >2 channel steps (max step {max_step})"
         );
 
-        // Non-cardinal offset (e.g. `background-position: 25% 75%` or `12px 20px`) MUST warn with `background-position` and use exact raster fallback!
         let mut proj = desegnos_core::Project::untitled(
             "ArbitraryBgOffset".into(),
             desegnos_core::Appearance::Light,
@@ -4070,12 +4157,6 @@ mod tests {
         let wide_uri = make_quadrant_uri(80, 56);
         let tall_uri = make_quadrant_uri(56, 96);
 
-        // Transparent 1080x1080 artboard exercising:
-        // - Exact Comment #33 Repro 1 at (40,535): 300x150 box, `padding:20px; box-sizing:border-box; background-origin:content-box; background-clip:content-box; background-size:cover; background-position:0% 0%`
-        //   -> pixel (45,545) MUST stay [0,0,0,0]!
-        // - Exact Comment #33 Repro 2 at (370,535): 250x130 `<img>`, `object-fit:cover; object-position:right bottom; padding:20px; box-sizing:border-box`
-        //   -> pixel (375,540) MUST stay [0,0,0,0]!
-        // - Borders + padding + border-radius across `cover` and `contain` and `background-origin` / `background-clip` (`content-box`, `padding-box`, `border-box`) + `<img>` `contain`/`cover`/`fill`
         let html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
                 <div class="codex-bg-pad"></div>
@@ -4188,10 +4269,6 @@ mod tests {
             "padded/bordered/clipped image boxes diverged from transparent PNG: {mismatch_gt2} px >2 channel steps (max step {max_step})"
         );
 
-        // Part B: Unequal + oversized non-overlapping outer/inner border-radius combinations that STAY vector (0 warnings, <= 10 px >2 steps):
-        // - unequal non-overlapping radii on border-box (`8px 24px 48px 16px`)
-        // - oversized pill radius (`999px` on 300x150 -> `f = 150/1998`)
-        // - unequal radii + border + padding where inner radii fit inside content-box (`12px 24px 36px 20px; border:4px; padding:10px`) on both `background-clip:content-box` and `<img>`
         let vec_radii_html = format!(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body>
                 <div class="c1"></div>
@@ -4246,8 +4323,6 @@ mod tests {
             .count();
         assert!(gt2_b <= 10, "non-overlapping unequal/oversized rounded boxes diverged: {gt2_b} px >2 steps");
 
-        // Part C: Exact Comment #37 overlapping inner-radius repros + percentage border-radius on non-square box MUST fail closed
-        // with an explicit raster warning and pixel-identical RGBA match to PNG (0 px diff, including (296,630) and (578,614))!
         for (case_name, case_html, case_css, expected_reason, check_coords) in [
             (
                 "Comment37OverlappingInnerRadii",

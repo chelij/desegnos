@@ -1,4 +1,3 @@
-//! Layout representation used only by tests of retired file formats.
 use super::{BoundaryKind, RootElements};
 use crate::SharedPageCode;
 use uuid::Uuid;

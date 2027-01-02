@@ -1,4 +1,3 @@
-// Run through gpui-editor.mjs --drag-pick --entry on a private display.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -32,8 +31,6 @@ export async function verifyDragPick({input,shot,key,window,visibleArtboard,pixe
   const to = {x:from.x+74,y:from.y+15};
   const drag = (hold = 0) => input({action:'drag',from,to,hold,
     path:[from,{x:from.x+5,y:from.y+1},to]});
-  // Scan below the floating selection bar (whose fill swatch shares `paint`)
-  // so the union bound measures only the moved artwork box itself.
   const position = async () => (await pixelBounds([paint],{top:base.y-4,tolerance:3}))[0];
   const shifted = (box,px) => box && Math.abs(box.x-base.x-px)<=5;
   const wait = async (predicate,why,timeout = 3000) => {
@@ -62,7 +59,6 @@ export async function verifyDragPick({input,shot,key,window,visibleArtboard,pixe
   await delay(450);
   await key('z',['Control']);
   await wait(box=>shifted(box,0),'The quick drag must also be one Undo');
-  // A real press on empty canvas must still show the marquee while held.
   await key('Escape');
   const blank = {x:from.x-85,y:from.y-55}, corner = {x:from.x-20,y:from.y-12};
   const sample = {x:blank.x+21,y:blank.y+13};
@@ -73,8 +69,6 @@ export async function verifyDragPick({input,shot,key,window,visibleArtboard,pixe
     await delay(625);
     assert.notDeepEqual(await canvasPixel(sample),bare,'Dragging blank canvas must still show the marquee fill');
   } finally { await selecting; }
-  // DES-255: middle-button drag in Cursor must pan both over authored artwork
-  // and on blank canvas, then stop moving after release.
   await key('Escape');
   await delay(150);
   const pageBounds = async () => (await pixelBounds([paper], {tolerance: 3}))[0];
@@ -113,9 +107,6 @@ export async function verifyDragPick({input,shot,key,window,visibleArtboard,pixe
   );
   await cefBrowser(worker);
 
-  // DES-265: two-tab switch must restore Project A's artwork cleanly (never blank),
-  // and switching tabs while a delayed CEF pick / held drag is in flight must
-  // discard the in-flight gesture without mutating either tab.
   const tab1 = {x: window.x + 175, y: window.y + 22};
   await key('n', ['Control']);
   await delay(1000);
@@ -124,7 +115,7 @@ export async function verifyDragPick({input,shot,key,window,visibleArtboard,pixe
 
   const crossTabDrag = input({action: 'drag', from, to, hold: 900, path: [from, {x: from.x + 10, y: from.y + 2}, to]});
   try {
-    await delay(80); // While delayed CEF pick / held drag is in flight, switch to a new tab.
+    await delay(80);
     await key('n', ['Control']);
     await delay(500);
   } finally { await crossTabDrag; }

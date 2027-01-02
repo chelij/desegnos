@@ -52,7 +52,6 @@ export async function verifyMaskModifier({folder,path,input,shot,key,window,pixe
    let result=await pixels('clipped-text',[[185,65],[815,65],[780,190]]);assert.ok(result.every(v=>near(v,[36,54,73],12)),'background outside glyphs transparent '+JSON.stringify(result));
    await undo(initial);await redo(clipped);
    if(process.env.GPUI_EDITOR_MASK_MODE==='image-stack'){
-      // Actual Fill overlays remain editable while glyph clipping is active.
       await target(260,130);await add('Fill overlay');let added=await save(clipped);
       assert.ok(source(added).c.includes('--desegnos-fill-overlay-')&&source(added).h.includes('data-d-text-clip'));
       await target(260,130);let overlay=await find('Overlay 1');
@@ -66,7 +65,6 @@ export async function verifyMaskModifier({folder,path,input,shot,key,window,pixe
       clipped=normalColour;snapshot('clipped-stack');await writeFile(join(folder,'clipped-stack-source.json'),JSON.stringify(source(clipped)));
    }
 
-   // Restore via real remove control, not keyboard.
    await target(260,130);let row=await find('Clip to text');await click(dock.right-24,row.top+row.height/2);await delay(550);let restored=await save(clipped);assert.ok(!source(restored).h.includes('data-d-text-clip'));if(process.env.GPUI_EDITOR_MASK_MODE==='image-stack'){assert.ok(source(restored).c.includes('circle at 25% 40%')&&source(restored).c.includes('#12ab34'),'remove restores normal colour without flattening image and gradient layers');await shot('restored-stacked-text');}else assert.ok((await pixels('restored-text',[[185,65],[815,65],[780,190]])).every((v,i)=>near(v,before[i],12)));
    await undo(clipped);await redo(restored);await undo(clipped);await reopen(clipped,'text-clipped');
  }else{
@@ -75,8 +73,6 @@ export async function verifyMaskModifier({folder,path,input,shot,key,window,pixe
    if(animatedGeometry){
       const refusal=async label=>{await shot(label);const msg=await words(join(folder,label+'.png'),{left:window.x,top:window.y+30,right:window.x+window.width,bottom:window.y+window.height});assert.ok(phrase(msg,'Pause or remove the layer animation in Code before masking')||msg.some(w=>w.text==='animation')&&msg.some(w=>/pause/i.test(w.text))&&msg.some(w=>/masking/i.test(w.text)),'actionable animation refusal visible');assert.deepEqual(await save(),initial,'no mutation/history');};
       await refusal('animated-refusal-first');await delay(2500);await deselect();await target(200,330);await target(370,410,{modifiers:['Shift']});await add('Use as mask');await refusal('animated-refusal-second');
-      // Actually disable the animation in Code and resume masking, without
-      // mutating the fixture database or re-seeding the project.
       await deselect();const codeButton=async name=>{await shot(name);const bar=await words(join(folder,name+'.png'),{left:window.x,top:window.y+window.height-32,right:window.x+window.width,bottom:window.y+window.height});const b=phrase(bar,'Code');assert.ok(b,'Code status button');await at(b);await delay(450);};
       await codeButton('code-open');const edge=window.x+window.width-264-480;
       await click(edge+67,window.y+64);await delay(200);await click(edge+120,window.y+130);await key('End',['Control']);await key('Return');await input({action:'text',text:'#mask{animation:none!important}'});await delay(800);await shot('code-animation-disabled');
@@ -91,17 +87,12 @@ export async function verifyMaskModifier({folder,path,input,shot,key,window,pixe
    assert.ok(near(result[1],[35,182,85],15)&&near(result[2],[255,196,42],15),'mask interior displays image instead of shape');
    await undo(initial);await redo(masked);
    if(vectorMode){
-      // Standalone SVG's actual absolute containing block is an untagged
-      // main offset from the artboard. The wrapper uses the measured frame,
-      // not the outer AABB of the rotated child or an implicit origin of 0.
       const g=await geometry(masked);console.log('raw SVG mask frame',g);
       assert.ok(near(g.frame.slice(0,4),[317,373,200,150],0.1));
       assert.deepEqual(g.sourcePaint.slice(0,3),['0','hidden','none']);assert.equal(g.sourcePaint[3],'none','visible SVG descendant no longer intercepts pointer hits');
       await deselect();await target(380,425);let width=await find('Width');await shot('frame-inspector');let fields=await panel('frame-inspector-values');
       assert.ok(fields.some(w=>w.text==='200'&&Math.abs(w.top-width.top)<10),'fixed frame Width is 200, not hidden photo bounds');
       const dimensionText=execFileSync('python3',['-c',`from PIL import Image\nimport sys,subprocess\nim=Image.open(sys.argv[1]);x,y=int(sys.argv[2]),int(sys.argv[3]);im=im.crop((x,y,x+260,y+110)).resize((780,330));print(subprocess.check_output(['tesseract','stdin','stdout','--psm','6'],input=__import__('io').BytesIO().getvalue() if False else (lambda b:(im.save(b,format='PNG'),b.getvalue())[1])(__import__('io').BytesIO()),stderr=subprocess.DEVNULL).decode())`,join(folder,'frame-inspector-values.png'),String(dock.left),String(Math.round(width.top-15))],{encoding:'utf8'});assert.match(dimensionText,/Height[^0-9]*150\s+px/i,'fixed frame Height is 150');
-      // Inspector resize changes only the clipping frame, with a stable
-      // independent child position/dimensions and authored rotation.
       await click(width.left+110,width.top+width.height/2);await delay(200);await key('a',['Control']);await input({action:'text',text:'260'});await delay(200);await key('Return');await delay(500);
       let resized=await save(masked),r=await geometry(resized);console.log('mask frame inspector resize',r);assert.ok(Math.abs(r.frame[2]-260)<0.1,'mask width field commits measured border box');
       assert.deepEqual(r.photo.slice(4,7),g.photo.slice(4,7));assert.deepEqual(r.peer,g.peer);await undo(masked);await redo(resized);await undo(masked);
@@ -118,8 +109,6 @@ export async function verifyMaskModifier({folder,path,input,shot,key,window,pixe
 
    }
 
-   // Select the actual child through the Layer list, then drag its visible
-   // artwork; its CSS changes but group/clip remains.
    const innerX=vectorMode?365:300;
    await target(innerX,425);
    await shot('masked-selected');

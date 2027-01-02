@@ -25,14 +25,6 @@ macro_rules! platforms {
         pub const ENOATTR: ::libc::c_int = 0;
 
 
-        /// A constant indicating whether or not the target platform is supported.
-        ///
-        /// To make programmer's lives easier, this library builds on all platforms.
-        /// However, all function calls on unsupported platforms will return
-        /// `io::Error`s.
-        ///
-        /// Note: If you would like compilation to simply fail on unsupported platforms,
-        /// turn of the `unsupported` feature.
         pub const SUPPORTED_PLATFORM: bool = cfg!(any($($(target_os = $platform),*),*));
     }
 }

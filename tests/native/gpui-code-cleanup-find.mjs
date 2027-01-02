@@ -1,7 +1,3 @@
-// Real GPUI + CEF private-Xvfb verification for DES-65 (Code drawer Quick clean up
-// preserving live PageCode artwork + modern CSS while pruning dead rules/keyframes
-// with 1-step Undo/Redo) and DES-313 (multiline selection Ctrl+F crash fix and
-// 260px minimum-width 2-row header unclipped Apply/Close/Clean up controls).
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
@@ -62,8 +58,6 @@ export async function verifyCodeCleanupFind({folder, path, input, shot, key, win
   assert.match(process.env.DISPLAY ?? '', /^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
   assert.notEqual(process.env.DISPLAY, process.env.DESEGNOS_DESKTOP_DISPLAY);
 
-  // Keep the GTK clipboard owner alive through the physical paste. Never
-  // write a user clipboard; the private-display checks above are mandatory.
   const pastePrivate = async text => {
     const owner = spawn('python3', ['-c', `import ctypes as c,sys
 gtk=c.CDLL("libgtk-3.so.0")
@@ -145,7 +139,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.ok(desktopFiles(baseline).css.includes('.never-matches-dead-rule'));
   assert.ok(desktopFiles(baseline).css.includes('unusedDeadSpin'));
 
-  // 1. Open Code drawer (Ctrl+`) and drag splitter to minimum width (260px).
   await key('grave', ['Control']);
   await delay(450);
 
@@ -194,7 +187,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
       `Control '${label}' [${hit.left}, ${hit.left + hit.width}] clipped outside [${drawerLeft}, ${drawerRight}]`,
     );
   }
-  // Disabled Apply button renders its light-accent pill on row 1 with room to its right for Close (x).
   const [disabledApplyPill] = await pixelBounds([[152, 193, 232]], {...headerCrop, tolerance: 22});
   assert.ok(
     disabledApplyPill && disabledApplyPill.width >= Math.round(36 * dpi),
@@ -205,13 +197,11 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     `Room for Close (x) button to the right of Apply at 260px width: applyRight=${disabledApplyPill.x + disabledApplyPill.width}, drawerRight=${drawerRight}`,
   );
 
-  // 2. Switch to CSS tab at 260px width, select multiline CSS, and press Ctrl+F (DES-313 crash repro).
   const cssTab = phrase(headerWords, 'CSS');
   const click = pt => input({action: 'click', point: {x: Math.round(pt.x), y: Math.round(pt.y)}});
   await click({x: cssTab.left + cssTab.width / 2, y: cssTab.top + cssTab.height / 2});
   await delay(250);
 
-  // Focus editor body, make a local dirty draft edit at top, then select multiple lines and press Ctrl+F.
   await click({x: drawerLeft + Math.round(90 * dpi), y: headerCrop.bottom + Math.round(45 * dpi)});
   await delay(150);
   await key('Home', ['Control']);
@@ -219,12 +209,10 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   await delay(180);
   await key('a', ['Control']);
   await delay(150);
-  // Ctrl+F with the entire multiline stylesheet selected MUST NOT panic in shape_line!
   await key('f', ['Control']);
   await delay(400);
   await shot('multiline-ctrl-f-open');
 
-  // Prove the GPUI window and live CEF worker survived without crashing, and Find seeded single-line text!
   await cefBrowser(workerPid);
   await key('c', ['Control']);
   await delay(220);
@@ -238,13 +226,11 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   await delay(200);
   assert.equal(await clipboardText(), 'AAA BBB CCC DDD', 'Physical Find paste preserves each newline boundary');
 
-  // Escape dismisses Find bar and returns focus to Code editor with dirty draft intact; local Undo reverts dirty comment.
   await key('Escape');
   await delay(200);
   await key('z', ['Control']);
   await delay(220);
 
-  // 3. Open Clean up menu at 260px minimum width, verify menu is unclipped, and run Quick clean up (DES-65).
   const cleanupBtn = findControl(headerWords, 'Clean up');
   await click({x: cleanupBtn.left + cleanupBtn.width / 2, y: cleanupBtn.top + cleanupBtn.height / 2});
   await delay(300);
@@ -259,7 +245,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   await delay(500);
   await shot('after-quick-cleanup');
 
-  // Both Hero and Peer MUST remain painted on CefCanvas and present in saved PageCode!
   await assertLiveArtworkPainted('after Quick clean up');
   const cleanedSnap = await saveAndRead();
   const cleanedDesktop = desktopFiles(cleanedSnap);
@@ -269,7 +254,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.ok(!cleanedDesktop.css.includes('never-matches-dead-rule'), 'dead CSS rule removed');
   assert.ok(!cleanedDesktop.css.includes('unusedDeadSpin'), 'dead @keyframes removed');
 
-  // Canvas 1-step Undo / Redo across Quick clean up:
   await click({x: window.x + Math.round(120 * dpi), y: window.y + Math.round(120 * dpi)});
   await delay(180);
   await key('z', ['Control']);
@@ -283,7 +267,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   assert.ok(!desktopFiles(redoneSnap).css.includes('never-matches-dead-rule'), '1-step Redo reapplies cleanup');
   await assertLiveArtworkPainted('after Undo/Redo');
 
-  // 4. Physical Apply and Close (x) clicks at 260px minimum width!
   await click({x: drawerLeft + Math.round(90 * dpi), y: headerCrop.bottom + Math.round(45 * dpi)});
   await delay(150);
   await key('End', ['Control']);
@@ -305,7 +288,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
   const appliedSnap = await saveAndRead();
   assert.ok(desktopFiles(appliedSnap).css.includes('/* applied-at-260px */'), 'Physical click on Apply at 260px width committed draft');
 
-  // Physical click on Close (x) button at top-right of 260px Code drawer closes the drawer cleanly!
   const closeX = drawerRight - Math.round(18 * dpi);
   const closeY = liveApply.top + liveApply.height / 2;
   await click({x: closeX, y: closeY});

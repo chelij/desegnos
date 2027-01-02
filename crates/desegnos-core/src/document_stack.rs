@@ -1,6 +1,3 @@
-//! Reversible absolute positioning for a direct Stack child.
-//! A distinct marked rule overlays the original source. Removing it never
-//! rewrites shared or prior authored declarations, even after canvas drags.
 use crate::{BrowserLayerContainers, CascadeLens, CascadeState, CascadeWriter, Error, PageCode, Result, SharedPageCode};
 use crate::cascade::{DefaultCascadeSnapshot,modifier_source as with_stylesheet, verify_modifier_value as verified};
 use serde::{Deserialize, Serialize};
@@ -17,7 +14,6 @@ const LAYER_RECEIPT: &str = "/* desegnos-stack-override-layer */";
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct StackPin {
     pub left: f64, pub top: f64, pub width: f64, pub height: f64,
-    /// Parent needs a new containing block, as measured by the live DOM.
     pub parent_relative: bool,
 }
 
@@ -56,8 +52,6 @@ fn all_receipts(css: &str) -> Vec<(Uuid, Receipt)> {
     }).collect()
 }
 
-/// Remove modifier rules belonging to a deleted child or parent before
-/// generic selector cleanup, which otherwise could leave a parent rule.
 pub(crate) fn strip_removed_stack_modifiers(css: &str, removed: &std::collections::BTreeSet<Uuid>) -> String {
     let mut next = css.to_owned();
     for (id, r) in all_receipts(css) {
@@ -68,9 +62,6 @@ pub(crate) fn strip_removed_stack_modifiers(css: &str, removed: &std::collection
     for id in gap_ids(&next).into_iter().filter(|_|!removed.is_empty()) {
         if let Some((_,range))=gap_receipt(&next,id){
             if removed.contains(&id){next.replace_range(range,"");continue;}
-            // Remove stale exclusions from the generated sibling selectors.
-            // Removing the whole selector would silently clear the gap for
-            // every remaining item when an absolute/hidden child is deleted.
             let mut block=next[range.clone()].to_owned();
             if !removed.iter().any(|gone|block.contains(&gone.to_string())){continue;}
             for gone in removed{
@@ -88,9 +79,6 @@ pub(crate) fn strip_removed_stack_modifiers(css: &str, removed: &std::collection
     crate::document_ratio::cleanup_modifier_layer(&next)
 }
 
-/// HTML edits can remove a detached child without the Layers deletion
-/// path. Release its owned parent rule. A surviving detached child cannot
-/// silently keep a pin tied to a different containing block.
 pub(crate) fn reconcile_stack_modifiers(html:&str,css:&str)->Result<String> {
     let receipts=all_receipts(css);
     if receipts.is_empty() && gap_ids(css).is_empty() {return Ok(css.to_owned());}
@@ -109,9 +97,6 @@ pub(crate) fn reconcile_stack_modifiers(html:&str,css:&str)->Result<String> {
     Ok(strip_removed_stack_modifiers(css,&removed))
 }
 
-/// Copy a complete Stack subtree with its reversible modifier receipts.
-/// The paste destination determines whether a copied child still belongs
-/// to that Stack; a standalone copy must not change the old parent.
 pub(crate) fn take_stack_copy_receipts(
     css: &str, ids: &std::collections::BTreeSet<Uuid>,
 ) -> (String, Vec<String>) {
@@ -133,8 +118,6 @@ pub(crate) fn take_stack_copy_receipts(
     (rest,copied)
 }
 
-/// This is a generated receipt, not arbitrary user CSS: its UUIDs appear
-/// in the child and parent selectors and in the encoded saved placement.
 pub(crate) fn remap_stack_copy_receipt(css:&str, ids:&BTreeMap<Uuid,Uuid>) -> Option<String> {
     if let Some(mapped)=remap_gap_copy(css,ids){return Some(mapped);}
     let receipts=all_receipts(css);
@@ -150,10 +133,6 @@ pub(crate) fn remap_stack_copy_receipt(css:&str, ids:&BTreeMap<Uuid,Uuid>) -> Op
     Some(next)
 }
 
-/// Preserve a duplicate's modifier if it is still under the same
-/// containing Stack (or copied together with that Stack). If pasted
-/// elsewhere, carry only the child's ordinary absolute declaration, not
-/// a receipt or rule targeting a parent that was not pasted.
 pub(crate) fn remap_stack_copy_for_destination(
     css:&str, ids:&BTreeMap<Uuid,Uuid>, html:&str,
 ) -> Option<String> {
@@ -192,8 +171,6 @@ pub(crate) fn ensure_stack_copy_layer(css:&mut String, block:&str) {
 }
 
 fn selector(id: Uuid) -> String {
-    // Distinct from the ordinary managed selector: the position modifier
-    // must not overwrite the author's scoped declarations or vice versa.
     let suffix = format!(":not(#_):not(#_):not(#_):not(#desegnos-stack-{id})");
     format!("[data-d=\"{id}\"]{suffix},[data-desegnos-id=\"{id}\"]{suffix}")
 }
@@ -236,10 +213,6 @@ fn candidate(
     css
 }
 
-/// Move or resize the pinned absolute box through the same document
-/// placement transaction as other canvas artwork. Update only the selected
-/// modifier's owned insets/dimensions, never its authored transform or
-/// another positioning rule. This also handles layered important pins.
 pub(crate) fn place_ignored_stack(
     code: &mut PageCode, id: Uuid, before: crate::Rect, after: crate::Rect, width: f64,
 ) -> Result<bool> {
@@ -260,9 +233,6 @@ pub(crate) fn place_ignored_stack(
     if changes.is_empty() {return Ok(true);}
     let mut block=code.css[range.clone()].to_owned();
     let sel=selector(id);
-    // The modifier's rules have a distinctive exact generated selector.
-    // Restrict replacement to its own declarations, including inside
-    // its cascade override layer; the receipt and parent rules stay intact.
     let mut edits=Vec::new();
     for (start,_) in block.match_indices(&sel) {
         let body=start+sel.len()+1;
@@ -293,10 +263,6 @@ pub(crate) fn place_ignored_stack(
 }
 
 impl CascadeWriter {
-    /// Atomically append a separate per-element positioning rule while
-    /// retaining the prior cascade. Escalate only properties which need it
-    /// (or face a dormant important responsive rule) and verify the result
-    /// with the same Lens used by other inspector writers.
     pub fn ignore_stack(
         code:&mut PageCode, id:Uuid, parent:Uuid, width:f64, pin:StackPin,
         geometry: Option<&BrowserLayerContainers>,
@@ -324,9 +290,6 @@ impl CascadeWriter {
             ("margin-top","0px".into()), ("margin-bottom","0px".into()),
         ]))];
         if original.relative {
-            // Static positioning ignores inset declarations. Establishing a
-            // containing block must not activate those previously dormant
-            // offsets and move the Stack or its other children.
             groups.push((parent,BTreeMap::from([
                 ("position","relative".into()),
                 ("left","auto".into()), ("top","auto".into()),
@@ -344,9 +307,6 @@ impl CascadeWriter {
         for (target,decls) in &groups {
             for (prop,value) in decls {
                 if *target==id&&ratio_axis==Some(*prop) {
-                    // Store the measured numeric pin underneath the ratio
-                    // so × ratio restores detached sizing, but the live
-                    // automatic axis must win regardless of Add order.
                     important.insert((*target,(*prop).to_owned()));continue;
                 }
                 let g=if *target==id {geometry}else{None};
@@ -482,8 +442,6 @@ mod tests {
     }
 }
 
-/// Direct flex participation measured by the browser, not inferred from the
-/// compatibility artwork projection. Excluded children have no flex item.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all="camelCase")]
 pub struct StackFlow {
@@ -570,12 +528,9 @@ fn gap_box_term(lens:&DefaultCascadeSnapshot,id:Uuid,name:&str,side:usize,measur
     if !previous && px_number(resolved).zip(px_number(measured)).is_some_and(|(a,b)|(a-b).abs()>0.05){
         return Err(gap_error("A logical or computed spacing value cannot be preserved. Edit negative gap in Code."));
     }
-    // Physical and logical declarations share CSS cascade, while Lens
-    // exposes them separately. A stronger important logical declaration can
-    // win over the generated physical rule; explicitly decline it.
     let logical_axis=if side==1||side==3{"inline"}else{"block"};
     for logical in [format!("{name}-{logical_axis}"),format!("{name}-{logical_axis}-start"),format!("{name}-{logical_axis}-end")]{
-        if lens.has_direct(id,&logical){
+        if lens.get(id, &logical).is_some_and(|d| d.inline_important || d.raw_value.to_ascii_lowercase().contains("!important")) {
             return Err(gap_error("Logical spacing on the compensated axis needs an explicit physical margin or padding. Change it in Code before setting negative gap."));
         }
     }
@@ -587,21 +542,11 @@ fn gap_box_term(lens:&DefaultCascadeSnapshot,id:Uuid,name:&str,side:usize,measur
 }
 fn side_name(side:usize)->&'static str{["top","right","bottom","left"][side]}
 
-/// Derive a stable flex topology from canonical authored source. Unlike
-/// the initial live CEF packet, this path runs on a candidate document
-/// before it can be published. Refuse CSS that can change participation or
-/// basis outside the verified default state, rather than store stale margins.
 struct GapSourceFlow {
     flow:StackFlow,
-    // Only positively proved [hidden] toggles; dormant items can become
-    // participants without another editor transaction.
     hidden_toggle:Vec<Uuid>,
     dormant:Vec<StackFlowChild>,
 }
-/// Cached generated behaviour programs execute outside authored PageCode.
-/// Only the same proved read-only subset can accompany a checked gap.
-/// Hidden mutations require canonical selector receipts, so they are only
-/// supported when the actual author code owns the proved target.
 pub(crate) fn gap_safe_generated_behaviour(js:&str)->bool{
     let mut policy=runtime_policy::RuntimePolicy::default();
     policy.script(js,false)&&policy.hidden_targets.is_empty()
@@ -612,8 +557,6 @@ fn stack_runtime_policy(shared:&SharedPageCode,doc:&dom_query::Document)->Result
     if !policy.script(&shared.js,false){return Err(refuse())}
     for node in doc.select("script").nodes(){
         let mime=node.attr("type").map(|v|v.trim().to_ascii_lowercase()).unwrap_or_default();
-        // Only recognized inert blocks are exempt from proof. Unknown
-        // executable MIME aliases must not evade the parser.
         if !matches!(mime.as_str(),"application/json"|"application/ld+json"|"application/schema+json"|"importmap"|"speculationrules"|"text/plain"){
             if node.has_attr("src")||!policy.script(&node.text(),false){return Err(refuse())}
         }
@@ -629,8 +572,6 @@ fn stack_runtime_policy(shared:&SharedPageCode,doc:&dom_query::Document)->Result
             }
         }
     }
-    // A same-origin frame or an external executable can mutate its parent
-    // despite the local script being harmless.
     if doc.select("object,embed,[data-d-gap-overlay]").exists(){return Err(refuse())}
     if doc.select("iframe[src],iframe[srcdoc]").nodes().iter().any(|n|
         n.attr("sandbox").is_none_or(|s|s.split_ascii_whitespace().any(|v|v.eq_ignore_ascii_case("allow-same-origin")))){
@@ -657,9 +598,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
         if query==":root"{return node.node_name().as_deref()==Some("html")}
         doc.try_select(query).is_some_and(|set|set.nodes().iter().any(|n|n.id==node.id))
     };
-    // Direction and writing mode inherit through untagged wrappers (body,
-    // main, etc.). Test conditional selectors against the actual ancestors,
-    // not merely the editor layer index.
     for rule in &ast.rules {
         let conditional=rule.has_responsive_condition()||rule.has_scopes();
         let flow_change=rule.declarations.iter().any(|d|{
@@ -691,9 +629,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
         }
     }
     let policy=stack_runtime_policy(shared,&doc)?;
-    // The exact literal hidden toggles are representable with a live
-    // attribute selector, provided author CSS cannot reinterpret hidden
-    // or use it to mutate flow through another selector.
     if !policy.hidden_targets.is_empty(){
         if doc.select("link[rel~=stylesheet][href]").exists(){return Err(gap_error("Hidden toggles with external CSS cannot be verified. Set overlap in Code."))}
         for rule in &ast.rules{
@@ -705,7 +640,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
                 let selector=a.full_selector.to_ascii_lowercase();
                 (selector.contains("hidden")&&selector.contains('['))||selector.contains('\\')
             }){
-                // The conventional [hidden] reset only reinforces the UA.
                 if rule.selectors.iter().all(|a|a.full_selector.trim().eq_ignore_ascii_case("[hidden]"))
                     &&rule.declarations.iter().all(|d|d.property=="display"&&d.value.trim().eq_ignore_ascii_case("none")){continue;}
                 return Err(gap_error("Hidden-dependent CSS can change Stack flow. Set overlap in Code."))
@@ -713,9 +647,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
         }
     }
     let lens=DefaultCascadeSnapshot::new(shared,width);
-    // The parent/child flex properties must be static literals. A token
-    // can change position/direction/order across a viewport without a
-    // matching conditional declaration for the property itself.
     let literal=|layer:Uuid,prop:&str,default:&str|->Result<String>{
         let Some(d)=lens.get(layer,prop)else{return Ok(default.to_owned())};
         let raw=d.raw_value.trim().to_ascii_lowercase();
@@ -762,17 +693,16 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
     let wrap=literal(id,"flex-wrap","nowrap")?;
     let writing_mode=inherited_literal("writing-mode","horizontal-tb")?;
     let rtl=inherited_literal("direction","ltr")?=="rtl";
-    let box_sizing=literal(id,"box-sizing","content-box")?;
+    let box_sizing = match lens.get(id, "box-sizing").map(|d| d.resolved_value.trim().to_ascii_lowercase()) {
+        None => "content-box".to_owned(),
+        Some(v) if matches!(v.as_str(), "inherit" | "unset") => "border-box".to_owned(),
+        Some(v) => v,
+    };
     if !matches!(direction.as_str(),"row"|"row-reverse"|"column"|"column-reverse")||!matches!(wrap.as_str(),"nowrap"|"wrap"|"wrap-reverse"){
         return Err(gap_error("Unsupported Stack direction or wrapping."));
     }
     if wrap!="nowrap"&&box_sizing!="border-box"{return Err(gap_error("For wrapped negative gap use border-box sizing on the Stack in Code."))}
     let mut children=vec![];let mut excluded=vec![];let mut hidden_toggle=vec![];let mut dormant=vec![];
-    // Wrapped overlap compensates at the parent's padding edge. The inner
-    // box becomes smaller by |gap|, so child percentages (and its own
-    // container units if this Stack is a query container) would otherwise
-    // quietly change their authored base lengths. A responsive width on
-    // the Stack itself is fine; only child-relative bases are constrained.
     let stack_container=lens.get(id,"container-type").is_some_and(|d|d.resolved_value.split_whitespace().any(|v|matches!(v,"inline-size"|"size")));
     let relative_length=|value:&str|{
         let value=value.to_ascii_lowercase();
@@ -789,9 +719,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
         if index.get(child_id).and_then(|e|e.dom_parent)!=Some(id)||!parent.children.contains(&child_id){
             return Err(gap_error("Negative gap needs direct tagged Stack children."));
         }
-        // Logical Fit anchors are not flex items; their hidden state
-        // projects onto physically separate paint roots. Reconcile that
-        // same visibility in canonical editor mutations and transient Play.
         let hidden_by_group=|id|{
             let mut at=index.editor_parent(id);
             while let Some(group)=at{
@@ -820,9 +747,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
                 ||lens.get(child_id,"display").is_some_and(|d|d.raw_value.trim()!="none"||!child.has_attr("hidden"))
                 ||child.node_name().as_deref()==Some("input")&&child.attr("type").as_deref()==Some("hidden")
             {return Err(gap_error("A hidden toggle needs one ordinary item without an authored display override. Set overlap in Code."))}
-            // CSS display:none from the conventional attribute reset is
-            // allowed only on an actually hidden target; a static authored
-            // none may remain hidden on removal and is refused below.
             if child.has_attr("hidden")&&lens.get(child_id,"display").is_some(){
                 return Err(gap_error("A hidden toggle with authored display cannot be verified. Set overlap in Code."))
             }
@@ -860,8 +784,6 @@ fn stack_flow_from_source(shared:&SharedPageCode,id:Uuid,width:f64,play_visibili
     if children.iter().chain(dormant.iter()).next().is_some_and(|first|children.iter().chain(dormant.iter()).any(|c|c.order!=first.order)){
         return Err(gap_error("Negative gap needs Stack items in the same CSS order."))}
 
-    // Stable UUID order makes a pure DOM reorder change only HTML, not
-    // the generated compensation rule order or unrelated CSS bytes.
     children.sort_by_key(|c|c.id);excluded.sort();
     hidden_toggle.sort();dormant.sort_by_key(|c|c.id);
     Ok(GapSourceFlow{flow:StackFlow{direction,writing_mode,rtl,wrap,children,excluded,unsupported:false,
@@ -935,17 +857,9 @@ fn build_gap_block(base:&SharedPageCode,id:Uuid,width:f64,gap:f64,flow:&StackFlo
     Ok(block)
 }
 
-/// One canonical source-install gate for every negative Stack. Rebuild
-/// generated selectors and authored margin terms from the new source, so
-/// Position, layer visibility, copy/insert/delete, Code and AI cannot leave
-/// a stale participant list. Pure reorder retains identical CSS.
 pub(crate) fn reconcile_negative_stack_gaps(source:&SharedPageCode,width:f64)->Result<String>{
     reconcile_gap_css(source,width,None)
 }
-/// Transient Play visibility is known editor-owned state, never author JS.
-/// Rebuild only negative-gap receipts from the original source and that state,
-/// then splice them into the generated render CSS without changing the
-/// saved document or the actual Play Show/Swap program.
 pub(crate) fn play_visibility_gap_css(original:&SharedPageCode,css:&str,width:f64,visibility:&BTreeMap<Uuid,bool>)->Result<String>{
     if !original.css.contains(GAP_MARKER){return Ok(css.to_owned())}
     let mut source=original.clone();
@@ -960,7 +874,6 @@ pub(crate) fn play_visibility_gap_css(original:&SharedPageCode,css:&str,width:f6
     for id in gap_ids(css){
         let Some((_,range))=gap_receipt(css,id)else{return Err(gap_error("A Play Stack gap rule is incomplete."))};
         let Some((_,output))=gap_receipt(&checked,id)else{return Err(gap_error("A Play Stack gap rule is missing."))};
-        // Preserve adjacent authored text and avoid shared newline overlap.
         let mut range=range;
         if css.as_bytes().get(range.start)==Some(&b'\n'){range.start+=1;}
         if css.as_bytes().get(range.end.saturating_sub(1))==Some(&b'\n'){range.end-=1;}
@@ -979,8 +892,6 @@ fn reconcile_gap_css(source:&SharedPageCode,width:f64,play_visibility:Option<&BT
     }
     let ids=gap_ids(&source.css);
     let mut blocks=ids.iter().copied().filter_map(|id|gap_receipt(&source.css,id).map(|(gap,mut range)|{
-        // A pasted receipt may be immediately adjacent to another receipt.
-        // Own its generated text, not the shared separating newline.
         if source.css.as_bytes().get(range.start)==Some(&b'\n'){range.start+=1;}
         if source.css.as_bytes().get(range.end.saturating_sub(1))==Some(&b'\n'){range.end-=1;}
         (id,gap,range)
@@ -1010,9 +921,6 @@ fn reconcile_gap_css(source:&SharedPageCode,width:f64,play_visibility:Option<&BT
 }
 
 impl CascadeWriter {
-    /// Enter negative gap as checked, responsive browser margin layout.
-    /// The measured topology must agree with representable source; the
-    /// canonical install gate will reconcile every later source change.
     pub fn set_stack_gap(code:&mut PageCode,id:Uuid,width:f64,gap:f64,flow:&StackFlow)->Result<()>{
         if !gap.is_finite()||gap.abs()>100000.{return Err(gap_error("Enter a finite pixel gap."))}
         let mut base=code.clone();let prior=gap_receipt(&base.css,id);
@@ -1032,10 +940,6 @@ impl CascadeWriter {
         code.css=next;Ok(())
     }
 
-    /// Edit authored/effective padding under a wrapped overlap receipt. Its
-    /// actual browser padding includes compensation and is not the property
-    /// the user intended to edit. Rebuild compensation after checked base
-    /// writes, in one document transaction.
     pub fn edit_wrapped_stack_padding(code:&mut PageCode,id:Uuid,width:f64,flow:&StackFlow,changes:&[(String,String)])->Result<()>{
         let Some((gap,range))=gap_receipt(&code.css,id)else{return Err(gap_error("This Stack has no negative gap."))};
         if negative_stack_gap_padding_sides(&code.css,id).is_empty(){return Err(gap_error("This Stack has no wrapped overlap padding."))}
@@ -1047,9 +951,6 @@ impl CascadeWriter {
             if !result.verified{return Err(gap_error("A stronger CSS rule controls the Stack padding."))}
             base.css=result.css;
         }
-        // Keep the old receipt only to communicate that measured margins and
-        // padding are currently compensated; set_stack_gap strips it before
-        // reading the newly changed base.
         base.css.push_str(&block);
         Self::set_stack_gap(&mut base,id,width,gap,flow)?;
         code.css=base.css;Ok(())
@@ -1091,9 +992,6 @@ mod gap_tests{
         let (_,range)=gap_receipt(&code.css,p).unwrap();assert!(code.css[range].contains(&format!(":not({})",gap_hook(a))));
         CascadeWriter::remove_ignore_stack(&mut code,a).unwrap();
         let (_,range)=gap_receipt(&code.css,p).unwrap();assert!(!code.css[range].contains(&format!(":not({})",gap_hook(a))));
-        // A whole Stack copy can append its receipt adjoining the old one.
-        // Rebuild both without consuming a shared newline or targeting the
-        // original parent's authored spacing.
         let q=Uuid::from_u128(113);let x=Uuid::from_u128(114);let y=Uuid::from_u128(115);
         let map=BTreeMap::from([(p,q),(a,x),(b,y)]);
         let (_,range)=gap_receipt(&code.css,p).unwrap();

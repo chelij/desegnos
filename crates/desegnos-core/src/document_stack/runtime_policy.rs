@@ -1,6 +1,3 @@
-//! Positive proof for the small authored runtime subset whose layout
-//! participation a declarative negative-gap rule can represent. Unknown
-//! execution, writes, aliases and external code are not assumed safe.
 use std::collections::BTreeSet;
 use swc_common::{FileName, SourceMap};
 use swc_ecma_ast::*;

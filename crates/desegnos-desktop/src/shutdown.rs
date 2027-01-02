@@ -3,6 +3,7 @@ use std::{io, sync::Mutex};
 use crate::host::Manager;
 
 pub(crate) fn finish(app: &crate::host::AppHandle) {
+    crate::mcp_server::shutdown(app);
     if let Some(state) = app.try_state::<Mutex<crate::workspace::Workspace>>() {
         let mut workspace = state.locked();
         workspace.flush_recovery();

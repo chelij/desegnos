@@ -310,6 +310,7 @@ impl AppView {
             .border_color(t.border)
             .shadow_lg()
             .occlude()
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -415,7 +416,6 @@ mod tests {
         let initial = Rect { x: 500., y: 60., width: 380., height: 540. };
         assert_eq!(panels.resolve("grid", initial, limits).height, 540.);
 
-        // Dragging the title bar moves position only; adding guides still grows height.
         panels.apply_gesture(
             Gesture {
                 panel: "grid",
@@ -432,7 +432,6 @@ mod tests {
         assert_eq!((after_move.x, after_move.y), (380., 100.));
         assert_eq!(after_move.height, 648.);
 
-        // Explicit resize locks the user's chosen height even when default auto-fit changes.
         panels.apply_gesture(
             Gesture {
                 panel: "grid",

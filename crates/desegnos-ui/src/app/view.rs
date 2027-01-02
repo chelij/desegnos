@@ -36,7 +36,6 @@ pub(super) fn zoom_camera_for_wheel(camera: &mut [f64; 3], anchor: Point<Pixels>
     if !x.is_finite() || !y.is_finite() || !dy.is_finite() {
         return false;
     }
-    // One ordinary wheel notch is three lines at 20 logical pixels per line.
     const MAX_STEP: f64 = 60.;
     let before = camera[2];
     let after = (before * (dy.clamp(-MAX_STEP, MAX_STEP) * 0.002).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -274,15 +273,41 @@ impl AppView {
         let y = f64::from(drag.start.y);
         zoom_anchor(drag.camera, &mut self.camera, x, y, after);
     }
+    pub(super) fn dock_auto_collapsed(&self, width: f64) -> bool {
+        if width <= 0. {
+            return false;
+        }
+        const MIN_CANVAS_WIDTH: f64 = 580.;
+        const MIN_OPEN_DOCK_WIDTH: f64 = 220.;
+        let reserved_code = if self.code_is_docked() {
+            self.dock_layout.code_width.max(240.)
+        } else {
+            0.
+        };
+        (width - reserved_code - MIN_OPEN_DOCK_WIDTH) < MIN_CANVAS_WIDTH
+    }
+
+    pub(super) fn dock_effectively_collapsed(&self, width: f64) -> bool {
+        (self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed)
+            || (self.dock_auto_collapsed(width) && !self.narrow_dock_expanded)
+    }
+
     pub(super) fn dock_width(&self, width: f64) -> f64 {
         if self.panels_hidden {
             0.
-        } else if self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed {
+        } else if self.dock_effectively_collapsed(width) {
             dock::COLLAPSED_DOCK_WIDTH
-        } else if self.code_is_docked() {
-            code_drawer::dock_width_for_split(width, self.dock_layout.dock_width)
         } else {
-            self.dock_layout.dock_width
+            let base = if self.code_is_docked() {
+                code_drawer::dock_width_for_split(width, self.dock_layout.dock_width)
+            } else {
+                self.dock_layout.dock_width
+            };
+            if width > 0. && width < 1024. {
+                base.min((width * 0.34).clamp(220., 300.))
+            } else {
+                base
+            }
         }
     }
     pub(super) fn panel_right(&self, width: f64) -> f64 {
@@ -310,9 +335,6 @@ impl AppView {
         }
         if changed{cx.notify();}
     }
-    // Capture camera releases before a focused child or an Alt-mode control
-    // can consume them. Clearing the hold must not cancel the active pointer
-    // gesture, which records its own pan/zoom mode until mouse-up.
     pub(super) fn release_camera_hold(&mut self, event:&KeyUpEvent, _window:&mut Window,cx:&mut Context<Self>){
         let held_pan=self.hold_pan&&actions::action_released("holdPan",&event.keystroke);
         let held_zoom=self.hold_zoom&&actions::action_released("holdZoom",&event.keystroke);
@@ -428,7 +450,7 @@ impl AppView {
         self.pointer = Some(next);
         cx.notify();
     }
-    fn selection_count(&self) -> usize {
+    pub(super) fn selection_count(&self) -> usize {
         self.selection_layer_count()
             + self
                 .selected_items
@@ -438,17 +460,53 @@ impl AppView {
             + usize::from(self.reference.is_some() && self.selected_items.is_empty())
             + usize::from(self.pointer.is_some() && self.selected_items.is_empty())
     }
+    pub(super) fn mcp_toggle_busy(&self) -> bool {
+        self.pending.iter().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "set_mcp_enabled" | "rotate_mcp_token" | "get_mcp_settings"
+            )
+        }) || self.native_queue.iter().any(|(cmd, _, _)| {
+            matches!(
+                cmd.as_str(),
+                "set_mcp_enabled" | "rotate_mcp_token" | "get_mcp_settings"
+            )
+        })
+    }
+
+    pub(super) fn toggle_mcp_enabled(&mut self, cx: &mut Context<Self>) {
+        if self.mcp_toggle_busy() {
+            return;
+        }
+        let Some(settings) = self.cache.get("mcp-settings") else {
+            self.cache.remove("mcp-settings-error");
+            self.invoke("get_mcp_settings", json!({}), cx);
+            return;
+        };
+        let next_enabled = settings["running"] != true;
+        self.cache.remove("mcp-settings-error");
+        self.invoke("set_mcp_enabled", json!({ "enabled": next_enabled }), cx);
+    }
+
     fn status_button(
-        &self,
+        &mut self,
         id: &'static str,
         label: String,
         width: Option<f32>,
         align_end: bool,
         active: bool,
+        disabled: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
+        let handle = self
+            .fields
+            .segment_focus
+            .entry(format!("status-btn:{id}"))
+            .or_insert_with(|| cx.focus_handle());
+        *handle = handle.clone().tab_stop(true);
+        let handle = handle.clone();
         let colors = status_button_colors(
             active,
             t.selected,
@@ -458,6 +516,8 @@ impl AppView {
             t.text,
             t.surface_muted,
         );
+        let action = Rc::new(action);
+        let click_action = action.clone();
         let mut button = div()
             .id(id)
             .h(px(20.))
@@ -478,11 +538,30 @@ impl AppView {
             })
             .text_color(colors.text)
             .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(move |d| d.bg(colors.hover_bg).text_color(colors.hover_text))
-            .active(move |d| d.bg(t.surface_sunken))
-            .child(label)
-            .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
+            .track_focus(&handle)
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
+            .child(label);
+        if disabled {
+            button = button.opacity(0.6).cursor_default();
+        } else {
+            button = button
+                .cursor_pointer()
+                .hover(move |d| d.bg(colors.hover_bg).text_color(colors.hover_text))
+                .active(move |d| d.bg(t.surface_sunken))
+                .on_click(cx.listener(move |s, _, w, cx| click_action(s, w, cx)))
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                    let mods = e.keystroke.modifiers;
+                    if mods.control || mods.alt || mods.platform || mods.shift {
+                        return;
+                    }
+                    let key = super::actions::normalized(&e.keystroke.key);
+                    if matches!(key.as_str(), "enter" | "return" | "space") {
+                        cx.stop_propagation();
+                        action(s, w, cx);
+                    }
+                }));
+        }
         if let Some(width) = width {
             button = button.min_w(px(width));
         }
@@ -559,8 +638,8 @@ impl AppView {
                             .items_baseline()
                             .gap(px(crate::theme::SPACE_3))
                             .text_color(t.muted)
-                            .child(format!("X {}", bounds.x.round() as i64))
-                            .child(format!("Y {}", bounds.y.round() as i64)),
+                            .child(div().min_w(px(54.)).child(format!("X {}", bounds.x.round() as i64)))
+                            .child(div().min_w(px(54.)).child(format!("Y {}", bounds.y.round() as i64))),
                     ),
             );
         }
@@ -570,6 +649,21 @@ impl AppView {
             .flex_shrink_0()
             .gap(px(crate::theme::SPACE_2))
             .ml_auto();
+        if self.paint_format {
+            let chip = self
+                .status_chip("status-paint-format", 3, "Paint format".into(), cx)
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
+                .tooltip(crate::ui::tip("Click or press Esc to cancel Paint format"))
+                .on_click(cx.listener(|s, _, window, cx| {
+                    s.paint_format = false;
+                    window.focus(&s.focus);
+                    cx.notify();
+                }));
+            actions = actions.child(chip);
+        }
         let clashes = self.clash_pointers();
         if !clashes.is_empty() {
             let label = format!(
@@ -580,6 +674,9 @@ impl AppView {
             let chip = self
                 .status_chip("status-clashes", 1, label, cx)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .tooltip(crate::ui::tip("Select the next pointer clash"))
                 .on_click(cx.listener(|s, _, _, cx| s.select_next_clash(cx)));
             actions = actions.child(chip);
@@ -689,6 +786,7 @@ impl AppView {
                     None,
                     false,
                     false,
+                    false,
                     |s, w, cx| {
                         s.fit(w);
                         cx.notify();
@@ -708,6 +806,7 @@ impl AppView {
                     Some(52.),
                     true,
                     false,
+                    false,
                     |s, w, cx| {
                         s.zoom_step("zoomReset", w);
                         cx.notify();
@@ -721,24 +820,30 @@ impl AppView {
                 ))),
             );
         actions = actions.child(zoom_group);
-        let grid = &self.session.project().grid_settings;
-        let unit = match grid.unit {
-            desegnos_core::GridUnit::Percent => "%",
-            _ => " px",
+        let (grid_label, grid_snap, grid_tip) = {
+            let grid = &self.session.project().grid_settings;
+            let unit = match grid.unit {
+                desegnos_core::GridUnit::Percent => "%",
+                _ => " px",
+            };
+            let label = format!("{}{} grid", grid.spacing, unit);
+            let tip = if grid.snap {
+                "Snap on · Click for snap settings"
+            } else {
+                "Snap off · Click for snap settings"
+            };
+            (label, grid.snap, tip)
         };
-        let grid_label = format!(
-            "{}{} grid{}",
-            grid.spacing,
-            unit,
-            if grid.snap { " · Snap" } else { "" }
-        );
+        let code_open = self.code.open;
+        let grid_active = self.panel == Some("grid") || grid_snap;
         actions = actions.child(
             self.status_button(
                 "status-code",
                 "Code".into(),
                 None,
                 false,
-                self.code.open,
+                code_open,
+                false,
                 Self::toggle_code_pane,
                 cx,
             )
@@ -748,13 +853,71 @@ impl AppView {
             self.status_button(
                 "status-grid",
                 grid_label,
-                None,
+                Some(66.),
                 false,
+                grid_active,
                 false,
-                |s, _, cx| s.show_panel("grid", cx),
+                |s, window, cx| {
+                    if s.panel == Some("grid") {
+                        s.panel = None;
+                        window.focus(&s.focus);
+                        cx.notify();
+                    } else {
+                        s.show_panel("grid", cx);
+                    }
+                },
                 cx,
             )
-            .tooltip(crate::ui::tip("Snap settings")),
+            .tooltip(crate::ui::tip(grid_tip)),
+        );
+        let mcp_busy = self.mcp_toggle_busy();
+        let mcp_loaded = self.cache.contains_key("mcp-settings");
+        let mcp_running = self
+            .cache
+            .get("mcp-settings")
+            .is_some_and(|v| v["running"] == true);
+        let mcp_error = self
+            .cache
+            .get("mcp-settings")
+            .and_then(|v| v["error"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.cache
+                    .get("mcp-settings-error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        let mcp_label = if mcp_busy || (!mcp_loaded && mcp_error.is_none()) {
+            "MCP…".to_owned()
+        } else if mcp_running {
+            "MCP On".to_owned()
+        } else if mcp_error.is_some() {
+            "MCP Error".to_owned()
+        } else {
+            "MCP Off".to_owned()
+        };
+        let mcp_tip = if mcp_busy || (!mcp_loaded && mcp_error.is_none()) {
+            "Updating MCP server…".to_owned()
+        } else if mcp_running {
+            "MCP server on (click to turn off)".to_owned()
+        } else if let Some(err) = mcp_error {
+            format!("MCP server off: {err} (click to retry)")
+        } else {
+            "MCP server off (click to turn on)".to_owned()
+        };
+        actions = actions.child(
+            self.status_button(
+                "status-mcp",
+                mcp_label,
+                Some(58.),
+                false,
+                mcp_running && !mcp_busy,
+                mcp_busy,
+                |s, _, cx| s.toggle_mcp_enabled(cx),
+                cx,
+            )
+            .tooltip(crate::ui::tip(mcp_tip)),
         );
         let saving_command = |command: &str| {
             matches!(
@@ -767,20 +930,33 @@ impl AppView {
         };
         let saving = self.pending.iter().any(|p| saving_command(&p.command))
             || self.native_queue.iter().any(|(cmd, _, _)| saving_command(cmd));
-        if saving {
-            actions = actions.child(self.status_chip("status-save", 3, "Saving…".into(), cx));
-        } else if self.workspace["dirty"] == true {
-            actions = actions.child(self.status_chip("status-save", 1, "Unsaved".into(), cx));
+        let has_code_drafts = self.code.has_drafts(Some(self.session.project().id));
+        let status_save = if saving {
+            self.status_chip("status-save", 3, "Saving…".into(), cx)
+                .w(px(68.))
+                .justify_center()
+                .into_any_element()
+        } else if self.workspace["dirty"] == true || has_code_drafts {
+            self.status_chip("status-save", 1, "Unsaved".into(), cx)
+                .w(px(68.))
+                .justify_center()
+                .into_any_element()
         } else {
-            actions = actions.child(
-                div()
-                    .id("status-save")
-                    .px(px(crate::theme::SPACE_2))
-                    .text_size(px(crate::theme::TEXT_XS))
-                    .text_color(t.muted)
-                    .child("Saved"),
-            );
-        }
+            div()
+                .id("status-save")
+                .w(px(68.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .child("Saved")
+                .into_any_element()
+        };
+        actions = actions.child(status_save);
         div()
             .absolute()
             .bottom_0()
@@ -895,7 +1071,7 @@ impl AppView {
         let frame = self.minimap_screen_rect(window);
         let mut map = div()
             .id("minimap")
-            .when(self.play.is_some(),|d|d.occlude())
+            .occlude()
             .absolute()
             .left(px(frame.x as f32))
             .top(px(frame.y as f32))
@@ -1121,8 +1297,6 @@ impl AppView {
                     });
                 }
                 if self.show_rulers {
-                    // Every guide remains reachable from its ruler even when the
-                    // artboard fills the entire viewport.
                     let grip = div()
                         .id(SharedString::from(format!("guide-grip-{id}")))
                         .absolute()
@@ -1202,9 +1376,9 @@ impl AppView {
             return canvas;
         }
 
-        // Top horizontal ruler (drag down to create horizontal guide)
         let mut top_ruler = div()
             .id("ruler-top")
+            .occlude()
             .absolute()
             .left(px(RULER))
             .right_0()
@@ -1261,9 +1435,9 @@ impl AppView {
             ticks += 1;
         }
 
-        // Left vertical ruler (drag right to create vertical guide)
         let mut left_ruler = div()
             .id("ruler-left")
+            .occlude()
             .absolute()
             .left_0()
             .top(px(RULER))
@@ -1324,6 +1498,7 @@ impl AppView {
         let has_guides = self.ruler_guides().next().is_some();
         let corner = div()
             .id("ruler-corner")
+            .occlude()
             .absolute()
             .left_0()
             .top_0()
@@ -1538,19 +1713,14 @@ mod tests {
             width: 300.,
             height: 150.,
         };
-        // Vertical guide matching selection left edge splits into above & below segments.
         let segs = super::guide_line_segments(20., 800., false, 100., Some(sel), 50., 1.25);
         assert_eq!(segs, vec![(20., 300.), (488., 800.)]);
-        // Vertical guide matching selection right edge also splits cleanly.
         let right = super::guide_line_segments(20., 800., false, 400., Some(sel), 50., 1.25);
         assert_eq!(right, vec![(20., 300.), (488., 800.)]);
-        // Horizontal guide matching selection top edge splits left & right.
         let horiz = super::guide_line_segments(20., 900., true, 200., Some(sel), 40., 1.0);
         assert_eq!(horiz, vec![(20., 140.), (440., 900.)]);
-        // Genuinely offset guide (1px away) keeps full unbroken line.
         let offset = super::guide_line_segments(20., 800., false, 101., Some(sel), 50., 1.25);
         assert_eq!(offset, vec![(20., 800.)]);
-        // Deselected keeps full unbroken line.
         let none = super::guide_line_segments(20., 800., false, 100., None, 50., 1.25);
         assert_eq!(none, vec![(20., 800.)]);
     }

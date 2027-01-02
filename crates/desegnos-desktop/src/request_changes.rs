@@ -53,7 +53,6 @@ impl<'a> ModelLayers<'a> {
     }
 
     fn same_layer(a: &Element, b: &Element) -> bool {
-        // Children have their own receipts, and request metadata isn't artwork.
         a.kind == b.kind
             && a.name == b.name
             && a.link == b.link
@@ -88,8 +87,6 @@ impl<'a> ModelLayers<'a> {
                 changes.insert(id, LayerChange::Added);
             }
         }
-        // Compare only siblings that stayed in the same parent. Adding,
-        // removing or reparenting another layer doesn't count as editing them.
         for (&parent, before) in &self.siblings {
             let Some(next) = after.siblings.get(&parent) else {
                 continue;
@@ -113,8 +110,6 @@ impl<'a> ModelLayers<'a> {
     }
 }
 
-// Leave the longest sequence of unchanged sibling order untouched. A move
-// from the last to the first slot shouldn't claim every shifted layer.
 fn reordered(old: &[Uuid], next: &[Uuid]) -> Vec<Uuid> {
     let position: BTreeMap<_, _> = old.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let mut tails = Vec::<(usize, usize)>::new();
@@ -154,8 +149,6 @@ fn short_label(text: &str) -> String {
 }
 
 impl RequestChanges {
-    /// Capture what was actually accepted, relative to the live document just
-    /// before the commit, not relative to the beginning of an AI request.
     pub(crate) fn between(before: &Project, after: &Project) -> Self {
         let layouts = |project: &Project| -> BTreeSet<(Uuid, Uuid)> {
             project
@@ -203,8 +196,6 @@ impl RequestChanges {
         if a.and_then(|(_, size)| size.code()) != b.and_then(|(_, size)| size.code())
         {
             self.page_code = true;
-            // Compare saved code to the model-generated baseline when this
-            // commit first materializes editable website code.
             fn source<'a>(
                 project: &Project,
                 entry: Option<(&Page, &'a PageSize)>,
@@ -235,9 +226,6 @@ impl RequestChanges {
                     let previous = old_index.get(key);
                     let current = next_index.get(key);
                     let change = match (previous, current) {
-                        // Only claim a change with direct evidence tied to
-                        // a specific layer. General rules and JS still show
-                        // up as page code, without guessing their effects.
                         (Some(a), Some(b))
                             if styled.contains(&id)
                                 || a.base_css != b.base_css

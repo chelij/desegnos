@@ -111,7 +111,6 @@ fn validate_svg_paint(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve saved page appearance for SVG pictures in the editor's browser bundle.
 pub fn svg_for_scheme(bytes: &[u8], scheme: &str) -> Option<Vec<u8>> {
     let source = std::str::from_utf8(bytes).ok()?;
     const FEATURE: &[u8] = b"prefers-color-scheme";
@@ -244,7 +243,6 @@ fn apply_scheme_to_condition(
             MediaCondition::Operation { conditions, .. } => {
                 let mut changed = false;
                 for condition in conditions {
-                    // Every condition needs rewriting, even if an earlier one matched.
                     changed |= apply_scheme_to_condition(condition, scheme);
                 }
                 changed
@@ -252,7 +250,6 @@ fn apply_scheme_to_condition(
             _ => false,
         };
     };
-    // A viewport width cannot be negative. Leave other terms of compound queries intact.
     *condition = MediaCondition::Feature(MediaFeature::Range {
         name: MediaFeatureName::Standard(MediaFeatureId::Width),
         operator: if matches {

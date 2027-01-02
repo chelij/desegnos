@@ -46,7 +46,48 @@ export async function verifyPropertySliders({folder,path,input,shot,key,window,v
         `The editable ${name} value must be to the right of its label`);
     }
   }
-  const opacityLabel=phrase(fields,'Opacity');assert.ok(opacityLabel);
+  const readSizeField = async (name, expected) => {
+    await shot('property-sliders');
+    const current = await words(screenshot,dock);
+    const label = phrase(current,name);
+    assert.ok(label, `Missing ${name} control`);
+    const value = current.find(w=>w.text===String(expected) && w.left>label.left+px(70)
+      && Math.abs(w.top-label.top)<px(6));
+    assert.ok(value, `${name} must display ${expected}`);
+    return {label,value};
+  };
+  const w0=await readSizeField('Width',260);
+  const h0=await readSizeField('Height',180);
+  const lockPoint={x:right-px(51),y:Math.round((w0.label.top+h0.label.top)/2+w0.label.height/2)};
+  await input({action:'click',point:lockPoint});
+  await input({action:'click',point:{x:w0.value.left+w0.value.width/2,y:w0.value.top+w0.value.height/2}});
+  await key('a',['Control']);
+  await input({action:'text',text:'390'});
+  await key('Tab');
+  await delay(600);
+  await key('a',['Control']); await key('c',['Control']);
+  assert.equal(await clipboardText(),'270','Tab into Height must adopt proportional readback');
+  await key('Right');
+  const h1=await readSizeField('Height',270);
+  await input({action:'click',point:{x:h1.value.left+h1.value.width/2,y:h1.value.top+h1.value.height/2}});
+  await key('a',['Control']);
+  await input({action:'text',text:'180'});
+  await key('Tab',['Shift']);
+  await delay(600);
+  await key('a',['Control']); await key('c',['Control']);
+  assert.equal(await clipboardText(),'260','Shift+Tab into Width must adopt proportional readback');
+  await key('Right');
+  await input({action:'click',point:{x:pixels.x+pixels.width/2,y:pixels.y+pixels.height/2}});
+  await delay(200);
+  await key('z',['Control']); await delay(300);
+  await readSizeField('Width',390); await readSizeField('Height',270);
+  await key('z',['Control']); await delay(300);
+  await readSizeField('Width',260); await readSizeField('Height',180);
+  await input({action:'click',point:lockPoint});
+  await delay(200);
+  await shot('property-sliders');
+  const settledFields=await words(screenshot,dock);
+  const opacityLabel=phrase(settledFields,'Opacity');assert.ok(opacityLabel);
   const opacityText = {
     left:Math.floor(opacityLabel.left+px(76)),right:Math.floor(opacityLabel.left+px(134)),
     top:Math.floor(opacityLabel.top-px(7)),bottom:Math.ceil(opacityLabel.top+px(18)),
@@ -67,9 +108,7 @@ export async function verifyPropertySliders({folder,path,input,shot,key,window,v
   await key('c',['Control']);
   assert.equal(await clipboardText(),'100',
     'Confirming the same value must normalize 100.00 to 100 instead of leaving a clipped value');
-  await key('Right'); // Clear the blue text selection before finding blue slider pixels.
-  // DES-269: Ctrl+Z while a committed numeric Properties input still owns focus
-  // must stay inside the field and never undo canvas/project history.
+  await key('Right');
   const readSavedOpacity=async () => {
     await key('s',['Control']);
     await delay(500);
@@ -112,7 +151,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
   const afterFocusedUndo=await readSavedOpacity();
   assert.ok(Math.abs(afterFocusedUndo-0.57)<0.02,
     `Ctrl+Z while Opacity field is focused must not undo project opacity (got ${afterFocusedUndo})`);
-  // Uncommitted draft Undo/Redo stays local to the focused input.
   await key('a',['Control']);
   await input({action:'text',text:'33'});
   await delay(150);
@@ -132,7 +170,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
   await key('Right');
   await key('z',['Control']);
   await delay(150);
-  // Explicit blur (click canvas) restores canvas Ctrl+Z to undo 57% -> 100%.
   await input({action:'click',point:{x:pixels.x+pixels.width/2,y:pixels.y+pixels.height/2}});
   await delay(200);
   await key('z',['Control']);
@@ -224,8 +261,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
   };
   let [opacity,filter,railSpan,photoSpan]=await sliders();
   assert.ok(railSpan>px(48),'At 100%, the filled Opacity rail extends visibly to the thumb');
-  // DES-265: dragging a slider to the exact window edge while held must NOT
-  // commit early; Escape before mouse-up must restore 100% with zero Undo entries.
   const leftEdge = {x:window.x,y:opacity.y};
   const edgeHold = input({action:'drag',from:opacity,to:leftEdge,hold:1000});
   try {
@@ -240,7 +275,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
   await delay(200);
   assert.deepEqual(await saved(),[1,0.25],
     'Cancelled window-edge Opacity drag must create zero Undo entries');
-  // Re-entering from the window edge while still held must resume tracking.
   const middle = {x:opacity.x-Math.round(railSpan*0.42),y:opacity.y};
   await input({action:'drag',from:opacity,to:middle,path:[opacity,leftEdge,middle]});
   await delay(250);
@@ -252,10 +286,9 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
   assert.deepEqual(await saved(),[1,0.25],'One Undo must revert the edge-reentry slider drag');
   const outside = {x:middle.x,y:filter.y+px(28)};
   await withPendingEdit(async () => {
-    // Move off the bar while held, then move sideways and release there.
     const exit = {x:opacity.x,y:outside.y};
     await input({action:'drag',from:opacity,to:outside,path:[opacity,exit,outside]});
-    await delay(160); // Sample the painted inspector while the backend cannot reply.
+    await delay(160);
     const [released] = await sliders(false);
     assert.ok(Math.abs(released.x-middle.x)<px(8),
       `While held, Opacity must still track outside the bar (expected x=${middle.x}, saw ${released.x})`);
@@ -264,7 +297,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
     const [afterHover] = await sliders(false);
     assert.deepEqual(afterHover,released,'Moving back over the slider without pressing must not resume the drag');
   });
-  await delay(300); // Let the resumed backend adopt the edit before starting another gesture.
+  await delay(300);
   let [value,strength]=await saved();
   assert.ok(Math.abs(value-0.58)<0.10,`Opacity must track the released position, got ${value} (filter ${strength})`);
   assert.equal(strength,0.25,'Dragging opacity must not change filter strength');

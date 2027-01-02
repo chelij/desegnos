@@ -1,5 +1,3 @@
-// Actual compiled before/after Website for an unused dual token; CSS paint,
-// generated pseudo text, literal DOM and inert JavaScript must remain exact.
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {mkdir,writeFile} from 'node:fs/promises';

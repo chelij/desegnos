@@ -38,7 +38,6 @@
                     const parser = new DOMParser();
                     const before = parser.parseFromString(previousHtml, "text/html");
                     const after = parser.parseFromString(html, "text/html");
-                    // Tint resources are generated, not a structural author edit.
                     tintDefs(before.body)?.remove();
                     tintDefs(after.body)?.remove();
                     patchBody = !before.body.isEqualNode(after.body);
@@ -51,9 +50,6 @@
                 }
                 if (clearDraft && state) state = {...state, draft: []};
                 if (reload) {
-                    // New scripts must run in a fresh realm. Replace the iframe element
-                    // so rapid reloads never reuse or coalesce an in-flight realm's
-                    // canvas-ready message, while navigating only to the original mounted URL.
                     const nextFrame = document.createElement("iframe");
                     nextFrame.setAttribute("sandbox", frame.getAttribute("sandbox")||"allow-scripts");
                     nextFrame.setAttribute("title", "Canvas page");
@@ -67,10 +63,6 @@
                 }
             };
             window.overlayCanvas = next => {
-                // Preserve the complete host snapshot for frame reloads, but
-                // transfer only changed overlay channels. Tint swatches must
-                // not rewrite draft/interaction sheets or trigger geometry
-                // work on every hover.
                 const patch = {};
                 if (next.draft.length || state?.draft.length) patch.draft = next.draft;
                 if ((next.preview_css ?? null) !== (state?.preview_css ?? null)) {
@@ -121,6 +113,9 @@
                     const payload = {token, request: hit.request, ids: hit.ids.slice(0, hit.stack === true ? 2048 : 24)};
                     if (Number.isSafeInteger(hit.rev)) payload.revision = hit.rev;
                     if (hit.passive === true) payload.passive = true;
+                    if (Array.isArray(hit.unhooked) && hit.unhooked.every(n => Number.isInteger(n) && n >= 0)) {
+                        payload.unhooked = hit.unhooked.slice(0, 64);
+                    }
                     if (hit.bounds && typeof hit.bounds === "object" && !Array.isArray(hit.bounds)) {
                         payload.bounds = hit.bounds;
                     }
@@ -219,9 +214,6 @@
             return walk(beforeRoot, afterRoot, []) ? patches : null;
         }
 
-        // Native Play may project hidden logical-group anchors and a private
-        // cascade-layer declaration. Prove that only those attributes and
-        // generated links changed before retaining the authored realm.
         function diff_play_markup(before,after){
             if(!(before.doctype?.isEqualNode(after.doctype)??!after.doctype))return null;
             if(!before.documentElement.cloneNode(false).isEqualNode(after.documentElement.cloneNode(false)))return null;
@@ -269,27 +261,22 @@
             const previousHead = structural(before), nextHead = structural(after);
             if (previousHead.length !== nextHead.length
                 || previousHead.some((node, i) => !node.isEqualNode(nextHead[i]))) return true;
-            // Replacing a scripted body loses its listeners and runtime state.
-            // Let that page initialize once from its updated HTML instead.
+            if (!patchBody) return false;
             const runtime = "script,iframe,object,embed";
-            return patchBody && (before.querySelector(runtime) !== null || after.querySelector(runtime) !== null);
+            const prevRuntime = [...before.body.querySelectorAll(runtime)];
+            const nextRuntime = [...after.body.querySelectorAll(runtime)];
+            return prevRuntime.length !== nextRuntime.length
+                || prevRuntime.some((node, i) => !node.isEqualNode(nextRuntime[i]));
         }
         return;
     }
     if (parent !== top) return;
 
-    // The host creates a fresh, mode-specific document on entering/leaving
-    // Play. The array is the exact native-owned action source hooks in this
-    // layout, including descendants of logical groups.
     const playConfig=window.__desegnosCanvasPlay;
     const playing=Array.isArray(playConfig?.sources);
     const nativePlaySources=new Set(playing?playConfig.sources:[]);
     delete window.__desegnosCanvasPlay;
 
-    // Keep editor canvas artboards free of inner scrollbars so overflow never
-    // steals 15px from 100cqw and shrinks --desegnos-unit across the page.
-    // Also suppress browser text selection outside active inline text editing
-    // so rapid layer clicks and drags never leave a text highlight.
     const hideCanvasScrollbar = () => {
         if (document.querySelector("style[data-desegnos-canvas-scrollbar]")) return;
         const s = document.createElement("style");
@@ -304,10 +291,6 @@
     if (document.head) hideCanvasScrollbar();
     else addEventListener("DOMContentLoaded", hideCanvasScrollbar, {once: true});
 
-    // A deterministic Play state patch is generated by the existing native
-    // snapshot compiler, but executes in the *current* browser realm. Keep
-    // author state outside the designer-owned targets (counters, forms,
-    // event listeners, scroll) rather than reloading on every Show or Swap.
     let managedShow=[],managedSwap=[];
     const playNode=id=>document.querySelector(`[data-d="${id}"],[data-desegnos-id="${id}"]`);
     const restorePlayMutation=()=>{
@@ -583,6 +566,8 @@
                 id,
                 backgroundColor: cs.backgroundColor,
                 backgroundImage: cs.backgroundImage,
+                backgroundClip: cs.backgroundClip || cs.webkitBackgroundClip || "",
+                webkitTextFillColor: cs.webkitTextFillColor || "",
                 color: cs.color,
                 fontFamily: cs.fontFamily,
                 fontSize: cs.fontSize,
@@ -595,6 +580,15 @@
                 borderTopStyle: cs.borderTopStyle,
                 borderTopWidth: cs.borderTopWidth,
                 borderTopColor: cs.borderTopColor,
+                borderRightStyle: cs.borderRightStyle,
+                borderRightWidth: cs.borderRightWidth,
+                borderRightColor: cs.borderRightColor,
+                borderBottomStyle: cs.borderBottomStyle,
+                borderBottomWidth: cs.borderBottomWidth,
+                borderBottomColor: cs.borderBottomColor,
+                borderLeftStyle: cs.borderLeftStyle,
+                borderLeftWidth: cs.borderLeftWidth,
+                borderLeftColor: cs.borderLeftColor,
                 borderRadius: cs.borderRadius,
                 borderTopLeftRadius: cs.borderTopLeftRadius,
                 borderTopRightRadius: cs.borderTopRightRadius,
@@ -612,8 +606,6 @@
                 paddingBottom: cs.paddingBottom,
                 paddingLeft: cs.paddingLeft,
             });
-            // Always inspect the element's default (rest) state so Properties does not
-            // change depending on hover state or animation frame at click time.
             const readDefaultStyle = (id, target) => snapshotStyle(id, getComputedStyle(target));
             const styles = [];
             for (const id of ids.slice(0, 32)) {
@@ -632,17 +624,11 @@
                     && el.firstElementChild.matches("button,a,input,select,textarea")
                     && el.firstElementChild;
                 const style = target === el ? cs0 : readDefaultStyle(id, target);
-                // Custom properties are measured on the actual paint owner.
-                // They carry the browser's resolved author/media cascade,
-                // not the app's Light palette fallback. Only active variants
-                // are requested; bound the bridge payload.
                 const paletteOwner = el.matches("svg") ? (el.querySelector("path")||el) : target;
                 const paletteStyle = getComputedStyle(paletteOwner);
                 style.palette = Object.fromEntries(palette.slice(0,256)
                     .filter(id=>typeof id==="string"&&/^[0-9a-f-]{36}$/i.test(id))
                     .map(id=>[id,paletteStyle.getPropertyValue("--colour-"+id).trim().slice(0,128)]));
-                // Keep layout controls attached to the actual selected DOM
-                // box, even if its paint inspector uses an inner control.
                 const layout = getComputedStyle(el);
                 let parent = el.parentElement;
                 while (parent && getComputedStyle(parent).display === "contents") parent = parent.parentElement;
@@ -703,10 +689,6 @@
     let currentRev = null;
     let currentPageId = null;
     let currentSizeId = null;
-    // Every KeyframeEffect includes numeric offset/computedOffset metadata.
-    // That is not a CSS motion path. Admit only opacity paint animation;
-    // keep the conservative geometry guard for every other animated property
-    // (including CSS offsetPath/offsetDistance and custom properties).
     const geometryNeutralFrameKeys = new Set(["offset", "computedOffset", "easing", "composite", "opacity"]);
     function hasRunningGeometryAnimation(el) {
         if (!el.getAnimations) return false;
@@ -797,11 +779,6 @@
         const sy = parts.length >= 2 ? parts[1] : sx;
         return new DOMMatrix().scale(sx, sy);
     }
-    // Measure the absolute containing-block coordinates in one resting DOM
-    // snapshot. The selected child's own transform stays authored.
-    // Parent-space offset contributed by the element's own CSS transform.
-    // Measured separately from its linear basis so a physical mask wrapper
-    // can relocate rotated/reframed artwork without double-applying motion.
     function ownTransformOriginShift(cs,size) {
         try {
             if ((!cs.translate||cs.translate==="none")&&(!cs.rotate||cs.rotate==="none")&&(!cs.scale||cs.scale==="none")&&(!cs.transform||cs.transform==="none"))return [0,0];
@@ -832,9 +809,6 @@
     function absoluteContainingOrigin(el,cs,cache) {
         if(cs.position!=="absolute")return null;
         let parent=el.offsetParent;
-        // The outer SVG root participates in CSS layout, but SVGElement
-        // has no HTMLElement.offsetParent. Resolve its actual containing
-        // block instead of mistaking an absolute vector for flow content.
         if(!parent && el instanceof SVGSVGElement && !el.ownerSVGElement) {
             for(let node=el.parentElement;node;node=node.parentElement) {
                 const style=getComputedStyle(node);
@@ -861,16 +835,12 @@
         try {
             if (el.parentElement !== parent) return "Choose a direct Stack child.";
             const ps = getComputedStyle(parent), cs = getComputedStyle(el);
-            // A CSS zoom changes the local pixel basis independently of the
-            // affine transform. Do not pin guessed dimensions.
             for (let node = el; node; node = node.parentElement) {
                 const zoom = getComputedStyle(node).zoom;
                 if (zoom && zoom !== "normal" && Number(zoom) !== 1)
                     return "Ignore Stack is unavailable for CSS-zoomed artwork.";
             }
             const relative = ps.position === "static";
-            // Adding a containing block must not move existing absolute
-            // descendants which currently anchor to an outside ancestor.
             if (relative && [...parent.querySelectorAll("*")].some(node =>
                 getComputedStyle(node).position === "absolute" &&
                 (!node.offsetParent || !parent.contains(node.offsetParent)))) {
@@ -888,9 +858,6 @@
             if (!child || !p) return "The Stack geometry cannot be measured safely.";
             const [a,b,c,d] = p.m, det = a*d-b*c;
             if (Math.abs(det) < 1e-8) return "The Stack transform cannot be inverted.";
-            // CSS individual transforms compose T * R * S * transform,
-            // applied around transform-origin. Percent translation is
-            // relative to the selected border box, not its parent.
             const shift = ownTransformOriginShift(cs, child.size);
             if (!shift) return "3D Stack positioning is unsupported.";
             const [w,h]=child.size;
@@ -982,16 +949,11 @@
             round4(raw[3][0] + tx), round4(raw[3][1] + ty),
         ] };
     }
-    // Hidden hooks still have a real CSS containing context, but no border
-    // box. Report only the inverse parent translation basis; do not invent
-    // quad dimensions or enable resize/rotation on unmeasured artwork.
     function hiddenParentBasis(el) {
         const parent = el.parentElement;
         if (!parent || parent.checkVisibility && !parent.checkVisibility()) return null;
         for (let cur = parent; cur; cur = cur.parentElement) {
             const cs = getComputedStyle(cur);
-            // The helper models ordinary affine CSS transforms only. Do not
-            // use a hidden basis if there is no real stable parent box.
             if (cs.display === "none" || cs.display === "contents"
                 || (cs.zoom && cs.zoom !== "normal" && Number(cs.zoom) !== 1)
                 || hasRunningGeometryAnimation(cur)) return null;
@@ -1015,9 +977,6 @@
         const animatedGeometry = [];
         const stackFlows = {};
         const entries = [];
-        // A packet-local identity for each real DOM parent. Unlike tagged
-        // ancestry or authored CSS guesses, this covers untagged wrappers,
-        // container queries, and script-driven computed positioning.
         const spacingParents = new Map();
         const containingOrigins = new Map();
         let count = 0;
@@ -1026,10 +985,6 @@
             const id = layerId(el);
             if (!id) continue;
             const rank = paintRank++;
-            // Only skip elements that genuinely have no layout box (display: none /
-            // content-visibility: hidden). Opacity-0 and visibility-hidden elements
-            // (such as inactive screenshot panels) still have a real CSS layout box
-            // and must report it so overlays never fall back to a stale saved rect.
             if (el.checkVisibility && !el.checkVisibility()) {
                 hidden.push(id);
                 const basis = hiddenParentBasis(el);
@@ -1121,9 +1076,6 @@
             boundsTimer = 0;
         }
         if (draft.length) return;
-        // Never report DOM rects before the iframe has a real layout viewport;
-        // inside CEF's in-memory scheme, `load` can fire while `innerWidth === 0`,
-        // which collapses `100cqw` / `--desegnos-unit` to 0px and poisons bounds.
         if (!(innerWidth > 0 && innerHeight > 0)) return;
         const {bounds, sizes, quads, hidden, invisible, hiddenParentBases, animatedGeometry, stackFlows} = collectLiveRects();
         const payload = {bounds, sizes, quads, hiddenParentBases, stackFlows};
@@ -1168,9 +1120,6 @@
     addEventListener("load", () => {
         startBoundsObserver();
         const finishReady = () => {
-            // Wait for at least one rendered frame of the loaded document (with
-            // fonts settled) before signaling readiness so opens and reloads
-            // never expose a blank or fallback-font frame.
             nativeRaf(() => nativeRaf(() => {
                 reply("canvas-ready", editor);
                 postLiveRects(true);
@@ -1199,12 +1148,94 @@
     let renderDraft = 0;
     const draftMovements = new Map();
     const draftTransforms = new Map();
+    const draftClones = new Map();
+
+    function clearDraftClones(keepIds = null) {
+        for (const [id, clone] of draftClones) {
+            if (!keepIds || !keepIds.has(id) || !clone.isConnected) {
+                clone.remove();
+                draftClones.delete(id);
+            }
+        }
+    }
+
+    function needsRootOverlayClone(src, hostRoot) {
+        const lin = cumulativeLinear2D(src);
+        if (!lin) return false;
+        const [a, b, c, d] = lin.cum;
+        if (Math.abs(a - 1) > 1e-3 || Math.abs(b) > 1e-3 || Math.abs(c) > 1e-3 || Math.abs(d - 1) > 1e-3) {
+            return false;
+        }
+        for (let anc = src.parentElement; anc && anc !== hostRoot && anc !== document.body && anc !== document.documentElement; anc = anc.parentElement) {
+            const cs = getComputedStyle(anc);
+            if (cs.overflowX !== "visible" || cs.overflowY !== "visible" || cs.clipPath !== "none" || cs.isolation === "isolate") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function ensureDraftClone(id) {
+        const existing = draftClones.get(id);
+        if (existing && existing.isConnected) return existing;
+        const src = document.querySelector(layerSelector(id));
+        if (!src || !src.parentNode) return null;
+        const clone = src.cloneNode(true);
+        const cs = src instanceof Element ? getComputedStyle(src) : null;
+        const srcRect = src.getBoundingClientRect();
+        for (const attr of ["id", "data-d", "data-desegnos-id"]) {
+            clone.removeAttribute(attr);
+            for (const desc of clone.querySelectorAll(`[${attr}]`)) desc.removeAttribute(attr);
+        }
+        clone.setAttribute("data-desegnos-draft-copy", id);
+        if (clone instanceof HTMLElement && cs && srcRect.width > 0 && srcRect.height > 0) {
+            Object.assign(clone.style, {
+                boxSizing: "border-box",
+                width: `${srcRect.width}px`,
+                height: `${srcRect.height}px`,
+                minWidth: "0",
+                maxWidth: "none",
+                minHeight: "0",
+                maxHeight: "none",
+                backgroundColor: cs.backgroundColor,
+                backgroundImage: cs.backgroundImage,
+                borderRadius: cs.borderRadius,
+                borderTop: `${cs.borderTopWidth} ${cs.borderTopStyle} ${cs.borderTopColor}`,
+                borderRight: `${cs.borderRightWidth} ${cs.borderRightStyle} ${cs.borderRightColor}`,
+                borderBottom: `${cs.borderBottomWidth} ${cs.borderBottomStyle} ${cs.borderBottomColor}`,
+                borderLeft: `${cs.borderLeftWidth} ${cs.borderLeftStyle} ${cs.borderLeftColor}`,
+                boxShadow: cs.boxShadow,
+                opacity: cs.opacity,
+            });
+        }
+        const hostRoot = document.querySelector(".desegnos-page") || document.body;
+        if (clone instanceof HTMLElement && hostRoot && needsRootOverlayClone(src, hostRoot)) {
+            const hostCs = getComputedStyle(hostRoot);
+            let originX = 0, originY = 0;
+            if (hostCs.position !== "static") {
+                const hostRect = hostRoot.getBoundingClientRect();
+                originX = hostRect.left + (parseFloat(hostCs.borderLeftWidth) || 0) - (hostRoot.scrollLeft || 0);
+                originY = hostRect.top + (parseFloat(hostCs.borderTopWidth) || 0) - (hostRoot.scrollTop || 0);
+            }
+            Object.assign(clone.style, {
+                position: "absolute",
+                left: `${round4(srcRect.left - originX)}px`,
+                top: `${round4(srcRect.top - originY)}px`,
+                right: "auto",
+                bottom: "auto",
+                margin: "0",
+                zIndex: "2147483646",
+            });
+            clone.dataset.desegnosRootClone = "1";
+            hostRoot.append(clone);
+        } else {
+            src.after(clone);
+        }
+        draftClones.set(id, clone);
+        return clone;
+    }
 
     function patch_preview_css(css) {
-        // Interaction previews must beat even the earliest authored
-        // !important layer. CSS reverses layer order for important
-        // declarations, so prepend a separate editing-only sheet. Ordinary
-        // crop/animation/text overlays keep their original append ordering.
         const marker = "/* desegnos-interaction-preview */";
         const endMarker = "/* desegnos-interaction-preview-end */";
         const end = css?.startsWith(marker) ? css.indexOf(endMarker) : -1;
@@ -1238,9 +1269,6 @@
         }
     }
 
-    // An editor-only, same-document filter per selected layer. Keep the
-    // URL constant while sweeping colours; only mutate the matrix values.
-    // External/data URL filters can require a resource load on each hover.
     let tintPreviewDefs, tintPreviewStyle;
     const tintPreviewMatrices = new Map();
     function patch_tint_preview(previews) {
@@ -1258,8 +1286,6 @@
             tintPreviewDefs.setAttribute("height", "0");
             tintPreviewDefs.setAttribute("aria-hidden", "true");
             tintPreviewDefs.style.cssText = "position:absolute;pointer-events:none";
-            // Outside the authored body so :last-child/:nth-child in the
-            // design do not change while the picker is open.
             document.documentElement.append(tintPreviewDefs);
         }
         if (!tintPreviewStyle?.isConnected) {
@@ -1288,8 +1314,6 @@
                 if (matrix.getAttribute("values") !== item.matrix) matrix.setAttribute("values", item.matrix);
             }
             const child = "> :is(button, a, input, select, textarea):only-child";
-            // Match the same visual target and specificity as the committed
-            // inspector rule, including controls nested in a layer wrapper.
             const selectors = ["data-d", "data-desegnos-id"].flatMap(attr => {
                 const layer = `[${attr}="${item.id}"]`;
                 return [`${layer}:not(:has(${child}))`, `${layer} ${child}`];
@@ -1337,8 +1361,6 @@
             if (!node.matches(stylesheetLink)) return null;
             try { return links.get(new URL(node.getAttribute("href"), document.URL).href); } catch { return null; }
         };
-        // Reconcile author styles in groups before each existing stylesheet. This preserves
-        // the authored cascade and leaves scripts, stylesheet links and editor overlays alone.
         const collect = source => {
             const groups = new Map();
             let anchor = null;
@@ -1375,8 +1397,6 @@
         }
     }
 
-    // A flow edit changes sibling order in the generated markup. Reuse those elements so
-    // script listeners and already running animations survive the authoritative update.
     function reorder_html(current, incoming) {
         const plans = [];
         const id = node => node.nodeType === Node.ELEMENT_NODE
@@ -1447,6 +1467,100 @@
         return true;
     }
 
+    function sync_attributes(liveEl, nextEl) {
+        for (const attr of [...liveEl.attributes]) {
+            if (!nextEl.hasAttribute(attr.name)) liveEl.removeAttribute(attr.name);
+        }
+        for (const attr of nextEl.attributes) {
+            if (liveEl.getAttribute(attr.name) !== attr.value) {
+                liveEl.setAttribute(attr.name, attr.value);
+            }
+        }
+    }
+
+    function morph_children(liveParent, nextParent) {
+        const nodeHook = node => node.nodeType === Node.ELEMENT_NODE
+            && (node.getAttribute("data-d") || node.getAttribute("data-desegnos-id"));
+        for (const draftClone of [...liveParent.children]) {
+            if (draftClone.hasAttribute("data-desegnos-draft-copy")) draftClone.remove();
+        }
+        const keyed = new Map();
+        const unkeyed = [];
+        for (const child of liveParent.childNodes) {
+            if (child.nodeType === Node.ELEMENT_NODE) {
+                const k = nodeHook(child);
+                if (k && !keyed.has(k)) keyed.set(k, child);
+                else unkeyed.push(child);
+            }
+        }
+        const used = new Set();
+        let cursor = liveParent.firstChild;
+        const advancePast = target => {
+            if (cursor === target) cursor = cursor.nextSibling;
+            else liveParent.insertBefore(target, cursor);
+        };
+        for (const incoming of nextParent.childNodes) {
+            if (incoming.nodeType === Node.ELEMENT_NODE) {
+                const k = nodeHook(incoming);
+                let match = k ? keyed.get(k) : null;
+                if (match && (used.has(match) || match.localName !== incoming.localName || match.namespaceURI !== incoming.namespaceURI)) {
+                    match = null;
+                }
+                if (!match && !k) {
+                    const inId = incoming.getAttribute("id");
+                    const inCls = incoming.getAttribute("class");
+                    match = unkeyed.find(cand => !used.has(cand)
+                        && cand.localName === incoming.localName
+                        && cand.namespaceURI === incoming.namespaceURI
+                        && cand.getAttribute("id") === inId
+                        && cand.getAttribute("class") === inCls)
+                        || unkeyed.find(cand => !used.has(cand)
+                            && cand.localName === incoming.localName
+                            && cand.namespaceURI === incoming.namespaceURI);
+                }
+                if (match) {
+                    used.add(match);
+                    if (match instanceof SVGElement) {
+                        if (!match.isEqualNode(incoming)) {
+                            const imported = document.importNode(incoming, true);
+                            advancePast(match);
+                            match.replaceWith(imported);
+                            continue;
+                        }
+                        advancePast(match);
+                    } else {
+                        advancePast(match);
+                        if (!match.isEqualNode(incoming)) {
+                            sync_attributes(match, incoming);
+                            morph_children(match, incoming);
+                        }
+                    }
+                } else {
+                    liveParent.insertBefore(document.importNode(incoming, true), cursor);
+                }
+            } else if (incoming.nodeType === Node.TEXT_NODE) {
+                if (cursor && cursor.nodeType === Node.TEXT_NODE) {
+                    if (cursor.nodeValue !== incoming.nodeValue) cursor.nodeValue = incoming.nodeValue;
+                    cursor = cursor.nextSibling;
+                } else {
+                    liveParent.insertBefore(document.createTextNode(incoming.nodeValue), cursor);
+                }
+            } else if (incoming.nodeType === Node.COMMENT_NODE) {
+                if (cursor && cursor.nodeType === Node.COMMENT_NODE) {
+                    if (cursor.nodeValue !== incoming.nodeValue) cursor.nodeValue = incoming.nodeValue;
+                    cursor = cursor.nextSibling;
+                } else {
+                    liveParent.insertBefore(document.createComment(incoming.nodeValue), cursor);
+                }
+            }
+        }
+        while (cursor) {
+            const next = cursor.nextSibling;
+            cursor.remove();
+            cursor = next;
+        }
+    }
+
     function patch_html(html, patchBody, textPatches) {
         const next = new DOMParser().parseFromString(html, "text/html");
         document.title = next.title;
@@ -1460,7 +1574,7 @@
         const patchedInPlace = Array.isArray(textPatches) && apply_text_patches(textPatches);
         if ((patchBody || (Array.isArray(textPatches) && !patchedInPlace))
             && !reorder_html(document.body, next.body)) {
-            document.body.replaceChildren(...next.body.childNodes);
+            morph_children(document.body, next.body);
         } else if (!patchBody) {
             const current = tintDefs(document.body);
             const updated = tintDefs(next.body);
@@ -1470,7 +1584,7 @@
         }
     }
 
-    const layerHook = "[data-d],[data-desegnos-id]";
+    const layerHook = "[data-d]:not(.desegnos-page),[data-desegnos-id]:not(.desegnos-page)";
     const maskSource = node => !!node?.closest("[data-d-mask]>[data-d-mask-source]");
     const layerId = node => node.getAttribute("data-d") || node.getAttribute("data-desegnos-id");
     const layerSelector = id => `[data-d="${id}"],[data-desegnos-id="${id}"]`;
@@ -1480,41 +1594,142 @@
         if (!node || node.hasAttribute("data-d-compound") || maskSource(node) || ![...node.getClientRects()].some(rect =>
             x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
         )) return false;
-        // Read the editor layer's box, without making it receive browser
-        // pointer events or changing any authored styles.
         return getComputedStyle(node).pointerEvents === "none"
             && node.checkVisibility({opacityProperty: true, visibilityProperty: true});
     }
 
+    function isPageRootOrShell(el) {
+        return !el || el === document.documentElement || el === document.body
+            || el.classList?.contains("desegnos-page")
+            || el.classList?.contains("desegnos-viewport")
+            || !!el.closest?.("svg[data-desegnos-tint-defs],svg[data-d-vector-clip],[data-desegnos-draft-copy]");
+    }
+
+    function bodyElementPath(el) {
+        if (!document.body || !document.body.contains(el) || isPageRootOrShell(el)) return null;
+        const path = [];
+        for (let cur = el; cur && cur !== document.body; cur = cur.parentElement) {
+            const parent = cur.parentElement;
+            if (!parent) return null;
+            const kids = parent === document.body
+                ? [...parent.children].filter(c => !c.hasAttribute("data-desegnos-tint-defs") && !c.hasAttribute("data-d-vector-clip") && !c.hasAttribute("data-desegnos-draft-copy"))
+                : [...parent.children].filter(c => !c.hasAttribute("data-desegnos-draft-copy"));
+            const idx = kids.indexOf(cur);
+            if (idx < 0) return null;
+            path.push(idx);
+            if (path.length > 64) return null;
+        }
+        path.reverse();
+        return path.length ? path : null;
+    }
+
+    function stackingRankWithin(node, sc) {
+        let outermostContext = null;
+        let positionedAncestor = null;
+        for (let cur = node; cur && cur !== sc; cur = cur.parentElement) {
+            const cs = getComputedStyle(cur);
+            if (establishesStackingContext(cur, cs)) outermostContext = cur;
+            const parentCs = cur.parentElement && getComputedStyle(cur.parentElement);
+            const flexOrGridItem = cur.parentElement === sc && parentCs && (parentCs.display.includes("flex") || parentCs.display.includes("grid"));
+            if (cs.position !== "static" || flexOrGridItem) positionedAncestor = cur;
+        }
+        if (outermostContext) {
+            const z = paintLevel(getComputedStyle(outermostContext));
+            const tier = z < 0 ? -1 : (z > 0 ? 2 : 1);
+            return {tier, z, anchor: outermostContext};
+        }
+        if (positionedAncestor) {
+            return {tier: 1, z: 0, anchor: positionedAncestor};
+        }
+        return {tier: 0, z: 0, anchor: node};
+    }
+
+    function paintOrderComparison(a, b) {
+        if (a === b) return 0;
+        if (b.contains(a)) return descendantPaintComparison(a, b);
+        if (a.contains(b)) return -descendantPaintComparison(b, a);
+        let sc = a.parentElement;
+        while (sc && (!sc.contains(b) || !establishesStackingContext(sc))) {
+            if (!sc.parentElement) break;
+            sc = sc.parentElement;
+        }
+        if (!sc) sc = document.documentElement;
+        const ra = stackingRankWithin(a, sc);
+        const rb = stackingRankWithin(b, sc);
+        if (ra.tier !== rb.tier) return Math.sign(ra.tier - rb.tier);
+        if (ra.z !== rb.z) return Math.sign(ra.z - rb.z);
+        const p = ra.anchor.parentElement;
+        if (p && p === rb.anchor.parentElement) {
+            const pcs = getComputedStyle(p);
+            if (pcs.display.includes("flex") || pcs.display.includes("grid")) {
+                const oa = Number(getComputedStyle(ra.anchor).order) || 0;
+                const ob = Number(getComputedStyle(rb.anchor).order) || 0;
+                if (oa !== ob) return Math.sign(oa - ob);
+            }
+        }
+        return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    }
+
     function pickLayers(x, y, selected, deep = false) {
-        const ids = new Set();
+        const orderedIds = [];
+        const seen = new Set();
+        const pushId = id => {
+            if (id && !seen.has(id) && orderedIds.length < 24) {
+                seen.add(id);
+                orderedIds.push(id);
+            }
+        };
         let passive = false;
-        // An explicitly selected decoration should be movable even over
-        // another layer. Otherwise the browser's ordinary hits go first.
-        if (selected && passiveLayerAt(document.querySelector(layerSelector(selected)), x, y)) {
-            ids.add(selected);
+        const selectedNode = selected ? document.querySelector(layerSelector(selected)) : null;
+        if (selected && passiveLayerAt(selectedNode, x, y)) {
+            pushId(selected);
             passive = true;
         }
-        for (const element of document.elementsFromPoint(x, y)) {
+        const nativeElements = document.elementsFromPoint(x, y);
+        let topPaintedEl = null;
+        const nativeNodes = [];
+        for (const element of nativeElements) {
+            if (element.hasAttribute?.("data-desegnos-draft-copy") || element.closest?.("[data-desegnos-draft-copy]") || maskSource(element)) {
+                continue;
+            }
+            if (!topPaintedEl) topPaintedEl = element;
             const node = element.closest(layerHook);
-            if (node && compoundPaintHit(node,element) && !maskSource(element) && (!deep || node.checkVisibility({opacityProperty:true,visibilityProperty:true}))) ids.add(layerId(node));
+            if (node && compoundPaintHit(node, element) && (!deep || node.checkVisibility({opacityProperty: true, visibilityProperty: true}))) {
+                nativeNodes.push(node);
+            }
         }
-        if (!ids.size) {
-            const nodes = document.querySelectorAll(layerHook);
-            for (let i = nodes.length - 1; i >= 0 && ids.size < 24; i--) {
-                if (passiveLayerAt(nodes[i], x, y)) {
-                    ids.add(layerId(nodes[i]));
+        let unhooked = null;
+        if (topPaintedEl && !isPageRootOrShell(topPaintedEl) && !topPaintedEl.closest(layerHook)) {
+            unhooked = bodyElementPath(topPaintedEl);
+        }
+        const topCompareTarget = (unhooked ? topPaintedEl : null) || nativeNodes[0] || null;
+        const passiveHits = [];
+        const allHooks = document.querySelectorAll(layerHook);
+        for (let i = allHooks.length - 1; i >= 0; i--) {
+            const node = allHooks[i];
+            if (!passiveLayerAt(node, x, y)) continue;
+            if (!topCompareTarget || paintOrderComparison(node, topCompareTarget) > 0) {
+                passiveHits.push(node);
+            }
+        }
+        passiveHits.sort((a, b) => paintOrderComparison(b, a));
+        if (passiveHits.length) {
+            unhooked = null;
+            if (!orderedIds.length) passive = true;
+            for (const node of passiveHits) pushId(layerId(node));
+        }
+        for (const node of nativeNodes) pushId(layerId(node));
+        if (!orderedIds.length) {
+            for (let i = allHooks.length - 1; i >= 0 && orderedIds.length < 24; i--) {
+                if (passiveLayerAt(allHooks[i], x, y)) {
+                    pushId(layerId(allHooks[i]));
                     passive = true;
                 }
             }
         }
-        return {ids: [...ids].slice(0, 24), passive};
+        return {ids: orderedIds.slice(0, 24), passive, unhooked};
     }
 
-    // Browser paint/hit order is authoritative, including stacking contexts,
-    // transforms and clipping. Override passive hit routing only inside this
-    // synchronous user-initiated query. A constructable sheet never touches
-    // author DOM attributes (and cannot fire their MutationObservers).
     function pickLayerStack(x, y) {
         const visible = el => el && !maskSource(el) && el.checkVisibility({
             opacityProperty: true, visibilityProperty: true
@@ -1529,18 +1744,11 @@
         try {
             if (passive.length) {
                 const sheet = new CSSStyleSheet();
-                // SVG containers with inline-important pointer-events can
-                // still expose their actual painted descendants. Blink
-                // performs the fill/stroke/clip/hole hit test, not us.
                 const svgChildren=passive.filter(el=>el instanceof SVGElement)
                     .map(el=>`${hook(el)} *`);
                 sheet.replaceSync(`${passive.map(hook).join(",")}{pointer-events:auto!important}`
                     + (svgChildren.length ? `${svgChildren.join(",")}{pointer-events:visiblePainted!important}` : ""));
                 document.adoptedStyleSheets = [...oldSheets, sheet];
-                // Inline !important cannot be overridden by an author
-                // stylesheet. Use a transparent pseudo-element hit proxy
-                // instead of writing and restoring the element's style attr.
-                // It lives in the same browser stacking context and clip.
                 const proxies = [];
                 for (const el of passive) {
                     const cs=getComputedStyle(el);
@@ -1556,9 +1764,6 @@
                     const top=positioned ? -(parseFloat(cs.borderTopWidth)||0) : el.offsetTop;
                     const before=getComputedStyle(el,"::before").content;
                     const pseudo=(before==="none" || before==="normal") ? "::before" : "::after";
-                    // Avoid actual painted content, animations, and author
-                    // pseudo transforms. Opacity zero still participates in
-                    // hit-testing but cannot paint a visible frame.
                     proxies.push(`${hook(el)}${pseudo}{content:""!important;display:block!important;position:absolute!important;left:${left}px!important;top:${top}px!important;right:auto!important;bottom:auto!important;width:${el.offsetWidth}px!important;height:${el.offsetHeight}px!important;box-sizing:border-box!important;margin:0!important;padding:0!important;border:0!important;border-radius:inherit!important;opacity:0!important;background:transparent!important;pointer-events:auto!important;transform:none!important;rotate:none!important;scale:none!important;translate:none!important;clip-path:none!important;mask:none!important;filter:none!important;animation:none!important;transition:none!important;z-index:auto!important}`);
                 }
                 if (proxies.length) {
@@ -1576,11 +1781,6 @@
                     ids.push(id);
                 }
             }
-            // Replaced elements cannot generate pseudo-elements on themselves.
-            // Test a temporary parent pseudo in the target's actual stacking
-            // and containing context, then insert at the native hit position.
-            // SVG paths use Blink's actual fill/stroke test and the outer SVG's
-            // paint slot; its clip is measured by the same browser-native probe.
             for (const el of passive) {
                 const id=layerId(el);
                 if (!id || owners.has(id) || getComputedStyle(el).pointerEvents!=="none") continue;
@@ -1626,9 +1826,6 @@
         const before=getComputedStyle(parent,"::before").content;
         const pseudo=before==="none"||before==="normal"?"::before":"::after";
         const other=pseudo==="::before"?"::after":"::before";
-        // Suppress only the parent hit so the returned parent node denotes
-        // this pseudo, and retain existing actual descendant hit routing.
-        // No authored element, style attribute or child list is mutated.
         const preserve=[];
         for (const n of nativeHits) {
             if (n===parent || !parent.contains(n)) continue;
@@ -1650,9 +1847,6 @@
         try {
             document.adoptedStyleSheets=[...old,sheet];
             if (getComputedStyle(parent).pointerEvents!=="none") {
-                // An inline-important pointer rule beats the temporary
-                // author sheet. Hide only the parent box instead, retaining
-                // visible descendant hits and explicitly visible proxy.
                 const suppress=new CSSStyleSheet();
                 suppress.replaceSync(`${selector}{visibility:hidden!important}`);
                 document.adoptedStyleSheets=[...old,sheet,suppress];
@@ -1678,9 +1872,6 @@
     }
 
     function descendantPaintComparison(descendant,ancestor) {
-        // An ancestor that owns a stacking context paints its background
-        // before negative child contexts. Without that context, a negative
-        // positioned descendant can paint behind the ancestor itself.
         let outermost=null;
         for(let n=descendant;n&&n!==ancestor;n=n.parentElement) {
             if(establishesStackingContext(n)) outermost=n;
@@ -1689,9 +1880,6 @@
             && !establishesStackingContext(ancestor) ? -1:1;
     }
 
-    // Two equal-level siblings paint in CSS order (and DOM order on ties).
-    // Only use this to resolve a proxy's before/after pseudo position or
-    // another residual in the same context. Native hit order remains primary.
     function siblingPaintComparison(a,b) {
         if (a===b) return 0;
         if(b.contains(a)) return descendantPaintComparison(a,b);
@@ -1705,8 +1893,6 @@
         if (aa===bb) return 0;
         const ca=getComputedStyle(aa),cb=getComputedStyle(bb),parent=getComputedStyle(common);
         const flexOrGrid=parent.display.includes("flex")||parent.display.includes("grid");
-        // A non-context ancestor can contain a positioned descendant that
-        // escapes it. Do not guess that ancestor's global paint priority.
         if (aa!==a && !establishesStackingContext(aa,ca) ||
             bb!==b && !establishesStackingContext(bb,cb)) return 0;
         if ((ca.position==="static")!==(cb.position==="static") && !flexOrGrid) return 0;
@@ -1745,15 +1931,11 @@
         sheet.replaceSync(`${selector}{pointer-events:bounding-box!important}`);
         try {
             document.adoptedStyleSheets=[...old,sheet];
-            // A non-mutating native bounding-box hit honors SVG clipping
-            // (including CSS basic shapes and transformed clipPaths).
             if(getComputedStyle(node).pointerEvents!=="bounding-box") return null;
             return document.elementsFromPoint(x,y).includes(node);
         } finally {document.adoptedStyleSheets=old;}
     }
 
-    // A referenced SVG clip is expressed in the clipped node's own
-    // coordinate system, not the viewport or the outer SVG's AABB.
     function svgClipContains(node,clip,screen,seen=new Set()) {
         const match=clip.match(/^url\(["']?([^"')]+)["']?\)$/);
         if(!match) return false;
@@ -1769,8 +1951,6 @@
                 point=new DOMPoint((point.x-box.x)/box.width,(point.y-box.y)/box.height);
             }
             function localPoint(n,pt) {
-                // Reading transform items is nonmutating; consolidate()
-                // would change the author's transform list.
                 let m=new DOMMatrix();
                 const list=n.transform?.baseVal;
                 if(list) for(let i=0;i<list.numberOfItems;i++) {
@@ -1806,8 +1986,6 @@
             const p=new DOMPoint(x,y).matrixTransform(matrix.inverse());
             if (!((cs.fill!=="none" && Number(cs.fillOpacity)>0 && el.isPointInFill(p))
                 || (cs.stroke!=="none" && Number(cs.strokeOpacity)>0 && parseFloat(cs.strokeWidth)>0 && el.isPointInStroke(p)))) return null;
-            // Check nested clip geometry against the browser where possible.
-            // The outer SVG clip is evaluated by the actual parent proxy.
             for(let n=el;n&&n!==root;n=n.parentElement) {
                 const clip=getComputedStyle(n).clipPath;
                 if (clip!=="none") {
@@ -1829,8 +2007,7 @@
         for (const [node, key] of nodes) {
             let ancestor = node.parentElement;
             while (ancestor && !nodes.has(ancestor)) ancestor = ancestor.parentElement;
-            if (ancestor) continue; // The DOM parent already moves this child.
-            // Read the committed translation once, not once per pointer move.
+            if (ancestor) continue;
             const lengths = getComputedStyle(node).translate.split(/\s+(?![^()]*\))/);
             const x = lengths[0] === "none" ? "0px" : lengths[0];
             const y = lengths[1] ?? "0px";
@@ -1852,6 +2029,8 @@
 
     function drawDraft() {
         renderDraft = 0;
+        const activeCopies = new Set(draft.filter(d => d.copy).map(d => d.id));
+        clearDraftClones(activeCopies);
         if (!draft.length) {
             draftMovements.clear();
             draftTransforms.clear();
@@ -1861,7 +2040,17 @@
             document.head.append(draftStyle);
         }
         if (!draftStyle) return;
-        const css = draft.flatMap(({id, dx, dy, width, height, order, matrix, compose, children_to_move}) => {
+        const css = draft.flatMap(({id, dx, dy, width, height, order, matrix, compose, copy, children_to_move}) => {
+            if (copy) {
+                const targets = moveTargets(id, []);
+                const clone = ensureDraftClone(id);
+                if (!clone || !targets.length) return [];
+                if (clone.dataset.desegnosRootClone === "1") {
+                    return `[data-desegnos-draft-copy="${CSS.escape(id)}"]{pointer-events:none!important;translate:${dx}px ${dy}px!important;}`;
+                }
+                const {x, y, z} = targets[0];
+                return `[data-desegnos-draft-copy="${CSS.escape(id)}"]{pointer-events:none!important;translate:calc(${x} + ${dx}px) calc(${y} + ${dy}px)${z ? " " + z : ""}!important;}`;
+            }
             const selector = layerSelector(id);
             if (matrix) {
                 if (compose) {
@@ -1889,7 +2078,6 @@
         if (Number.isSafeInteger(data.highlight) && Array.isArray(data.selectors)) {
             const nodes = new Set();
             for (const selector of data.selectors) {
-                // An unsaved selector can be incomplete. Others should still resolve.
                 try { for (const node of document.querySelectorAll(selector)) nodes.add(node); } catch {}
             }
             let rects = [];
@@ -1945,8 +2133,8 @@
                 const ids = pickLayerStack(data.x, data.y);
                 reply({hit: {request: data.request, ids, stack: true, rev: currentRev}}, editor);
             } else {
-                const {ids, passive} = pickLayers(data.x, data.y, data.selected, data.deep === true);
-                reply({hit: {request: data.request, ids, passive, rev: currentRev}}, editor);
+                const {ids, passive, unhooked} = pickLayers(data.x, data.y, data.selected, data.deep === true);
+                reply({hit: {request: data.request, ids, passive, unhooked, rev: currentRev}}, editor);
             }
             return;
         }
@@ -1962,9 +2150,6 @@
             }
             if (Object.hasOwn(data, "previewCss")) patch_preview_css(data.previewCss);
             if (Array.isArray(data.tintPreview)) patch_tint_preview(data.tintPreview);
-            // The editor may have optimistically projected the released
-            // resize. Restore measured geometry even when an immediate Undo
-            // returns to the exact coordinates last reported before the drag.
             if (hadDraft && !draft.length) postLiveRects(true);
             return;
         }
@@ -1972,8 +2157,6 @@
             if (Number.isSafeInteger(data.scope.rev)) currentRev = data.scope.rev;
             if (typeof data.scope.pageId === "string") currentPageId = data.scope.pageId;
             if (typeof data.scope.sizeId === "string") currentSizeId = data.scope.sizeId;
-            // Even an identical compiled stylesheet can belong to a new
-            // authoritative revision after an optimistic editor preview.
             postLiveRects(true);
             return;
         }
@@ -1982,9 +2165,8 @@
         if (Number.isSafeInteger(rev)) currentRev = rev;
         if (typeof pageId === "string") currentPageId = pageId;
         if (typeof sizeId === "string") currentSizeId = sizeId;
-        // A newly committed stylesheet or body invalidates cached base positions.
-        // Reapply any still-active draft against it in the same frame.
         if (draftStyle) draftStyle.textContent = "";
+        clearDraftClones();
         draftMovements.clear();
         draftTransforms.clear();
         if (css !== null) patch_css(css);
@@ -2089,8 +2271,6 @@
             if(node.nodeType!==Node.ELEMENT_NODE) return;
             const tag=node.localName;
             if(tag==="br") {runs.push({br:true,start:offset,end:offset,chain,brAttrs:Object.fromEntries([...node.attributes].map(a=>[a.name,a.value]))});return;}
-            // A browser Enter/paste may emit line-break divs. Keep the
-            // text, not transient contenteditable block wrappers.
             if(tag==="div"||tag==="p") {
                 if(runs.length&&!runs[runs.length-1].br) runs.push({br:true,start:offset,end:offset,chain});
                 for(const child of node.childNodes) emit(child,chain);
@@ -2230,9 +2410,6 @@
             for(const w of run.chain) {
                 const sameTag=w.tag===tag||(tag==="strong"&&w.tag==="b")||(tag==="em"&&w.tag==="i");
                 if(sameTag) {
-                    // Preserve author classes/data and independent inline styles
-                    // when splitting a formatted run. Only the selected
-                    // formatting or href changes.
                     if(action==="link") {
                         existingLink=w;
                         if(!value&&(w.attrs||w.style)) {
@@ -2258,9 +2435,6 @@
                 } else chain.push(w);
             }
             if(action==="underline"&&remove) {
-                // The anchor's own UA/author decoration propagates into
-                // its descendants. Neutralize it on the split selected
-                // anchor itself, never by changing an unrelated link.
                 for(let i=0;i<chain.length;i++) if(chain[i].tag==="a") {
                     chain[i]={...chain[i],style:{...chain[i].style,"text-decoration":"none !important"}};
                 }
@@ -2278,8 +2452,6 @@
         }
         edit.el.replaceChildren(inlineBuild(parts));
         if(action==="bold"||action==="italic"||(action==="underline"&&!remove)) {
-            // A semantic tag is preferred; author overrides can otherwise
-            // make a successful toolbar action visibly ineffective.
             const after=inlineRuns(edit.el);
             if(after.some(run=>!run.br&&run.start<r.end&&run.end>r.start&&run[action]===remove)){
                 const fallback=after.flatMap(run=>{
@@ -2304,9 +2476,6 @@
     function finishInlineEdit(commit,exitPoint=null) {
         if (!inlineEdit) return;
         const {el, id, prev, initialText, dirty, onKeyDown, onInput, onBeforeInput, rich} = inlineEdit;
-        // A click on a layer displaced by the editing-only expansion must
-        // retain its DOM identity and relative origin after the text collapses.
-        // Capture the actual browser paint-order pick before changing geometry.
         const exitHits = prev.clampStyle && exitPoint
             && Number.isFinite(exitPoint.x) && Number.isFinite(exitPoint.y)
             ? (() => {
@@ -2341,9 +2510,6 @@
         el.style.outlineOffset = prev.outlineOffset;
         el.style.cursor = prev.cursor;
         el.style.userSelect = prev.userSelect;
-        // Any temporary expansion for a clamped text edit is browser-only.
-        // Restore the precise inline declarations and priorities on both
-        // commit and cancel before replying with the authored inner HTML.
         for (const [property,value,priority] of prev.clampStyle ?? []) {
             if (value) el.style.setProperty(property,value,priority);
             else el.style.removeProperty(property);
@@ -2354,9 +2520,6 @@
         el.blur();
         if(prev.clampStyle){
             el.scrollTop=prev.scrollTop;el.scrollLeft=prev.scrollLeft;
-            // Send the restored real box before the inline commit advances
-            // the authoritative revision. Debounced mutation observations
-            // can otherwise be discarded by the revision fence during Undo.
             postLiveRects(true);
         }
         const exitPick=exitHits&&{passive:exitHits.passive,hits:exitHits.hits.flatMap(({id,node,rx,ry})=>{
@@ -2392,11 +2555,6 @@
             userSelect: el.style.userSelect,
         };
         const initialText = readInlineText(el);
-        // The default caret is placed at the end of the real text. In a
-        // line-clamped layer that end may be many lines beyond the paint clip.
-        // Expand the live editable box until this edit finishes instead of
-        // making the user type at an invisible caret. Never persist these
-        // temporary properties into PageCode or Preview/Export.
         const inlineStyle=getComputedStyle(el);
         if (Number.parseInt(inlineStyle.webkitLineClamp,10)>0 && inlineStyle.webkitBoxOrient==="vertical"
             && ["flow-root","-webkit-box","inline-block","inline-flow-root","-webkit-inline-box"].includes(inlineStyle.display)) {
@@ -2502,11 +2660,6 @@
         inlineEdit.dirty = true;
     }
 
-    // Cursor picks are editor operations, not native form focus. Keep DOM
-    // mouse events for hover/pressed/author paint, but suppress the browser's
-    // mousedown focus default (which otherwise persists into Properties).
-    // This script belongs only to the editing canvas. Preview/Play retain
-    // natural interaction and explicit inline editing retains its caret.
     addEventListener("mousedown", event => {
         if (playing || isInsideInlineEdit(event.target)) return;
         event.stopImmediatePropagation();
@@ -2515,8 +2668,6 @@
         if (!inlineEdit && focused && focused !== document.body
             && focused !== document.documentElement) focused.blur?.();
     }, true);
-    // Editor Tab belongs to the GPUI focus router, not an authored control.
-    // Do not fight programmatic focus traps or autofocus from authored code.
     addEventListener("keydown", event => {
         if (!playing && event.key === "Tab" && !isInsideInlineEdit(event.target)) event.preventDefault();
     }, true);
@@ -2533,9 +2684,6 @@
             inlineSelectionReply();
         }
     });
-    // Browser activation is the only source of runtime clicks. Native
-    // deterministic actions consume the trusted click's actual ancestry,
-    // never a second synthetic click or a model rectangle on mouse-down.
     const playPath=event=>event.composedPath().filter(node=>node instanceof Element);
     const playIds=path=>[...new Set(path.map(el=>el.getAttribute("data-d")||el.getAttribute("data-desegnos-id")).filter(Boolean))];
     const ownedClick=new WeakSet();
@@ -2548,8 +2696,6 @@
         const ids=playIds(playPath(event));
         if(ids.some(id=>nativePlaySources.has(id))){
             ownedClick.add(event);
-            // A designer action takes precedence over an anchor default,
-            // but the authored click listener still runs exactly once.
             event.preventDefault();
             reply({playReceipt:playConfig.receipt,playInput:{kind:"click",ids,href:null}},editor);
         }
@@ -2560,13 +2706,9 @@
         const anchor=path.find(el=>el.localName==="a"||el.localName==="area");
         const href=anchor?.getAttribute("href")??anchor?.getAttributeNS("http://www.w3.org/1999/xlink","href");
         if(href==null||href.trim().startsWith("#")||/^javascript:/i.test(href.trim()))return;
-        // Honor author preventDefault first; route ordinary page links
-        // without allowing a sandbox frame to replace the native artboard.
         event.preventDefault();
         reply({playReceipt:playConfig.receipt,playInput:{kind:"click",ids:[],href}},editor);
     });
-    // Editing still forwards hover and physical press for CSS :active.
-    // It must not run authored pointer/click handlers beneath a layer move.
     for(const name of ["pointerdown","pointerup","mouseup","dblclick","auxclick","contextmenu"]){
         addEventListener(name,event=>{
             if(!playing&&!isInsideInlineEdit(event.target))event.stopImmediatePropagation();
@@ -2587,8 +2729,6 @@
         addEventListener("focusout",()=>nativeSetTimeout(reportPlayFocus,0),true);
         addEventListener("DOMContentLoaded",reportPlayFocus,{once:true});
     }
-    // Native canvas is a local sandbox: execute authored submit listeners,
-    // never send real form data to a remote destination.
     addEventListener("submit",event=>{
         if(!playing)event.stopImmediatePropagation();
         event.preventDefault();

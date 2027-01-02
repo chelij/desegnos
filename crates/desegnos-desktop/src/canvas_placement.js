@@ -1,7 +1,5 @@
 async function (source, maxBoxes) {
     if (location.href !== source) return "null";
-    // Capture in artboard CSS pixels, including boxes left beyond the viewport.
-    // Clip only in the raster path; the out-of-view coordinates are evidence here.
     try {
         await document.fonts.ready;
         const result = [];
@@ -37,8 +35,6 @@ async function (source, maxBoxes) {
         function semanticKey(element, tag, style) {
             if (element.id) return "id:" + clean(element.id, 160);
             if (element.matches(".desegnos-page,.desegnos-viewport")) return null;
-            // Use semantic groups, not sibling indices: an insertion above
-            // a repeated card must not turn all its neighbors into additions.
             let text = "";
             for (let node = element.firstChild, n = 0; node && n < 8; node = node.nextSibling, n++) {
                 if (node.nodeType === Node.TEXT_NODE) {
@@ -59,9 +55,6 @@ async function (source, maxBoxes) {
             const name = clean(element.getAttribute("name") || element.getAttribute("href") || element.getAttribute("src"));
             return [tag, label, name, text].join("|");
         }
-        // DOM traversal is bounded separately from the number of measured
-        // boxes. Exceeding either limit fails the check instead of quietly
-        // ignoring potentially misplaced content.
         const nodes = document.body?.querySelectorAll("*") ?? [];
         if (nodes.length > maxBoxes * 8) return "null";
         for (const element of nodes) {

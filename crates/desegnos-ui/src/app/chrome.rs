@@ -16,24 +16,27 @@ const MENU_ROW_INSET: f32 = MENU_PADDING + 2. * MENU_BORDER;
 
 impl AppView {
     pub(super) fn choosing_file(&self) -> bool {
-        fn picker(name: &str) -> bool {
-            matches!(
-                name,
-                "open_project"
-                    | "save_project_copy"
-                    | "pick_project_save_path"
-                    | "pick_export_destination"
-                    | "pick_website_import_source"
-                    | "pick_project_location"
-            )
+        fn picker(name: &str, args: &Value) -> bool {
+            match name {
+                "open_project" => !args["path"].is_string(),
+                "save_project_copy"
+                | "pick_project_save_path"
+                | "pick_export_destination"
+                | "pick_website_import_source"
+                | "pick_project_location" => true,
+                _ => false,
+            }
         }
         self.pending.iter().any(|p| {
-            picker(&p.command) || p.command == "save_project_checked" && p.args["saveAs"] == true
+            picker(&p.command, &p.args)
+                || p.command == "save_project_checked" && p.args["saveAs"] == true
         }) || self.native_queue.iter().any(|(name, args, _)| {
-            picker(name) || name == "save_project_checked" && args["saveAs"] == true
+            picker(name, args) || name == "save_project_checked" && args["saveAs"] == true
         })
     }
     pub(super) fn show_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays(cx);
+        self.input_router.overlays.close_palette();
         if panel == "grid" && self.panel != Some(panel) {
             self.reset_grid_draft();
         }
@@ -58,6 +61,8 @@ impl AppView {
     }
 
     pub(super) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays(cx);
+        self.input_router.overlays.close_palette();
         if self.showing_settings(section) {
             return;
         }
@@ -72,11 +77,27 @@ impl AppView {
             SettingsSection::Appearance => self.invoke("get_app_settings", json!({}), cx),
             SettingsSection::Ai => self.invoke("get_ai_settings", json!({"refreshModels":false}), cx),
             SettingsSection::WebSearch => {
+                let temp_setup_running = self.pending.iter().any(|job| {
+                    matches!(
+                        job.command.as_str(),
+                        "pull_temporary_web_search_image" | "run_temporary_web_search_setup"
+                    )
+                });
                 self.cache.remove("web-search-settings-view");
-                self.cache.remove("web-search-provider-draft");
+                if temp_setup_running {
+                    self.cache
+                        .insert("web-search-provider-draft".into(), json!("temporary"));
+                } else {
+                    self.cache.remove("web-search-provider-draft");
+                }
                 self.cache.remove("web-search-settings-error");
+                self.cache.remove("web-search-temporary-notice");
                 self.fields.reset_prefix("web-search-setting-");
                 self.invoke("get_web_search_settings", json!({}), cx);
+            }
+            SettingsSection::Mcp => {
+                self.cache.remove("mcp-settings-error");
+                self.invoke("get_mcp_settings", json!({}), cx);
             }
         }
         cx.notify();
@@ -113,9 +134,18 @@ impl AppView {
             })
             .to_owned();
         let project = self.session.project();
+        let include_presenter_notes =
+            super::project_panels::export_include_presenter_notes(&self.cache, project);
         self.invoke(
             "prepare_export",
-            json!({"projectId":project.id,"revision":project.revision,"preview":false,"destination":destination,"pdfMode":pdf_mode}),
+            json!({
+                "projectId": project.id,
+                "revision": project.revision,
+                "preview": false,
+                "destination": destination,
+                "pdfMode": pdf_mode,
+                "includePresenterNotes": include_presenter_notes,
+            }),
             cx,
         );
     }
@@ -128,6 +158,7 @@ impl AppView {
 
     pub(super) fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
         if self.panel == Some(panel) {
+            self.on_close_request_history_panel();
             self.panel = None;
             cx.notify();
         } else {
@@ -183,109 +214,6 @@ impl AppView {
             .text_size(px(theme::TEXT_SM))
             .text_color(t.text)
             .child(self.wordmark(cx));
-        if !open_projects.is_empty() {
-            let mut tabs = div()
-                .id("project-tabs")
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_x_scroll();
-            for (index, tab) in open_projects.iter().enumerate() {
-                let id = tab["id"].as_str().unwrap_or_default().to_owned();
-                let name = tab["name"].as_str().unwrap_or("Untitled").to_owned();
-                let active = tab["active"] == true;
-                let dirty = tab["dirty"] == true || self.has_code_drafts_for(&tab["id"]);
-                let group = SharedString::from(format!("project-tab-{id}"));
-                let switch = id.clone();
-                let close = id.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("tab-{id}")))
-                    .group(group.clone())
-                    .h(px(theme::CONTROL_MD))
-                    .flex_none()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_SM))
-                    .border_1()
-                    .border_color(if active { t.border } else { rgba(0x00000000) })
-                    .bg(if active { t.surface_raised } else { rgba(0x00000000) })
-                    .hover(move |d| {
-                        d.bg(if active {
-                            t.surface_raised
-                        } else {
-                            t.surface_muted
-                        })
-                    })
-                    .active(move |d| d.bg(t.surface_sunken));
-                let mut label = div()
-                    .id(SharedString::from(format!("tab-name-{id}")))
-                    .h_full()
-                    .min_w(px(0.))
-                    .max_w(px(180.))
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_2))
-                    .pl(px(theme::SPACE_3))
-                    .pr(px(theme::SPACE_2))
-                    .rounded(px(theme::RADIUS_SM))
-                    .border_1()
-                    .border_color(rgba(0x00000000))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(move |s| s.border_color(t.accent))
-                    .tooltip(ui::tip(name.clone()))
-                    .child(
-                        div()
-                            .w(px(8.))
-                            .h(px(8.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(theme::project_colour(index)),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(name.clone()),
-                    );
-                if dirty {
-                    label = label.child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(t.accent),
-                    );
-                }
-                row = row
-                    .child(
-                        label
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.flush_properties(cx);
-                                s.home = false;
-                                s.invoke("switch_project", json!({"projectId":switch}), cx);
-                            })),
-                    )
-                    .child(
-                        ui::icon_button_sm(
-                            SharedString::from(format!("close-tab-{id}")),
-                            "close",
-                            cx,
-                        )
-                        .group_hover(group, |d| d.opacity(1.))
-                        .opacity(if active { 1. } else { 0.65 })
-                        .tooltip(ui::tip(format!("Close {name}")))
-                        .on_click(cx.listener(move |s, _, _, cx| s.close_tab(close.clone(), cx))),
-                    );
-                tabs = tabs.child(row);
-            }
-            bar = bar.child(tabs);
-        }
         let menu = ui::button("bar-menu", "Menu", cx)
             .relative()
             .child(icon("chevron-down", 12., t.muted))
@@ -326,8 +254,6 @@ impl AppView {
             let keyboard = matches!(event, ClickEvent::Keyboard(_));
             if s.panel == Some("menu") {
                 if keyboard {
-                    // GPUI delivers Enter/Space once on key-up. While open,
-                    // activate the highlighted row, rather than the trigger.
                     s.activate_highlighted_menu_row(window, cx);
                 } else {
                     s.close_menu(window, cx);
@@ -338,6 +264,167 @@ impl AppView {
                 s.open_menu(false, cx);
             }
         })));
+        if !open_projects.is_empty() {
+            if let Some((active_idx, active_id)) = open_projects
+                .iter()
+                .enumerate()
+                .find(|(_, tab)| tab["active"] == true)
+                .and_then(|(idx, tab)| tab["id"].as_str().map(|id| (idx, id.to_owned())))
+            {
+                let win_w = f32::from(window.viewport_size().width).round() as i32;
+                let bar_w = f32::from(self.project_tabs_scroll.bounds().size.width).round() as i32;
+                let scroll_key = (active_id.clone(), open_projects.len(), win_w, bar_w);
+                let mut last = self.last_scrolled_project_tab.borrow_mut();
+                if last.as_ref() != Some(&scroll_key) {
+                    *last = Some(scroll_key);
+                    drop(last);
+                    self.project_tabs_scroll.scroll_to_item(active_idx);
+                    let view = cx.entity();
+                    let target_id = active_id;
+                    window.on_next_frame(move |window, cx| {
+                        view.update(cx, |app, cx| {
+                            let projects = app.workspace["openProjects"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                            let Some(idx) = projects.iter().position(|tab| {
+                                tab["active"] == true && tab["id"].as_str() == Some(target_id.as_str())
+                            }) else {
+                                return;
+                            };
+                            let scroll = app.project_tabs_scroll.clone();
+                            let viewport = scroll.bounds();
+                            let new_win_w = f32::from(window.viewport_size().width).round() as i32;
+                            let new_bar_w = f32::from(viewport.size.width).round() as i32;
+                            *app.last_scrolled_project_tab.borrow_mut() =
+                                Some((target_id, projects.len(), new_win_w, new_bar_w));
+                            if let Some(item) = scroll.bounds_for_item(idx) {
+                                let delta = if item.right() > viewport.right() {
+                                    item.right() - viewport.right()
+                                } else if item.left() < viewport.left() {
+                                    item.left() - viewport.left()
+                                } else {
+                                    px(0.)
+                                };
+                                if delta != px(0.) {
+                                    let offset = scroll.offset();
+                                    let max_x = scroll.max_offset().width;
+                                    let next_x = (offset.x - delta).clamp(-max_x, px(0.));
+                                    scroll.set_offset(point(next_x, offset.y));
+                                    cx.notify();
+                                }
+                            } else {
+                                scroll.scroll_to_item(idx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            }
+            let mut tabs = div()
+                .id("project-tabs")
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_x_scroll()
+                .track_scroll(&self.project_tabs_scroll);
+            for (index, tab) in open_projects.iter().enumerate() {
+                let id = tab["id"].as_str().unwrap_or_default().to_owned();
+                let name = tab["name"].as_str().unwrap_or("Untitled").to_owned();
+                let active = tab["active"] == true;
+                let dirty = tab["dirty"] == true || self.has_code_drafts_for(&tab["id"]);
+                let group = SharedString::from(format!("project-tab-{id}"));
+                let switch = id.clone();
+                let close = id.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("tab-{id}")))
+                    .group(group.clone())
+                    .h(px(theme::CONTROL_MD))
+                    .flex_none()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(if active { t.border } else { rgba(0x00000000) })
+                    .bg(if active { t.surface_raised } else { rgba(0x00000000) })
+                    .hover(move |d| {
+                        d.bg(if active {
+                            t.surface_raised
+                        } else {
+                            t.surface_muted
+                        })
+                    })
+                    .active(move |d| d.bg(t.surface_sunken));
+                let label = div()
+                    .id(SharedString::from(format!("tab-name-{id}")))
+                    .h_full()
+                    .min_w(px(0.))
+                    .max_w(px(180.))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .pl(px(theme::SPACE_3))
+                    .pr(px(theme::SPACE_2))
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(move |s| s.border_color(t.accent))
+                    .tooltip(ui::tip(name.clone()))
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme::project_colour(index)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(if dirty { t.accent } else { rgba(0x00000000) }),
+                    );
+                row = row
+                    .child(
+                        label
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.flush_properties(cx);
+                                s.paint_format = false;
+                                s.home = false;
+                                s.invoke("switch_project", json!({"projectId":switch}), cx);
+                            })),
+                    )
+                    .child(
+                        ui::icon_button_sm(
+                            SharedString::from(format!("close-tab-{id}")),
+                            "close",
+                            cx,
+                        )
+                        .group_hover(group, |d| d.opacity(1.))
+                        .opacity(if active { 1. } else { 0.65 })
+                        .tooltip(ui::tip(format!("Close {name}")))
+                        .on_click(cx.listener(move |s, _, _, cx| s.close_tab(close.clone(), cx))),
+                    );
+                tabs = tabs.child(row);
+            }
+            bar = bar.child(tabs);
+        } else {
+            bar = bar.child(div().id("project-tabs-spacer").flex_1().min_w(px(0.)));
+        }
         let mut actions = div()
             .flex()
             .flex_none()
@@ -394,7 +481,6 @@ impl AppView {
                             window.prevent_default();
                         }
                     }))
-                    // Focused GPUI buttons already emit one click on Enter/Space.
                     .on_click(cx.listener(|s, _, window, cx| { s.route_history(false, false, window, cx); }))
             } else {
                 undo
@@ -412,7 +498,6 @@ impl AppView {
                             window.prevent_default();
                         }
                     }))
-                    // Focused GPUI buttons already emit one click on Enter/Space.
                     .on_click(cx.listener(|s, _, window, cx| { s.route_history(true, false, window, cx); }))
             } else {
                 redo
@@ -451,6 +536,7 @@ impl AppView {
                 (false, false) => ("play", "Play", "play"),
             };
             let present = ui::labeled_icon("bar-present", icon, label, compact, cx)
+                .when(!compact, |d| d.min_w(px(112.)).justify_center())
                 .tooltip(ui::tip(format!("{} · {}", label, super::actions::shortcut_label(action))));
             let present = if playing || preview_open { ui::active(present, cx) } else { present };
             actions = actions.child(present.on_click(cx.listener(move |s, _, w, cx| {
@@ -468,8 +554,8 @@ impl AppView {
             } else {
                 export
             };
-            actions =
-                actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
+            actions = actions
+                .child(export.on_click(cx.listener(|s, _, _, cx| s.toggle_panel("export", cx))));
         }
         if !ai_connected && !self.showing_settings(SettingsSection::Ai) {
             let compact_ai = compact
@@ -911,9 +997,6 @@ impl AppView {
                 true
             }
             "enter" | "space" if !event.keystroke.modifiers.modified() => {
-                // The focused trigger's keyboard ClickEvent will activate on
-                // key-up. A mouse-open menu preserving a text input's focus
-                // instead uses this key-down route.
                 if !self.menu_focus.is_focused(window) {
                     self.activate_highlighted_menu_row(window, cx);
                 }
@@ -962,7 +1045,15 @@ impl AppView {
             (viewport.width - px(MENU_EDGE + MENU_MIN_WIDTH)).max(px(MENU_EDGE)),
         );
         let top = bounds.bottom() + px(4.);
-        let scrim = Self::menu_scrim("menu-scrim")
+        let scrim = div()
+            .id("menu-scrim")
+            .absolute()
+            .top(px(TOP as f32))
+            .left_0()
+            .w_full()
+            .h((viewport.height - px(TOP as f32)).max(px(0.)))
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
@@ -972,17 +1063,37 @@ impl AppView {
                     s.menu_search.clear();
                     cx.notify();
                 }),
-            );
+            )
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         let entries = self.menu_entries();
-        scrim.child(
-            self.menu_level(&entries, None, cx)
-                .absolute()
-                .left(left)
-                .top(top)
-                .max_w((viewport.width - left - px(MENU_EDGE))
-                    .clamp(px(MENU_MIN_WIDTH), px(MENU_MAX_WIDTH)))
-                .max_h((viewport.height - top - px(MENU_EDGE)).max(px(32.))),
-        )
+        div()
+            .id("menu-layer")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(scrim)
+            .child(
+                self.menu_level(&entries, None, cx)
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .max_w(
+                        (viewport.width - left - px(MENU_EDGE))
+                            .clamp(px(MENU_MIN_WIDTH), px(MENU_MAX_WIDTH)),
+                    )
+                    .max_h((viewport.height - top - px(MENU_EDGE)).max(px(32.)))
+                    .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                        if !s.menu_bounds.get().contains(&e.position) && s.panel == Some("menu") {
+                            s.panel = None;
+                            s.menu_sub = None;
+                            s.menu_active = None;
+                            s.menu_search.clear();
+                            cx.notify();
+                        }
+                    })),
+            )
     }
 
     fn menu_level(
@@ -1010,8 +1121,13 @@ impl AppView {
             .bg(t.surface_raised)
             .text_color(t.text)
             .shadow(t.shadow_2())
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         for entry in entries.iter() {
             if entry.separator {
                 panel = panel.child(

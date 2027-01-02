@@ -1,7 +1,9 @@
 use desegnos_core::{Error, Result, WebsiteExport, digest};
+#[cfg(unix)]
+use std::fs::File;
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::Write,
     path::{Component, Path, PathBuf},
 };
@@ -116,7 +118,16 @@ fn read_export_file(root: &Path, relative: &str) -> Result<Vec<u8>> {
     crate::source_files::read_exact_bounded(&mut input, metadata.len(), MAX_BYTES)
 }
 
+fn is_safe_host_absolute_dir(path: &Path) -> bool {
+    desegnos_core::is_safe_host_absolute_dir(path)
+}
+
 pub fn read_export_folder(root: &Path, max_file_bytes: usize) -> Result<BTreeMap<String, Vec<u8>>> {
+    if !is_safe_host_absolute_dir(root) {
+        return Err(Error(
+            "The export folder path is from another operating system or is not a valid local folder on this device.".into(),
+        ));
+    }
     let mut paths = Vec::new();
     collect_text_files(root, "", &mut paths, 0)?;
     let mut files = BTreeMap::new();
@@ -204,7 +215,7 @@ pub fn write_export_into(root: &Path, export: &WebsiteExport, durable: bool) -> 
 }
 
 pub(crate) fn parent_directory(parent: &Path) -> Result<PathBuf> {
-    if !parent.is_absolute()
+    if !is_safe_host_absolute_dir(parent)
         || parent
             .components()
             .any(|p| matches!(p, Component::ParentDir))
@@ -294,7 +305,7 @@ fn write_export_at(
         return Ok(None);
     }
     let path = parent.join(name);
-    let metadata = fs::symlink_metadata(&path).map_err(io)?;
+    let _metadata = fs::symlink_metadata(&path).map_err(io)?;
     let written = WrittenWebsiteExport {
         path,
         page_count: export.page_count,
@@ -308,7 +319,7 @@ fn write_export_at(
         #[cfg(unix)]
         directory_identity: {
             use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
+            (_metadata.dev(), _metadata.ino())
         },
     };
     written.verify()?;
@@ -491,11 +502,43 @@ fn write_at(
     result
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) => Ok(false),
+        Some(ERROR_ACCESS_DENIED) if fs::symlink_metadata(to).is_ok() => Ok(false),
+        _ => Err(err),
+    }
+}
+
 #[cfg(not(unix))]
 fn write_at(parent: &Path, stage_name: &str, name: &str, export: &WebsiteExport) -> Result<bool> {
     use std::fs::OpenOptions;
     let stage = parent.join(stage_name);
     fs::create_dir(&stage).map_err(io)?;
+    let destination = parent.join(name);
     let result = (|| {
         for (relative, bytes) in &export.files {
             let path = checked_path(&stage, relative)?;
@@ -510,14 +553,23 @@ fn write_at(parent: &Path, stage_name: &str, name: &str, export: &WebsiteExport)
             file.write_all(bytes).map_err(io)?;
             file.sync_all().map_err(io)?;
         }
-        match fs::rename(&stage, parent.join(name)) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(io(error)),
+        #[cfg(windows)]
+        {
+            rename_no_replace(&stage, &destination).map_err(io)
+        }
+        #[cfg(not(windows))]
+        {
+            match fs::rename(&stage, &destination) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(io(error)),
+            }
         }
     })();
     if !matches!(result, Ok(true)) {
-        if let Err(cleanup) = fs::remove_dir_all(stage) {
+        if stage.exists()
+            && let Err(cleanup) = fs::remove_dir_all(&stage)
+        {
             return Err(Error(format!(
                 "{}; export staging cleanup failed: {cleanup}",
                 result
@@ -553,13 +605,14 @@ mod tests {
     #[test]
     fn website_export_writer_commits_exact_files_and_repeated_exports_keep_existing_data() {
         let root = directory();
+        let canonical_root = root.canonicalize().unwrap();
         fs::write(root.join("keep.txt"), b"original").unwrap();
         let first = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
         let second = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
-        assert_eq!(first.path, root.join("my-site"));
-        assert_eq!(second.path, root.join("my-site-2"));
+        assert_eq!(first.path, canonical_root.join("my-site"));
+        assert_eq!(second.path, canonical_root.join("my-site-2"));
         let third = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
-        assert_eq!(third.path, root.join("my-site-3"));
+        assert_eq!(third.path, canonical_root.join("my-site-3"));
         assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"original");
         assert_eq!(first.page_count, 2);
         assert_eq!(first.file_count, 3);
@@ -598,6 +651,7 @@ mod tests {
     #[test]
     fn website_export_readable_name_retries_publication_race_and_uses_first_gap() {
         let root = directory();
+        let canonical_root = root.canonicalize().unwrap();
         fs::create_dir(root.join("my-site-3")).unwrap();
         let mut attempts = 0;
         #[cfg(unix)]
@@ -630,15 +684,61 @@ mod tests {
         for (name, bytes) in website().files {
             assert_eq!(fs::read(written.path.join(name)).unwrap(), bytes);
         }
-        assert_eq!(written.path, root.join("my-site-2"));
+        assert_eq!(written.path, canonical_root.join("my-site-2"));
         assert_eq!(
             fs::read(written.path.join("destination.txt")).unwrap(),
             written.path.to_string_lossy().as_bytes()
         );
         fs::remove_dir_all(&written.path).unwrap();
         let next = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
-        assert_eq!(next.path, root.join("my-site-2"));
+        assert_eq!(next.path, canonical_root.join("my-site-2"));
         assert_eq!(export_folder_name("???"), "desegnos");
+        let populated = root.join("race-site");
+        fs::create_dir(&populated).unwrap();
+        fs::write(populated.join("owner.txt"), b"keep-me").unwrap();
+        let mut big = website();
+        for idx in 0..200 {
+            big.files.insert(format!("pages/file-{idx:04}.html"), format!("<p>{idx}</p>").into_bytes());
+        }
+        let r1 = root.clone();
+        let r2 = root.clone();
+        let b1 = big.clone();
+        let b2 = big.clone();
+        let t1 = std::thread::spawn(move || {
+            write_export_named(&r1, "Race site", b1, |_, _| Ok(())).unwrap()
+        });
+        let t2 = std::thread::spawn(move || {
+            write_export_named(&r2, "Race site", b2, |_, _| Ok(())).unwrap()
+        });
+        let w1 = t1.join().unwrap();
+        let w2 = t2.join().unwrap();
+        assert_ne!(w1.path, w2.path);
+        assert_eq!(fs::read(populated.join("owner.txt")).unwrap(), b"keep-me");
+        w1.verify().unwrap();
+        w2.verify().unwrap();
+        let mut race_attempts = 0;
+        let w3 = write_export_named(&root, "External race", big, |path, _| {
+            race_attempts += 1;
+            if race_attempts == 1 {
+                fs::create_dir(path).unwrap();
+                fs::write(path.join("external-owner.txt"), b"must-survive").unwrap();
+                fs::create_dir_all(path.join("pages/file-0199.html")).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(race_attempts, 2);
+        assert_eq!(
+            fs::read(root.join("external-race/external-owner.txt")).unwrap(),
+            b"must-survive"
+        );
+        w3.verify().unwrap();
+        assert!(!fs::read_dir(&root).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".desegnos")
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 

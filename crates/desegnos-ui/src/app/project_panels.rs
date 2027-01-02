@@ -582,7 +582,7 @@ impl AppView {
     }
 
     pub(super) fn general_settings_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -653,8 +653,17 @@ impl AppView {
                 )));
         let linked = self.pastes_linked_by_default();
         let saving_paste = self.pending.iter().any(|job| job.command == "set_paste_mode");
+        let paste_choices = [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)];
+        let paste_active = if linked { 1 } else { 0 };
+        let (paste_handles, paste_disabled) = self.roving_handles(
+            "settings-paste",
+            &["unlinked", "linked"],
+            paste_active,
+            &[saving_paste, saving_paste],
+            cx,
+        );
         let mut paste_options = crate::ui::segmented_track(cx).w_full();
-        for (value, label, selected) in [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)] {
+        for (idx, (value, label, selected)) in paste_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!("settings-paste-{value}")),
                 label,
@@ -663,11 +672,21 @@ impl AppView {
                 cx,
             );
             let button = if saving_paste {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&paste_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_paste_mode", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_paste_mode", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    paste_handles.clone(),
+                    paste_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = paste_choices[target].0;
+                        s.invoke("set_paste_mode", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             paste_options = paste_options.child(button);
         }
@@ -679,11 +698,20 @@ impl AppView {
             .pending
             .iter()
             .any(|job| job.command == "set_request_enter_sends");
-        let mut enter_options = crate::ui::segmented_track(cx).w_full();
-        for (value, label, selected) in [
+        let enter_choices = [
             (true, "Enter sends", enter_sends),
             (false, "Enter adds new line", !enter_sends),
-        ] {
+        ];
+        let enter_active = if enter_sends { 0 } else { 1 };
+        let (enter_handles, enter_disabled) = self.roving_handles(
+            "settings-request-enter",
+            &["send", "newline"],
+            enter_active,
+            &[saving_enter, saving_enter],
+            cx,
+        );
+        let mut enter_options = crate::ui::segmented_track(cx).w_full();
+        for (idx, (value, label, selected)) in enter_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!(
                     "settings-request-enter-{}",
@@ -695,11 +723,21 @@ impl AppView {
                 cx,
             );
             let button = if saving_enter {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&enter_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_request_enter_sends", json!({"value": value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_request_enter_sends", json!({"value": value}), cx);
+                    })),
+                    idx,
+                    enter_handles.clone(),
+                    enter_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = enter_choices[target].0;
+                        s.invoke("set_request_enter_sends", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             enter_options = enter_options.child(button);
         }
@@ -795,15 +833,28 @@ impl AppView {
     }
 
     pub(super) fn appearance_settings_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let settings = self.cache.get("get_app_settings");
-        let theme = settings.and_then(|v| v["editorTheme"].as_str()).unwrap_or("system");
+        let settings = self.cache.get("get_app_settings").cloned();
+        let theme = settings
+            .as_ref()
+            .and_then(|v| v["editorTheme"].as_str())
+            .unwrap_or("system")
+            .to_owned();
         let saving = settings.is_none() || self.pending.iter().any(|job| job.command == "set_editor_theme");
+        let theme_choices = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
+        let active_theme = theme_choices.iter().position(|(v, _)| theme == *v).unwrap_or(0);
+        let (theme_handles, theme_disabled) = self.roving_handles(
+            "settings-theme",
+            &["system", "light", "dark"],
+            active_theme,
+            &[saving, saving, saving],
+            cx,
+        );
         let mut themes = crate::ui::segmented_track(cx).w_full();
-        for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+        for (idx, (value, label)) in theme_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!("settings-theme-{value}")),
                 label,
@@ -812,11 +863,21 @@ impl AppView {
                 cx,
             );
             let button = if saving {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&theme_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_editor_theme", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_editor_theme", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    theme_handles.clone(),
+                    theme_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = theme_choices[target].0;
+                        s.invoke("set_editor_theme", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             themes = themes.child(button);
         }
@@ -843,10 +904,27 @@ impl AppView {
             ("temporary", "Temporary SearXNG"),
         ];
         let t = crate::theme::tokens(cx);
-        let busy = self.pending.iter().any(|job| matches!(job.command.as_str(),
-            "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"));
-        content = content.child(div().text_sm().text_color(t.muted).child(
-            "When a provider is configured, Requests can search the web using a query chosen by the AI model.",
+        let pulling = self
+            .pending
+            .iter()
+            .any(|job| job.command == "pull_temporary_web_search_image");
+        let setting_up = self
+            .pending
+            .iter()
+            .any(|job| job.command == "run_temporary_web_search_setup");
+        let checking = self
+            .pending
+            .iter()
+            .any(|job| job.command == "check_temporary_web_search");
+        let saving_or_loading = self.pending.iter().any(|job| {
+            matches!(
+                job.command.as_str(),
+                "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"
+            )
+        });
+        let temp_busy = pulling || setting_up || checking || saving_or_loading;
+        content = content.child(div().min_w(px(0.)).text_sm().text_color(t.muted).child(
+            "When a ready provider is configured, Requests (F / Ctrl+K) can search the web using queries issued by the AI model.",
         ));
         if let Some(error) = self.cache.get("web-search-settings-error").and_then(Value::as_str) {
             content = content.child(
@@ -856,46 +934,470 @@ impl AppView {
             );
         }
         let Some(view) = self.cache.get("web-search-settings-view").cloned() else {
-            return if busy {
+            return if saving_or_loading {
                 content.child("Loading Web Search preferences…")
             } else {
-                content.child(self.button("web-search-reload", "Try again", |s, _, cx| {
-                    s.invoke("get_web_search_settings", json!({}), cx);
-                }, cx))
+                content.child(self.focusable_panel_button(
+                    "web-search-reload",
+                    "Try again",
+                    false,
+                    false,
+                    |s, _, cx| {
+                        s.invoke("get_web_search_settings", json!({}), cx);
+                    },
+                    cx,
+                ))
             };
         };
         let saved = view["preferences"]["provider"].as_str().unwrap_or("automatic");
-        let selected = self.cache.get("web-search-provider-draft")
-            .and_then(Value::as_str).unwrap_or(saved).to_owned();
+        let selected = self
+            .cache
+            .get("web-search-provider-draft")
+            .and_then(Value::as_str)
+            .unwrap_or(saved)
+            .to_owned();
+        let active_provider_idx = OPTIONS
+            .iter()
+            .position(|(id, _)| *id == selected)
+            .unwrap_or(0);
+        let provider_ids: Vec<&str> = OPTIONS.iter().map(|(id, _)| *id).collect();
+        let provider_disabled = vec![saving_or_loading; OPTIONS.len()];
+        let (provider_handles, provider_disabled_rc) = self.roving_handles(
+            "web-search-provider",
+            &provider_ids,
+            active_provider_idx,
+            &provider_disabled,
+            cx,
+        );
         let mut choices = div().flex().flex_wrap().gap_2();
-        for (id, label) in OPTIONS {
-            choices = choices.child(self.panel_button(
-                &format!("web-search-provider-{id}"), label, id == selected, busy,
-                move |s, _, cx| {
+        for (idx, (id, label)) in OPTIONS.into_iter().enumerate() {
+            let select_provider = move |s: &mut Self, cx: &mut Context<Self>| {
+                s.fields.reset("web-search-setting-key");
+                s.cache.insert("web-search-provider-draft".into(), json!(id));
+                s.cache.remove("web-search-settings-error");
+                if id == "temporary" {
+                    let has_status = s
+                        .cache
+                        .get("web-search-settings-view")
+                        .and_then(|v| v.get("temporaryStatus"))
+                        .is_some_and(|v| !v.is_null());
+                    let already_working = s.pending.iter().any(|job| {
+                        matches!(
+                            job.command.as_str(),
+                            "check_temporary_web_search"
+                                | "pull_temporary_web_search_image"
+                                | "run_temporary_web_search_setup"
+                        )
+                    });
+                    if !has_status && !already_working {
+                        s.invoke("check_temporary_web_search", json!({}), cx);
+                    }
+                }
+                cx.notify();
+            };
+            let btn = self.panel_button(
+                &format!("web-search-provider-{id}"),
+                label,
+                id == selected,
+                saving_or_loading,
+                move |s, _, cx| select_provider(s, cx),
+                cx,
+            );
+            choices = choices.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                provider_handles.clone(),
+                provider_disabled_rc.clone(),
+                move |s, target, _, cx| {
+                    let next_id = OPTIONS[target].0;
                     s.fields.reset("web-search-setting-key");
-                    s.cache.insert("web-search-provider-draft".into(), json!(id));
+                    s.cache
+                        .insert("web-search-provider-draft".into(), json!(next_id));
                     s.cache.remove("web-search-settings-error");
+                    if next_id == "temporary" {
+                        let has_status = s
+                            .cache
+                            .get("web-search-settings-view")
+                            .and_then(|v| v.get("temporaryStatus"))
+                            .is_some_and(|v| !v.is_null());
+                        let already_working = s.pending.iter().any(|job| {
+                            matches!(
+                                job.command.as_str(),
+                                "check_temporary_web_search"
+                                    | "pull_temporary_web_search_image"
+                                    | "run_temporary_web_search_setup"
+                            )
+                        });
+                        if !has_status && !already_working {
+                            s.invoke("check_temporary_web_search", json!({}), cx);
+                        }
+                    }
                     cx.notify();
-                }, cx,
+                },
+                cx,
             ));
         }
         content = content.child(choices);
+        let temp_status = view.get("temporaryStatus").filter(|v| !v.is_null());
+        let temp_state = temp_status
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str);
         let description = match selected.as_str() {
             "searxng" => "Enter your instance’s base URL and enable JSON results on that instance.",
             "firecrawl" => "The API key is stored in your system credential vault, not in project files. Searches may use Firecrawl credits.",
-            "temporary" => "On Linux, runs a cached docker.io/searxng/searxng:latest image in rootless Podman for each search and stops it afterward. Pull the image first; Desegnos will not download it automatically.",
+            "temporary" => "Runs a temporary local SearXNG container for each search, then stops and removes it. Container engines and images are never installed or downloaded automatically.",
             _ => match view["automaticProvider"].as_str() {
-                Some("searxng") => "Automatic uses the SearXNG URL configured at launch.",
-                Some("firecrawl") => "Automatic uses the Firecrawl key configured at launch.",
-                _ => "No search provider was configured at launch. Web search is off until you choose a provider above and click Save.",
+                Some("searxng") => "Uses your preconfigured SearXNG endpoint.",
+                Some("firecrawl") => "Uses your preconfigured Firecrawl key.",
+                _ if view["automaticError"].as_str().is_some() => "Preconfigured search settings are invalid. Web search is off until fixed or another provider is saved.",
+                _ => "Web search is off until you choose a provider above and click Save.",
             },
         };
-        content = content.child(div().text_sm().text_color(t.muted).child(description));
+        content = content.child(div().min_w(px(0.)).text_sm().text_color(t.muted).child(description));
+        if selected != "temporary" && (pulling || setting_up) {
+            content = content.child(
+                div()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(t.muted)
+                    .child("Temporary SearXNG setup is running in the background. Switch back to Temporary SearXNG to view progress or cancel."),
+            );
+        }
+        if selected == "automatic"
+            && let Some(auto_err) = view["automaticError"].as_str()
+        {
+            content = content.child(
+                selectable_text("settings-search-automatic-error", auto_err, window, cx)
+                    .text_sm()
+                    .text_color(t.danger),
+            );
+        }
+        if selected == "temporary" {
+            if checking {
+                content = content.child(
+                    div()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("Checking local Docker and Podman availability…"),
+                );
+            } else if pulling {
+                content = content.child(
+                    div()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("Downloading SearXNG container image…"),
+                );
+            } else if setting_up {
+                let active_label = self
+                    .cache
+                    .get("web-search-temporary-active-label")
+                    .and_then(Value::as_str)
+                    .map(|l| format!("{l}…"))
+                    .unwrap_or_else(|| "Running Temporary SearXNG setup…".to_owned());
+                content = content.child(
+                    div()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child(active_label),
+                );
+            } else {
+                if let Some(notice) = self
+                    .cache
+                    .get("web-search-temporary-notice")
+                    .and_then(Value::as_str)
+                {
+                    content = content.child(
+                        selectable_text("settings-search-temporary-notice", notice, window, cx)
+                            .text_sm()
+                            .text_color(t.text),
+                    );
+                }
+                if let Some(message) = temp_status
+                    .and_then(|s| s.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    let color = if temp_state == Some("ready") {
+                        t.muted
+                    } else {
+                        t.danger
+                    };
+                    content = content.child(
+                        selectable_text("settings-search-temporary-status", message, window, cx)
+                            .text_sm()
+                            .text_color(color),
+                    );
+                }
+            }
+
+            if !checking
+                && !pulling
+                && !setting_up
+                && let Some(setup) = temp_status
+                    .and_then(|s| s.get("setup"))
+                    .filter(|v| v.is_object())
+            {
+                let mut setup_block = div()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_3))
+                    .pt(px(crate::theme::SPACE_2))
+                    .border_t_1()
+                    .border_color(t.border_soft);
+                if let Some(summary) = setup["summary"].as_str() {
+                    setup_block = setup_block.child(
+                        div()
+                            .min_w(px(0.))
+                            .text_sm()
+                            .font_weight(crate::theme::WEIGHT_MEDIUM)
+                            .text_color(t.text)
+                            .child(summary.to_owned()),
+                    );
+                }
+                if let Some(options) = setup["options"].as_array() {
+                    for (opt_idx, option) in options.iter().enumerate() {
+                        let Some(action_id) = option["id"].as_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        let title = option["title"].as_str().unwrap_or_default().to_owned();
+                        let action_label = option["actionLabel"]
+                            .as_str()
+                            .unwrap_or("Set up")
+                            .to_owned();
+                        let source = option["source"].as_str().unwrap_or_default().to_owned();
+                        let requirements = option["requirements"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let privilege_note = option["privilegeNote"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let command_hint = option["commandHint"].as_str().map(str::to_owned);
+                        let primary = option["primary"] == true;
+                        let secondary_id = option["secondaryActionId"].as_str().map(str::to_owned);
+                        let secondary_label =
+                            option["secondaryActionLabel"].as_str().map(str::to_owned);
+
+                        let mut opt_row = div()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(crate::theme::SPACE_1));
+                        if opt_idx > 0 {
+                            opt_row = opt_row
+                                .pt(px(crate::theme::SPACE_3))
+                                .border_t_1()
+                                .border_color(t.border_soft);
+                        }
+                        if !title.is_empty() {
+                            opt_row = opt_row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_sm()
+                                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                                    .text_color(t.text)
+                                    .child(title),
+                            );
+                        }
+                        if !source.is_empty() {
+                            opt_row = opt_row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(t.muted)
+                                    .child(format!("Source: {source}")),
+                            );
+                        }
+                        if !requirements.is_empty() {
+                            opt_row = opt_row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(t.muted)
+                                    .child(format!("Requirements: {requirements}")),
+                            );
+                        }
+                        if !privilege_note.is_empty() {
+                            opt_row = opt_row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(t.muted)
+                                    .child(format!("Permissions: {privilege_note}")),
+                            );
+                        }
+                        if let Some(cmd) = command_hint {
+                            opt_row = opt_row.child(
+                                selectable_text(
+                                    SharedString::from(format!("settings-search-cmd-{opt_idx}")),
+                                    &cmd,
+                                    window,
+                                    cx,
+                                )
+                                .text_xs()
+                                .text_color(t.text),
+                            );
+                        }
+                        let run_id = action_id.clone();
+                        let run_label = action_label.clone();
+                        let mut opt_buttons = div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .pt(px(crate::theme::SPACE_1))
+                            .child(self.focusable_panel_button(
+                                &format!("web-search-temporary-setup-{action_id}"),
+                                &action_label,
+                                primary,
+                                temp_busy,
+                                move |s, _, cx| {
+                                    if s.pending.iter().any(|job| {
+                                        matches!(
+                                            job.command.as_str(),
+                                            "run_temporary_web_search_setup"
+                                                | "pull_temporary_web_search_image"
+                                        )
+                                    }) {
+                                        return;
+                                    }
+                                    s.cache.remove("web-search-settings-error");
+                                    s.cache.remove("web-search-temporary-notice");
+                                    s.cache.insert(
+                                        "web-search-temporary-active-label".into(),
+                                        json!(run_label),
+                                    );
+                                    s.invoke(
+                                        "run_temporary_web_search_setup",
+                                        json!({ "action": run_id }),
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ));
+                        if let (Some(sec_id), Some(sec_label)) = (secondary_id, secondary_label) {
+                            let run_sec_id = sec_id.clone();
+                            let run_sec_label = sec_label.clone();
+                            opt_buttons = opt_buttons.child(self.focusable_panel_button(
+                                &format!("web-search-temporary-setup-{sec_id}-{opt_idx}"),
+                                &sec_label,
+                                false,
+                                temp_busy,
+                                move |s, _, cx| {
+                                    if s.pending.iter().any(|job| {
+                                        matches!(
+                                            job.command.as_str(),
+                                            "run_temporary_web_search_setup"
+                                                | "pull_temporary_web_search_image"
+                                        )
+                                    }) {
+                                        return;
+                                    }
+                                    s.cache.remove("web-search-settings-error");
+                                    s.cache.remove("web-search-temporary-notice");
+                                    s.cache.insert(
+                                        "web-search-temporary-active-label".into(),
+                                        json!(run_sec_label),
+                                    );
+                                    s.invoke(
+                                        "run_temporary_web_search_setup",
+                                        json!({ "action": run_sec_id }),
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ));
+                        }
+                        opt_row = opt_row.child(opt_buttons);
+                        setup_block = setup_block.child(opt_row);
+                    }
+                }
+                if let Some(guidance) = setup["guidance"].as_str() {
+                    setup_block = setup_block.child(
+                        selectable_text("settings-search-temporary-guidance", guidance, window, cx)
+                            .text_xs()
+                            .text_color(t.muted),
+                    );
+                }
+                content = content.child(setup_block);
+            }
+
+            let mut setup_actions = div().flex().flex_wrap().gap_2();
+            if pulling {
+                setup_actions = setup_actions.child(self.focusable_panel_button(
+                    "web-search-temporary-cancel-pull",
+                    "Cancel download",
+                    false,
+                    false,
+                    |s, _, cx| {
+                        s.invoke("cancel_temporary_web_search_setup", json!({}), cx);
+                    },
+                    cx,
+                ));
+            } else if setting_up {
+                setup_actions = setup_actions.child(self.focusable_panel_button(
+                    "web-search-temporary-cancel-setup",
+                    "Cancel setup",
+                    false,
+                    false,
+                    |s, _, cx| {
+                        s.invoke("cancel_temporary_web_search_setup", json!({}), cx);
+                    },
+                    cx,
+                ));
+            } else {
+                if temp_state == Some("needsImage") {
+                    setup_actions = setup_actions.child(self.focusable_panel_button(
+                        "web-search-temporary-pull",
+                        "Download SearXNG image",
+                        true,
+                        temp_busy,
+                        |s, _, cx| {
+                            if s.pending.iter().any(|job| {
+                                matches!(
+                                    job.command.as_str(),
+                                    "run_temporary_web_search_setup"
+                                        | "pull_temporary_web_search_image"
+                                )
+                            }) {
+                                return;
+                            }
+                            s.cache.remove("web-search-settings-error");
+                            s.cache.remove("web-search-temporary-notice");
+                            s.invoke("pull_temporary_web_search_image", json!({}), cx);
+                        },
+                        cx,
+                    ));
+                }
+                setup_actions = setup_actions.child(self.focusable_panel_button(
+                    "web-search-temporary-check",
+                    "Check again",
+                    false,
+                    temp_busy,
+                    |s, _, cx| {
+                        s.cache.remove("web-search-settings-error");
+                        s.cache.remove("web-search-temporary-notice");
+                        s.invoke("check_temporary_web_search", json!({}), cx);
+                    },
+                    cx,
+                ));
+            }
+            content = content.child(setup_actions);
+        }
         if selected == "searxng" {
             content = content.child(self.fields.surface_input(
-                "web-search-setting-url", "SearXNG URL",
-                view["preferences"]["searxngUrl"].as_str().unwrap_or_default().to_owned(),
-                FieldMode::Single, window, cx,
+                "web-search-setting-url",
+                "SearXNG URL",
+                view["preferences"]["searxngUrl"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                FieldMode::Single,
+                window,
+                cx,
             ));
         }
         if selected == "firecrawl" {
@@ -915,13 +1417,23 @@ impl AppView {
                 });
             }
             content = content.child(self.fields.surface_input(
-                "web-search-setting-key", "Firecrawl API key", "", FieldMode::Password, window, cx,
+                "web-search-setting-key",
+                "Firecrawl API key",
+                "",
+                FieldMode::Password,
+                window,
+                cx,
             ));
         }
+        let save_disabled =
+            saving_or_loading || (selected == "temporary" && (checking || pulling || setting_up));
         let mut preferences = view["preferences"].clone();
         preferences["provider"] = json!(selected);
-        let mut buttons = div().flex().flex_wrap().gap_2().child(self.panel_button(
-            "web-search-save", if busy { "Please wait…" } else { "Save" }, true, busy,
+        let mut buttons = div().flex().flex_wrap().gap_2().child(self.focusable_panel_button(
+            "web-search-save",
+            if save_disabled { "Please wait…" } else { "Save" },
+            true,
+            save_disabled,
             move |s, _, cx| {
                 let mut preferences = preferences.clone();
                 if preferences["provider"] == "searxng" {
@@ -930,42 +1442,87 @@ impl AppView {
                 let key = if preferences["provider"] == "firecrawl" {
                     let value = s.fields.value("web-search-setting-key", cx);
                     (!value.trim().is_empty()).then(|| value.trim().to_owned())
-                } else { None };
+                } else {
+                    None
+                };
                 s.fields.reset("web-search-setting-key");
                 s.cache.remove("web-search-settings-error");
-                s.invoke("set_web_search_settings", json!({"preferences":preferences,"key":key}), cx);
-            }, cx,
+                s.invoke(
+                    "set_web_search_settings",
+                    json!({"preferences":preferences,"key":key}),
+                    cx,
+                );
+            },
+            cx,
         ));
         if selected == "firecrawl" && view["keySaved"] == true {
-            buttons = buttons.child(self.panel_button(
-                "web-search-remove-key", "Remove saved key", false, busy,
-                |s, _, cx| s.invoke("remove_web_search_key", json!({}), cx), cx,
+            buttons = buttons.child(self.focusable_panel_button(
+                "web-search-remove-key",
+                "Remove saved key",
+                false,
+                saving_or_loading,
+                |s, _, cx| s.invoke("remove_web_search_key", json!({}), cx),
+                cx,
             ));
         }
-        let active = OPTIONS.iter().find(|(id, _)| *id == saved).map_or("Automatic", |(_, label)| *label);
-        content.child(buttons).child(div().text_sm().text_color(t.muted).child(
-            format!("Saved provider: {active}")
-        ))
+        let active_label = match saved {
+            "automatic" => match view["automaticProvider"].as_str() {
+                Some("searxng") => "Automatic (SearXNG)".to_owned(),
+                Some("firecrawl") => "Automatic (Firecrawl)".to_owned(),
+                _ => "Automatic (off)".to_owned(),
+            },
+            "temporary" => match temp_state {
+                Some("ready") => {
+                    let engine = temp_status
+                        .and_then(|s| s.get("engine"))
+                        .and_then(Value::as_str)
+                        .map(|e| if e == "docker" { "Docker" } else { "Podman" })
+                        .unwrap_or("local container engine");
+                    format!("Temporary SearXNG (ready via {engine})")
+                }
+                _ => "Temporary SearXNG (not ready for Requests until local engine and image are ready)".to_owned(),
+            },
+            "searxng" => "My SearXNG".to_owned(),
+            "firecrawl" => "Firecrawl".to_owned(),
+            _ => "Automatic".to_owned(),
+        };
+        content.child(buttons).child(
+            div()
+                .min_w(px(0.))
+                .text_sm()
+                .text_color(t.muted)
+                .child(format!("Saved provider: {active_label}")),
+        )
     }
 
     pub(super) fn interface_size_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let settings = self.cache.get("get_app_settings");
-        let selected = settings.and_then(|settings| settings["editorUiScale"].as_u64());
+        let settings = self.cache.get("get_app_settings").cloned();
+        let selected = settings.as_ref().and_then(|settings| settings["editorUiScale"].as_u64());
         let saving = self.pending.iter().any(|job| job.command == "set_editor_ui_scale");
         let override_set = std::env::var_os("GPUI_X11_SCALE_FACTOR").is_some_and(|value| !value.is_empty());
         let needs_restart = settings.is_some() && !override_set && selected != self.applied_interface_size;
-        let mut sizes = crate::ui::segmented_track(cx).w_full();
-        for (value, label) in [
+        let size_choices = [
             (None, "System default"),
             (Some(90), "90%"),
             (Some(110), "110%"),
             (Some(125), "125%"),
             (Some(150), "150%"),
-        ] {
+        ];
+        let active_size = size_choices.iter().position(|(v, _)| *v == selected).unwrap_or(0);
+        let all_disabled = settings.is_none() || saving || override_set;
+        let (size_handles, size_disabled) = self.roving_handles(
+            "interface-size",
+            &["100", "90", "110", "125", "150"],
+            active_size,
+            &[all_disabled; 5],
+            cx,
+        );
+        let mut sizes = crate::ui::segmented_track(cx).w_full();
+        for (idx, (value, label)) in size_choices.into_iter().enumerate() {
             let id = format!("interface-size-{}", value.unwrap_or(100));
             let button = crate::ui::segmented_button(
                 SharedString::from(id),
@@ -974,12 +1531,22 @@ impl AppView {
                 crate::theme::CONTROL_SM,
                 cx,
             );
-            let button = if settings.is_none() || saving || override_set {
-                crate::ui::disabled(button)
+            let button = if all_disabled {
+                crate::ui::disabled(button).track_focus(&size_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_editor_ui_scale", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_editor_ui_scale", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    size_handles.clone(),
+                    size_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = size_choices[target].0;
+                        s.invoke("set_editor_ui_scale", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             sizes = sizes.child(button);
         }
@@ -1045,7 +1612,12 @@ impl AppView {
     ) -> (Stateful<Div>, AnyElement) {
         let project = self.session.project().clone();
         let job = self.cache.get("export").cloned().unwrap_or_default();
-        let status = job["status"].as_str().unwrap_or_default();
+        let raw_status = job["status"].as_str().unwrap_or_default();
+        let stale_prepared = raw_status == "prepared"
+            && job["baseRevision"]
+                .as_u64()
+                .is_some_and(|rev| rev != project.revision);
+        let status = if stale_prepared { "stale" } else { raw_status };
         let prepared = status == "prepared";
         let sending = status == "sending";
         let preview_busy = self
@@ -1100,7 +1672,12 @@ impl AppView {
                     );
                 }
             }
-            if !writing && let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
+            let status_message = if stale_prepared {
+                Some("The design changed since this export was prepared. Prepare it again.")
+            } else {
+                job["message"].as_str().filter(|text| !text.is_empty())
+            };
+            if !writing && let Some(message) = status_message {
                 card = card.child(
                     selectable_text("export-status-text", message, window, cx).text_color(t.muted),
                 );
@@ -1510,7 +2087,6 @@ impl AppView {
                     if destination.is_empty() {
                         s.invoke("pick_export_destination", json!({}), cx);
                     } else {
-                        s.export_presenter_notes_if_enabled(&destination, cx);
                         s.prepare_export(cx);
                     }
                 }))
@@ -1554,6 +2130,7 @@ impl AppView {
         if matches!(status, "failed" | "cancelled" | "stale") {
             let settings =
                 needs_ai_settings(job["providerError"]["kind"].as_str().unwrap_or_default());
+            let retry_prepare = status == "stale";
             let retry = crate::ui::button(
                 "export-retry",
                 if settings { "AI settings" } else { "Try again" },
@@ -1565,6 +2142,9 @@ impl AppView {
                 retry.on_click(cx.listener(move |s, _, _, cx| {
                     if settings {
                         s.open_settings(SettingsSection::Ai, cx);
+                    } else if retry_prepare {
+                        s.cache.remove("export");
+                        s.prepare_export(cx);
                     } else {
                         s.send_export(cx);
                     }
@@ -2341,6 +2921,82 @@ impl AppView {
             button.on_click(cx.listener(move |s, _, window, cx| action(s, window, cx)))
         }
     }
+
+    pub(super) fn panel_button_focus_handle(&self, id: &str) -> Option<FocusHandle> {
+        self.fields
+            .segment_focus
+            .get(&format!("panel-btn:{id}"))
+            .cloned()
+    }
+
+    pub(super) fn restore_pending_retry_focus(
+        &mut self,
+        id: &str,
+        disabled: bool,
+        window: &mut Window,
+    ) {
+        if disabled {
+            return;
+        }
+        if self
+            .cache
+            .get("pending-retry-focus")
+            .and_then(Value::as_str)
+            == Some(id)
+        {
+            self.cache.remove("pending-retry-focus");
+            if let Some(handle) = self.panel_button_focus_handle(id) {
+                window.focus(&handle);
+            }
+        }
+    }
+
+    pub(super) fn focusable_panel_button(
+        &mut self,
+        id: &str,
+        label: &str,
+        primary: bool,
+        disabled: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let handle = self
+            .fields
+            .segment_focus
+            .entry(format!("panel-btn:{id}"))
+            .or_insert_with(|| cx.focus_handle());
+        *handle = handle.clone().tab_stop(!disabled);
+        let handle = handle.clone();
+        let button = if primary {
+            crate::ui::primary_button(id.to_owned(), label.to_owned(), cx)
+        } else {
+            crate::ui::button(id.to_owned(), label.to_owned(), cx)
+        };
+        let tracked = button.track_focus(&handle).tab_stop(!disabled);
+        if disabled {
+            crate::ui::disabled(tracked)
+        } else {
+            let action = std::rc::Rc::new(action);
+            let click_action = action.clone();
+            let click_handle = handle.clone();
+            tracked
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    window.focus(&click_handle);
+                    click_action(s, window, cx);
+                }))
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let mods = e.keystroke.modifiers;
+                    if mods.control || mods.alt || mods.platform || mods.shift {
+                        return;
+                    }
+                    let key = super::actions::normalized(&e.keystroke.key);
+                    if matches!(key.as_str(), "enter" | "return" | "space") {
+                        cx.stop_propagation();
+                        action(s, window, cx);
+                    }
+                }))
+        }
+    }
 }
 
 fn export_status_label(status: &str) -> &'static str {
@@ -2736,30 +3392,6 @@ impl AppView {
 
         section
     }
-
-    fn export_presenter_notes_if_enabled(&mut self, destination: &str, cx: &mut Context<Self>) {
-        let project = self.session.project();
-        if !export_include_presenter_notes(&self.cache, project) {
-            return;
-        }
-        let pdf_bytes = match build_presenter_notes_pdf(project) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return,
-            Err(message) => {
-                self.set_notice(&message, false, cx);
-                return;
-            }
-        };
-        let output_path = std::path::PathBuf::from(destination).join("slides-notes.pdf");
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(parent) = output_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&output_path, pdf_bytes);
-            })
-            .detach();
-    }
 }
 
 fn slides_have_presenter_notes(project: &Project) -> bool {
@@ -2775,7 +3407,7 @@ fn slides_have_presenter_notes(project: &Project) -> bool {
     })
 }
 
-fn export_include_presenter_notes(cache: &BTreeMap<String, Value>, project: &Project) -> bool {
+pub(super) fn export_include_presenter_notes(cache: &BTreeMap<String, Value>, project: &Project) -> bool {
     if !slides_have_presenter_notes(project) {
         return false;
     }
@@ -2785,6 +3417,7 @@ fn export_include_presenter_notes(cache: &BTreeMap<String, Value>, project: &Pro
         .unwrap_or(true)
 }
 
+#[cfg(test)]
 fn escape_html_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -2799,6 +3432,7 @@ fn escape_html_text(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn find_notes_pdf_browser() -> Option<std::path::PathBuf> {
     if let Ok(explicit) = std::env::var("DESEGNOS_BROWSER") {
         let path = std::path::PathBuf::from(explicit.trim());
@@ -2851,11 +3485,8 @@ fn find_notes_pdf_browser() -> Option<std::path::PathBuf> {
     None
 }
 
-fn render_presenter_notes_html_to_pdf(
-    project: &Project,
-    slides: &[&desegnos_core::Page],
-    browser: &std::path::Path,
-) -> std::result::Result<Vec<u8>, String> {
+#[cfg(test)]
+fn presenter_notes_html(project: &Project, slides: &[&desegnos_core::Page]) -> String {
     let total = slides.len();
     let mut sections = String::new();
     for (index, page) in slides.iter().enumerate() {
@@ -2874,7 +3505,7 @@ fn render_presenter_notes_html_to_pdf(
             escape_html_text(note),
         ));
     }
-    let html = format!(
+    format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
          @page {{ size: letter; margin: 18mm; }}\
          body {{ font-family: system-ui, -apple-system, \"Noto Sans\", \"Noto Sans CJK JP\", \"Noto Sans CJK SC\", \"DejaVu Sans\", sans-serif; font-size: 11pt; line-height: 1.5; color: #111; margin: 0; }}\
@@ -2883,7 +3514,45 @@ fn render_presenter_notes_html_to_pdf(
          h1 {{ font-size: 14pt; font-weight: 600; margin: 0 0 12pt; }}\
          .note {{ white-space: pre-wrap; overflow-wrap: anywhere; }}\
          </style></head><body>{sections}</body></html>"
-    );
+    )
+}
+
+#[cfg(test)]
+fn path_to_file_url(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|u| format!(r"\\{u}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let normalized = stripped.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 8);
+    if normalized.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for byte in normalized.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+fn render_presenter_notes_html_to_pdf(
+    project: &Project,
+    slides: &[&desegnos_core::Page],
+    browser: &std::path::Path,
+) -> std::result::Result<Vec<u8>, String> {
+    let html = presenter_notes_html(project, slides);
     let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-pdf-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Could not prepare presenter notes export folder: {e}"))?;
@@ -2892,7 +3561,7 @@ fn render_presenter_notes_html_to_pdf(
     let result = (|| -> std::result::Result<Vec<u8>, String> {
         std::fs::write(&html_path, html)
             .map_err(|e| format!("Could not stage presenter notes HTML: {e}"))?;
-        let url = format!("file://{}", html_path.display());
+        let url = path_to_file_url(&html_path);
         let output = std::process::Command::new(browser)
             .args([
                 "--headless=new",
@@ -2919,6 +3588,7 @@ fn render_presenter_notes_html_to_pdf(
     result
 }
 
+#[cfg(test)]
 fn build_presenter_notes_pdf_with_browser(
     project: &Project,
     browser: Option<&std::path::Path>,
@@ -2942,6 +3612,7 @@ fn build_presenter_notes_pdf_with_browser(
     render_presenter_notes_html_to_pdf(project, &slides, browser).map(Some)
 }
 
+#[cfg(test)]
 fn build_presenter_notes_pdf(project: &Project) -> std::result::Result<Option<Vec<u8>>, String> {
     let browser = find_notes_pdf_browser();
     build_presenter_notes_pdf_with_browser(project, browser.as_deref())
@@ -3074,7 +3745,6 @@ mod tests {
         assert!(!export_include_presenter_notes(&cache, &project));
         assert_eq!(build_presenter_notes_pdf(&project).unwrap(), None);
 
-        // Non-slide notes alone do not activate slide notes export.
         project
             .styles
             .slide_deck
@@ -3099,41 +3769,55 @@ mod tests {
         cache.insert("export-include-presenter-notes".into(), json!(false));
         assert!(!export_include_presenter_notes(&cache, &project));
 
-        let pdf = build_presenter_notes_pdf(&project)
-            .expect("notes pdf result")
-            .expect("notes pdf bytes");
-        assert!(pdf.starts_with(b"%PDF-"));
-        let raw = String::from_utf8_lossy(&pdf);
-        assert!(raw.contains("%%EOF"));
+        let slides: Vec<&desegnos_core::Page> = desegnos_core::slide_order(&project)
+            .into_iter()
+            .filter(|page| page.included && page.output == desegnos_core::OutputType::Slide)
+            .collect();
+        let html = super::presenter_notes_html(&project, &slides);
+        assert!(html.contains("Open with Q4 retention numbers (up 18%)."));
+        assert!(html.contains("Highlight roadmap milestones."));
+        assert!(!html.contains("Ignored web note"));
 
-        let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let pdf_path = temp_dir.join("notes.pdf");
-        std::fs::write(&pdf_path, &pdf).unwrap();
-        if let Ok(out) = std::process::Command::new("pdftotext")
-            .args([pdf_path.to_str().unwrap(), "-"])
-            .output()
-            && out.status.success()
-        {
-            let extracted = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                extracted.contains("Open with Q4 retention numbers (up 18%)."),
-                "{extracted}"
-            );
-            assert!(extracted.contains("Highlight roadmap milestones."), "{extracted}");
-            assert!(!extracted.contains("Ignored web note"), "{extracted}");
+        if let Some(browser) = super::find_notes_pdf_browser() {
+            let pdf = super::build_presenter_notes_pdf_with_browser(&project, Some(&browser))
+                .expect("notes pdf result")
+                .expect("notes pdf bytes");
+            assert!(pdf.starts_with(b"%PDF-"));
+            let raw = String::from_utf8_lossy(&pdf);
+            assert!(raw.contains("%%EOF"));
+
+            let temp_dir =
+                std::env::temp_dir().join(format!("desegnos-notes-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let pdf_path = temp_dir.join("notes.pdf");
+            std::fs::write(&pdf_path, &pdf).unwrap();
+            if let Ok(out) = std::process::Command::new("pdftotext")
+                .args([pdf_path.to_str().unwrap(), "-"])
+                .output()
+                && out.status.success()
+            {
+                let extracted = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    extracted.contains("Open with Q4 retention numbers (up 18%)."),
+                    "{extracted}"
+                );
+                assert!(
+                    extracted.contains("Highlight roadmap milestones."),
+                    "{extracted}"
+                );
+                assert!(!extracted.contains("Ignored web note"), "{extracted}");
+            }
+            let _ = std::fs::remove_dir_all(&temp_dir);
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn presenter_notes_pdf_preserves_unicode_and_paginates_long_notes() {
-        use super::{build_presenter_notes_pdf, build_presenter_notes_pdf_with_browser};
+        use super::build_presenter_notes_pdf_with_browser;
         use desegnos_core::{Appearance, CanvasTemplate, Project};
 
         let mut project =
             Project::untitled("Deck".into(), Appearance::Light, CanvasTemplate::SlideDeck).unwrap();
-        // Keep a single slide so page count directly reflects note pagination.
         project.pages.truncate(1);
         let slide_id = project.pages[0].id;
 
@@ -3147,12 +3831,20 @@ mod tests {
             .presenter_notes
             .insert(slide_id, note);
 
-        // No-browser path must fail explicitly rather than silently writing an unembedded fallback PDF.
         let missing_err = build_presenter_notes_pdf_with_browser(&project, None)
             .expect_err("missing browser must return an explicit error");
         assert!(missing_err.contains("Chromium"), "{missing_err}");
 
-        let pdf = build_presenter_notes_pdf(&project)
+        let slides: Vec<&desegnos_core::Page> = project.pages.iter().collect();
+        let html = super::presenter_notes_html(&project, &slides);
+        assert!(html.contains("Café 日本語"));
+        assert!(html.contains("Line 42"));
+        assert!(html.contains("break-before: page"));
+
+        let Some(browser) = super::find_notes_pdf_browser() else {
+            return;
+        };
+        let pdf = build_presenter_notes_pdf_with_browser(&project, Some(&browser))
             .expect("notes pdf result")
             .expect("notes pdf bytes");
         assert!(pdf.starts_with(b"%PDF-"));

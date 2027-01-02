@@ -239,7 +239,7 @@ fn authored_cut_restores_identity_and_exact_content_without_overwriting_newer_co
 
 #[test]
 fn deleting_layers_cleans_owned_authored_code_but_preserves_shared_rules_and_undo() {
-    use desegnos_core::{BoundaryKind, PageSize};
+    use desegnos_core::BoundaryKind;
     use uuid::Uuid;
     let mut project = new_project();
     let page = project.home_page_id;
@@ -331,7 +331,7 @@ fn deleting_layers_cleans_owned_authored_code_but_preserves_shared_rules_and_und
 
 #[test]
 fn a_manual_child_stays_inside_the_authored_parent_and_a_duplicate_remaps_its_slot() {
-    use desegnos_core::{BoundaryKind, PageSize};
+    use desegnos_core::BoundaryKind;
     let mut project = new_project();
     let page = project.pages[0].id;
     let size = project.pages[0].base_size_id();
@@ -495,7 +495,6 @@ fn moving_authored_artwork_changes_live_and_exported_position_and_undo_is_exact(
         assert!(css.contains(&format!("[data-d=\"{id}\"]")));
         assert!(css.contains("translate:260px 124px!important"));
     }
-    // Subsequent manual drags update rather than stack position rules.
     let again = project.apply(project.revision, Command::UpdateElements {
         page_id: page, patches: vec![ElementPatch {
             id, size_id: Some(layout), rect: Some(Rect { x: 360., y: 245., ..before }), ..Default::default()
@@ -513,7 +512,7 @@ fn moving_authored_artwork_changes_live_and_exported_position_and_undo_is_exact(
 
 #[test]
 fn projected_model_layer_moves_between_authored_layouts_but_custom_markup_cannot_disappear() {
-    use desegnos_core::{BoundaryKind, ElementMove, PageSize};
+    use desegnos_core::{BoundaryKind, ElementMove};
     let (mut project, button_id, _) = audited_button();
     let page = project.pages[0].id;
     let desktop = project.pages[0].base_size_id();
@@ -720,7 +719,6 @@ fn pasted_authored_snapshot_survives_source_edits_and_deletion() {
     let (mut initial, source, old) = audited_button();
     let page_id = initial.pages[0].id;
     let size_id = initial.pages[0].base_size_id();
-    // The copied listener is independent even if deletion removes the source's listener.
     let js = "'use strict';\ndocument.querySelector('#authored-button').addEventListener('click', () => document.title = 'old handler');";
     initial.pages[0].sizes[0].code_mut().unwrap().js = js.into();
     let artwork = Box::new(initial.capture_authored_button(page_id, size_id, source).unwrap());
@@ -749,7 +747,6 @@ fn pasted_authored_snapshot_survives_source_edits_and_deletion() {
             page_id, size_id, artwork: artwork.clone(), copy_id, offset: 16.,
         }).unwrap();
         if keep_source {
-            // A genuinely mixed destination continues to use its existing model.
             let model = session.project().element(copy_id).unwrap().1;
             assert_eq!(model.rect, Rect { x: 236., y: 196., width: 160., height: 100. });
         } else {
@@ -852,7 +849,6 @@ fn hover_translate_comments_and_copy_do_not_block_dragging_authored_layers() {
         js: String::new(),
     }.into()));
 
-    // 1. Heading drags freely despite sibling :hover translate, comments, HTML copy, and <script>.
     let after_heading = project.apply(project.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -864,8 +860,6 @@ fn hover_translate_comments_and_copy_do_not_block_dragging_authored_layers() {
     }).expect("sibling :hover translate and copy must not block dragging heading");
     assert!(after_heading.pages[0].sizes[0].code().unwrap().css.contains(".cta:hover { translate: 0 -2px; }"));
 
-    // 2. The CTA button itself also drags freely at rest AND preserves its :hover translate visually
-    //    (using relative left/top offset instead of `translate:... !important` which would block :hover).
     let after_cta = after_heading.apply(after_heading.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -885,7 +879,6 @@ fn hover_translate_comments_and_copy_do_not_block_dragging_authored_layers() {
         !css.contains("translate:60px 50px!important"),
         "moved hover-translate CTA must not emit translate:!important that overrides :hover: {css}"
     );
-    // Second drag updates left/top cleanly without stacking.
     let after_cta_2 = after_cta.apply(after_cta.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -899,7 +892,6 @@ fn hover_translate_comments_and_copy_do_not_block_dragging_authored_layers() {
     assert_eq!(css2.matches("desegnos-position:").count(), 2);
     assert!(css2.contains("position:relative!important;left:90px!important;top:70px!important;"), "{css2}");
 
-    // 3. Only the element that actually owns a resting `translate:` rule is guarded.
     let err = after_cta.apply(after_cta.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -931,7 +923,6 @@ fn keyframes_translate_blocks_only_the_animated_element() {
         js: String::new(),
     }.into()));
 
-    // Sibling without the animation drags freely.
     project.apply(project.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -942,7 +933,6 @@ fn keyframes_translate_blocks_only_the_animated_element() {
         }],
     }).expect("sibling not referencing @keyframes float must drag freely");
 
-    // Animated element referencing @keyframes float is guarded.
     let err = project.apply(project.revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -957,7 +947,6 @@ fn keyframes_translate_blocks_only_the_animated_element() {
 
 #[test]
 fn responsive_media_translate_respects_active_layout_width_across_base_and_independent_layouts() {
-    // 1. Base layout at 900px: `@media (max-width: 1000px)` IS active -> #shifted is protected, sibling drags freely.
     let mut base_900 = Project::new(
         "Responsive 900".into(),
         Viewport { width: 900, height: 650 },
@@ -989,7 +978,6 @@ fn responsive_media_translate_respects_active_layout_width_across_base_and_indep
     }).unwrap_err();
     assert!(err_900.0.contains("CSS translate"), "900px layout must protect active max-width:1000px translate: {}", err_900.0);
 
-    // Unrelated sibling on 900px layout still drags freely.
     base_900.apply(base_900.revision, Command::UpdateElements {
         page_id: page_900,
         patches: vec![ElementPatch {
@@ -1000,7 +988,6 @@ fn responsive_media_translate_respects_active_layout_width_across_base_and_indep
         }],
     }).expect("sibling without translate must drag freely on 900px layout");
 
-    // 2. Desktop 1440px (media rule INACTIVE) + independent Mobile 390px (media rule ACTIVE).
     let mut multi = Project::new(
         "Responsive Multi".into(),
         Viewport { width: 1440, height: 900 },
@@ -1018,7 +1005,6 @@ fn responsive_media_translate_respects_active_layout_width_across_base_and_indep
         js: String::new(),
     }.into()));
 
-    // Add independent 390px mobile layout with the same @media rule.
     let mut mobile_layout = multi.pages[0].sizes[0].clone();
     let mobile_size = uuid::Uuid::new_v4();
     mobile_layout.id = mobile_size;
@@ -1037,7 +1023,6 @@ fn responsive_media_translate_respects_active_layout_width_across_base_and_indep
     multi.pages[0].sizes.push(mobile_layout);
     let mut session = Session::new(multi).unwrap();
 
-    // On 390px independent layout, max-width: 1000px is ACTIVE -> move is rejected.
     let err_mobile = session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -1049,7 +1034,6 @@ fn responsive_media_translate_respects_active_layout_width_across_base_and_indep
     }).unwrap_err();
     assert!(err_mobile.0.contains("CSS translate"), "390px independent layout must protect active media translate");
 
-    // On 1440px desktop layout, max-width: 1000px is INACTIVE -> move succeeds, appears in Preview/export, and Undoes cleanly.
     let before_desktop_css = session.project().pages[0].sizes[0].code().unwrap().css.clone();
     session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
@@ -1111,7 +1095,6 @@ fn patch_layout_css_on_native_layout_materializes_source_without_a_mirror_and_un
     assert_eq!(card.style.fill.as_deref(), Some("#44aa66"));
     assert_eq!(card.style.radius, 16.0);
 
-    // One Undo restores exact prior state (size.code == None and original fill/radius).
     session.undo().unwrap();
     assert!(session.project().pages[0].sizes[0].code().is_none());
     let (_, restored) = session.project().element(card_id).unwrap();
@@ -1150,13 +1133,11 @@ fn duplicating_class_styled_authored_layer_isolates_selector_arms_text_and_overr
     }
 
     let code_after_dup = session.project().pages[0].sizes[0].code().unwrap();
-    // 1. Literal text node containing id_a must NOT be rewritten to copy_id.
     assert!(
         code_after_dup.html.contains(&format!("data-d=\"{copy_id}\">Ref {id_a}</div>")),
         "literal UUID text in duplicate must stay intact: {}",
         code_after_dup.html
     );
-    // 2. Multi-selector rule must only copy card_a's arm (remapped to copy_id), never duplicate id_b's arm.
     assert_eq!(
         code_after_dup.css.matches(&format!("[data-d=\"{id_b}\"]")).count(),
         1,
@@ -1164,7 +1145,6 @@ fn duplicating_class_styled_authored_layer_isolates_selector_arms_text_and_overr
         code_after_dup.css
     );
 
-    // 3. Restyling the duplicate via PatchLayoutCss updates only the duplicate, leaving .hero-card and card_a untouched.
     let before_recolor = session.project().pages[0].sizes[0].clone();
     let mut recolor = std::collections::BTreeMap::new();
     recolor.insert("background".into(), Some("#dd3344".into()));
@@ -1219,7 +1199,6 @@ fn positioned_hover_translate_cta_composes_calc_offsets_and_rejects_uncomposable
 
     let mut session = Session::new(project).unwrap();
 
-    // 1. First drag of absolutely positioned CTA by (60, 50) composes via calc() without touching translate.
     session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -1240,7 +1219,6 @@ fn positioned_hover_translate_cta_composes_calc_offsets_and_rejects_uncomposable
     );
     assert!(css_after_1.contains(".cta:hover { translate: 0 -2px; }"));
 
-    // 2. Repeated drag by (-20, 15) updates cleanly without stacking or reverting to translate.
     session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -1257,14 +1235,11 @@ fn positioned_hover_translate_cta_composes_calc_offsets_and_rejects_uncomposable
     );
     assert!(!css_after_2.contains("translate:40px"));
 
-    // 3. Undo restores drag 1, and a second Undo restores the original CSS verbatim.
     session.undo().unwrap();
     assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, css_after_1);
     session.undo().unwrap();
     assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, original_css);
 
-    // 4. Uncomposable positioning modes (sticky, right/bottom-anchored absolute) refuse the drag
-    // rather than silently emitting translate:!important and disabling hover.
     let err_sticky = session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -1276,7 +1251,7 @@ fn positioned_hover_translate_cta_composes_calc_offsets_and_rejects_uncomposable
     }).unwrap_err();
     assert!(err_sticky.0.contains("translate"), "unexpected error: {}", err_sticky.0);
 
-    let err_anchored = session.execute(session.project().revision, Command::UpdateElements {
+    session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
             id: anchored_id,
@@ -1284,8 +1259,14 @@ fn positioned_hover_translate_cta_composes_calc_offsets_and_rejects_uncomposable
             rect: Some(Rect { x: 420., y: 60., width: 160., height: 48. }),
             ..Default::default()
         }],
-    }).unwrap_err();
-    assert!(err_anchored.0.contains("translate"), "unexpected error: {}", err_anchored.0);
+    }).unwrap();
+    let css_anchored = session.project().pages[0].sizes[0].code().unwrap().css.clone();
+    assert!(
+        css_anchored.contains("right:calc((20px) + 20px)!important;bottom:calc((20px) - 20px)!important;"),
+        "corner-pinned hover-translate CTA must compose right/bottom via calc(): {css_anchored}"
+    );
+    assert!(!css_anchored.contains("translate:-20px"));
+    session.undo().unwrap();
     assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, original_css);
 }
 
@@ -1362,7 +1343,6 @@ fn update_element_semantics_propagates_to_code_export_and_undo() {
     assert!(exported.contains("alt=\"Team photo\""), "{exported}");
     assert!(exported.contains("target=\"_blank\" rel=\"noopener noreferrer\""), "{exported}");
 
-    // Clearing semantics removes attributes and restores default <div> tag.
     session.execute(session.project().revision, Command::UpdateElementSemantics {
         page_id: page,
         size_id: size,
@@ -1502,7 +1482,6 @@ fn group_stack_and_ungroup_retain_code_dom_world_positions_siblings_and_reopen()
     assert_eq!(b_left.as_deref(), Some("140px"));
     assert_eq!(s_left.as_deref(), Some("300px"));
 
-    // Ungroup retains world positions, cleans up wrapper DOM + CSS, and survives save/reopen JSON round-trip.
     session.execute(session.project().revision, Command::UngroupElements {
         page_id: page,
         id: group_id,
@@ -1531,14 +1510,12 @@ fn group_stack_and_ungroup_retain_code_dom_world_positions_siblings_and_reopen()
         Some("300px")
     );
 
-    // Undo back to initial state restores exact HTML and CSS.
     session.undo().unwrap();
     session.undo().unwrap();
     let restored = session.project().pages[0].sizes[0].code().unwrap();
     assert_eq!(restored.html, original_html);
     assert_eq!(restored.css, original_css);
 
-    // StackElements emits flex container rules and frees children from position: absolute.
     session.execute(session.project().revision, Command::StackElements {
         page_id: page,
         ids: vec![id_a, id_b],
@@ -1632,7 +1609,6 @@ fn group_and_ungroup_preserve_parent_combinator_styles_through_drags_undo_and_re
         Some("0")
     );
 
-    // Two consecutive group drags.
     session.execute(session.project().revision, Command::UpdateElements {
         page_id: page,
         patches: vec![ElementPatch {
@@ -1652,7 +1628,6 @@ fn group_and_ungroup_preserve_parent_combinator_styles_through_drags_undo_and_re
         }],
     }).unwrap();
 
-    // Ungroup after two drags and verify Save/Reopen preserves world position (80, 90) over `main > .card`.
     session.execute(session.project().revision, Command::UngroupElements {
         page_id: page,
         id: group_id,
@@ -1682,7 +1657,6 @@ fn group_and_ungroup_preserve_parent_combinator_styles_through_drags_undo_and_re
     assert_eq!(other.html, "<p>Other layout intact</p>");
     assert_eq!(other.css, "p { color: #222; }");
 
-    // Undo Ungroup + both drags + Group restores exact original HTML/CSS.
     for _ in 0..4 {
         session.undo().unwrap();
     }
@@ -1811,8 +1785,6 @@ fn legacy_clipboard_restores_authored_hooks_only_and_rejects_native_slots() {
     session.undo().unwrap();
     assert_eq!(session.project().pages, project.pages);
 
-    // The conversion decision belongs to the destination layout, not to the
-    // whole project: an unrelated legacy phone must remain untouched.
     let mut mixed = project.clone();
     let phone: desegnos_core::PageSize = desegnos_core::StoredPageSize {
         id: uuid::Uuid::new_v4(),
@@ -2026,8 +1998,6 @@ fn measured_document_style_edit_compares_only_against_same_rest_projection() {
     assert_eq!(desired.fill.as_deref(), Some("#ff0000"));
     let unchanged = desired.clone();
     desired.opacity = 1.;
-    // Both the measured display and desired style travel through the real
-    // UpdateElements command (including JSON), not a helper-only CSS patch.
     let cmd = |style| Command::UpdateElements {
         page_id: page, patches: vec![ElementPatch {
             id, size_id: Some(size), style: Some(style),

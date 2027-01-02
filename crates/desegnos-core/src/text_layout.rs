@@ -387,7 +387,6 @@ pub(crate) fn resolve_auto_size_cached(
     at
 }
 
-/// Re-measure only changed layout roots and linked definitions.
 pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> bool {
     use crate::elements::SizingMode::Fit;
 
@@ -536,8 +535,6 @@ pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> 
             for layout_index in 0..project.pages[page_index].sizes.len() {
                 let page = &project.pages[page_index];
                 let layout = &page.sizes[layout_index];
-                // Chromium measures document artwork from its live DOM. The
-                // native text-fit bridge only belongs to a legacy layout.
                 if layout.elements().is_empty() {
                     continue;
                 }
@@ -1074,8 +1071,6 @@ pub(crate) fn with_render_fonts<R>(f: impl FnOnce(&mut FontSet) -> R) -> R {
     })
 }
 
-/// Release cached render font faces, metrics, and resolved font handles on the
-/// current thread (as well as global resolved-font request caches).
 #[allow(dead_code)]
 pub fn clear_render_font_cache() {
     RENDER_FONTS.with(|cell| {
@@ -1713,7 +1708,6 @@ mod glyph_metric_cache_tests {
     fn render_font_cache_enforces_caps_and_reclaims_on_clear() {
         clear_render_font_cache();
         with_render_fonts(|fonts| {
-            // Exercise more distinct weights and synthetic family queries than the cache caps.
             for i in 0..(MAX_WEIGHTED_FACES + 20) {
                 let weight = 100 + (i as u16) * 10;
                 let family = format!("SyntheticMissingFont-{i}");
@@ -1774,7 +1768,6 @@ mod glyph_metric_cache_tests {
             crate::model::Appearance::Light,
         )
         .unwrap();
-        // 3x2 GIF89a header
         let gif = b"GIF89a\x03\x00\x02\x00\x00\x00\x00;".to_vec();
         let picture = PictureData::from_bytes("image/gif", gif).unwrap();
         let pic_id = picture.content_id();
@@ -1813,7 +1806,6 @@ mod glyph_metric_cache_tests {
             italic: false,
             size: 36.0,
         };
-        // Pick a character not in bundled Archivo that resolves to a system fallback face.
         let candidates = ['א', 'あ', '漢', 'Ω', '★'];
         let mut cold = FontSet::new();
         let (ch, (cold_adv, cold_outline)) = candidates
@@ -1824,7 +1816,6 @@ mod glyph_metric_cache_tests {
             })
             .expect("at least one fallback character should have an outline in system fonts");
 
-        // Fill a render FontSet to MAX_CACHED_FACES with distinct entries before requesting the fallback.
         let mut full = FontSet::for_render();
         while full.faces.len() < MAX_CACHED_FACES {
             let idx = full.faces.len();

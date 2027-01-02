@@ -1,4 +1,3 @@
-// Run via gpui-editor.mjs --preview-frame --entry at 125% on a private display.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -12,8 +11,6 @@ const activatedPaint = [40,95,215];
 const mainLayer = randomUUID();
 export const previewFrameFixture = {
   name:'Preview frame fixture',
-  // The legacy mirror corresponds to a real document node. An orphaned
-  // model layer is deliberately not a migratable Preview fixture.
   shape:{id:mainLayer,name:'Preview main',color:'#944550',
     pageWidth:width,pageHeight:height,rect:{x:0,y:0,width,height}},
   code:{
@@ -53,7 +50,6 @@ export async function verifyPreviewFrame({folder,input,shot,key,window,pixelBoun
   assert.match(metrics.map(word=>word.text).join(' '),/620\s*(?:×|x)\s*440\s*px/i,
     'Preview must label the real CSS viewport size');
 
-  // Click center of input #a (CSS 110, 40 mapped to displayed art rect), type "acd", Backspace -> "ac", Tab -> focus #b (amber), Return -> activate #b (blue).
   await input({action:'click',point:{
     x:Math.round(art.x + art.width * (110 / width)),
     y:Math.round(art.y + art.height * (40 / height)),

@@ -46,8 +46,6 @@ fn px_str(value: f64) -> String {
     }
 }
 
-/// Returns the initial managed CSS declarations for a newly added element based on
-/// the boundary's layout mode (`Flow` for websites, `Freeform` for slides/images).
 pub fn default_element_css(mode: CodeLayoutMode, rect: Rect) -> BTreeMap<String, Option<String>> {
     let mut decls = BTreeMap::new();
     match mode {
@@ -67,7 +65,6 @@ pub fn default_element_css(mode: CodeLayoutMode, rect: Rect) -> BTreeMap<String,
     decls
 }
 
-/// Returns a managed CSS declaration patch to switch an element between `Flow` and `Freeform`.
 pub fn layout_mode_switch_patch(
     target: CodeLayoutMode,
     rect: Rect,
@@ -122,8 +119,6 @@ impl PageCodeIndex {
         self.elements.get(id)
     }
 
-    /// Computes effective managed CSS declarations for `id` at a given viewport width
-    /// (applying base rules, then matching `@media (max-width: <w>px)` rules in descending order).
     pub fn effective_css(&self, id: &str, viewport_width: Option<u32>) -> BTreeMap<String, String> {
         let Some(elem) = self.elements.get(id) else {
             return BTreeMap::new();
@@ -251,8 +246,6 @@ pub(crate) fn find_closing_raw_tag(html: &str, from: usize, tag: &str) -> usize 
     }
 }
 
-/// The generated meta agrees with its matching stylesheet. Locate the real
-/// head tag instead of replacing a string inside comments, scripts, or body.
 pub(crate) fn set_generated_scheme_meta(html: &mut String, scheme: &str) {
     let mut cursor = 0;
     let mut head = false;
@@ -296,8 +289,6 @@ pub(crate) fn set_generated_scheme_meta(html: &mut String, scheme: &str) {
     }
 }
 
-/// Builds a live index of all `data-d` (or `data-desegnos-id`) elements and their
-/// base + `@media` breakpoint CSS rules from a `PageCode`.
 pub fn index_page_code(code: &PageCode, output: OutputType) -> PageCodeIndex {
     index_page_code_sources(&code.html, &code.css, output)
 }
@@ -311,7 +302,6 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
         breakpoints,
     };
 
-    // Stack of (tag_name, optional_data_d_id)
     let mut stack: Vec<(String, Option<String>)> = Vec::new();
     let bytes = html.as_bytes();
     let mut i = 0;
@@ -343,7 +333,6 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
             continue;
         }
 
-        // Comment: <!-- ... -->
         if html[i..].starts_with("<!--") {
             if let Some(end) = html[i + 4..].find("-->") {
                 i = i + 4 + end + 3;
@@ -352,7 +341,6 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
             }
             continue;
         }
-        // Doctype / processing instruction
         if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
             let end = find_tag_end(bytes, i + 2);
             i = (end + 1).min(bytes.len());
@@ -368,7 +356,6 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
             continue;
         }
 
-        // Closing tag: </tag>
         if let Some(close_name) = inside.strip_prefix('/') {
             let close_tag = close_name
                 .split_whitespace()
@@ -390,18 +377,33 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
         let attr_str = &clean[name_end..];
         let attrs = parse_attributes(attr_str);
 
-        let data_id = attrs
-            .get("data-d")
-            .or_else(|| attrs.get("data-desegnos-id"))
-            .filter(|s| !s.is_empty())
-            .cloned();
+        let classes: Vec<String> = attrs
+            .get("class")
+            .map(|c| c.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let is_structural_root = matches!(tag.as_str(), "html" | "head" | "body")
+            || (classes.iter().any(|c| c == "desegnos-viewport")
+                && stack
+                    .last()
+                    .is_none_or(|(pt, _)| matches!(pt.as_str(), "html" | "body")))
+            || (matches!(tag.as_str(), "main" | "div")
+                && classes.iter().any(|c| c == "desegnos-page")
+                && stack.last().is_none_or(|(pt, pid)| {
+                    pid.is_none() && matches!(pt.as_str(), "html" | "body" | "div")
+                }));
+
+        let data_id = if is_structural_root {
+            None
+        } else {
+            attrs
+                .get("data-d")
+                .or_else(|| attrs.get("data-desegnos-id"))
+                .filter(|s| !s.is_empty())
+                .cloned()
+        };
 
         if let Some(id) = data_id.clone() {
             let parent_id = stack.iter().rev().find_map(|(_, pid)| pid.clone());
-            let classes = attrs
-                .get("class")
-                .map(|c| c.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default();
             let base_css = all_base_css.get(&id).cloned().unwrap_or_default();
             let breakpoint_css = all_bp_css.get(&id).cloned().unwrap_or_default();
             let layout_mode = infer_layout_mode(&base_css, output);
@@ -446,8 +448,6 @@ fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCod
     index
 }
 
-/// Exact source for a focused element. Keep the opening tag separate so callers can
-/// show the element ID and attributes even when the subtree is too large to send.
 pub struct FocusedHtml<'a> {
     pub id: uuid::Uuid,
     pub element: &'a str,
@@ -460,6 +460,9 @@ fn index_dom_hooks<'a>(
     let mut by_id: std::collections::HashMap<Uuid, Vec<dom_query::Node<'a>>> =
         std::collections::HashMap::new();
     for node in document.select("[data-d], [data-desegnos-id]").nodes() {
+        if !crate::layer_index::is_layer_node(node) {
+            continue;
+        }
         let d = node.attr("data-d").and_then(|v| Uuid::parse_str(&v).ok());
         let legacy = node
             .attr("data-desegnos-id")
@@ -551,11 +554,22 @@ pub fn focused_page_html<'a>(html: &'a str, ids: &[uuid::Uuid]) -> Vec<FocusedHt
                 .as_bytes()
                 .windows(6)
                 .any(|w| w.eq_ignore_ascii_case(b"data-d"))
+                && !matches!(tag.as_str(), "html" | "head" | "body")
             {
                 let attrs = parse_attributes(attr_str);
-                let hook=attrs.get("data-d").or_else(|| attrs.get("data-desegnos-id"));
-                hook.and_then(|raw| Uuid::parse_str(raw).ok())
-                    .filter(|id| wanted.contains(id) && !found.contains_key(id))
+                let is_page_shell = attrs.get("class").is_some_and(|c| {
+                    c.split_ascii_whitespace().any(|tok| {
+                        tok == "desegnos-viewport"
+                            || (tok == "desegnos-page" && matches!(tag.as_str(), "main" | "div"))
+                    })
+                });
+                if is_page_shell {
+                    None
+                } else {
+                    let hook = attrs.get("data-d").or_else(|| attrs.get("data-desegnos-id"));
+                    hook.and_then(|raw| Uuid::parse_str(raw).ok())
+                        .filter(|id| wanted.contains(id) && !found.contains_key(id))
+                }
             } else {
                 None
             }
@@ -595,8 +609,6 @@ pub fn focused_page_html<'a>(html: &'a str, ids: &[uuid::Uuid]) -> Vec<FocusedHt
         .collect()
 }
 
-// Model layers inserted by canvas tools stay editable in the model. The slot
-// gives the author control over where to put their generated artwork.
 pub(crate) const MODEL_SLOT: &str = "data-desegnos-model";
 
 pub(crate) fn contains_model_slot_marker(html: &str) -> bool {
@@ -604,8 +616,6 @@ pub(crate) fn contains_model_slot_marker(html: &str) -> bool {
         .any(|part| part.eq_ignore_ascii_case(MODEL_SLOT.as_bytes()))
 }
 
-/// Reorder exact source slices for layers that share a real HTML parent.
-/// Untagged nodes, formatting, semantic IDs, CSS, and JS stay in place.
 pub(crate) fn reorder_authored_siblings(
     html: &str,
     before: &[Uuid],
@@ -633,7 +643,6 @@ pub(crate) fn reorder_authored_siblings(
         }
     }
     if nodes.len() < 2 {
-        // Missing model layers are intentionally omitted from authored HTML.
         return Ok(None);
     }
     let parent = nodes[0].1.parent().ok_or_else(mismatch)?;
@@ -671,8 +680,6 @@ pub(crate) fn reorder_authored_siblings(
         candidate.replace_range(span, slice.element);
     }
 
-    // Verify the source edit against the parsed tree. Malformed or implicit
-    // closing tags can otherwise select a partial or unrelated source slice.
     let mut next = parent.first_child();
     for node in desired {
         if let Some(anchor) = next {
@@ -692,9 +699,6 @@ pub(crate) fn reorder_authored_siblings(
     Ok(Some(candidate))
 }
 
-/// Move an authored element's exact HTML slice into `to_parent_id` (or `.desegnos-page`
-/// when `None`), placed immediately before `next_sibling_id` (or before the parent's
-/// closing tag when `None`). Preserves the element's classes, attributes, and children.
 pub(crate) fn reparent_authored_element(
     html: &str,
     id: Uuid,
@@ -709,7 +713,6 @@ pub(crate) fn reparent_authored_element(
     let src_end = src_start + slice.element.len();
     let fragment = slice.element.to_owned();
 
-    // Remove the element (and a single trailing newline if present) from its old parent.
     let mut rm_end = src_end;
     if html[rm_end..].starts_with("\r\n") {
         rm_end += 2;
@@ -720,7 +723,6 @@ pub(crate) fn reparent_authored_element(
     without.push_str(&html[..src_start]);
     without.push_str(&html[rm_end..]);
 
-    // Locate insertion point in `without`.
     let insert_at = if let Some(next_id) = next_sibling_id
         && let Some(next_slice) = focused_page_html(&without, &[next_id]).into_iter().next()
     {
@@ -738,6 +740,12 @@ pub(crate) fn reparent_authored_element(
             return Ok(None);
         }
         p_start + rel_close
+    } else if let Ok(parsed) = crate::LayerIndex::parse(&without)
+        && let Some(&last_root) = parsed.roots().last()
+        && let Some(last_slice) = focused_page_html(&without, &[last_root]).into_iter().next()
+    {
+        let start = last_slice.element.as_ptr() as usize - without.as_ptr() as usize;
+        start + last_slice.element.len()
     } else if let Some(main_close) = without.to_ascii_lowercase().rfind("</main>") {
         main_close
     } else if let Some(body_close) = without.to_ascii_lowercase().rfind("</body>") {
@@ -777,7 +785,6 @@ pub(crate) fn insert_rendered_fragments(
             })
         })
     }) {
-        // The enclosing slot will render the new descendant.
         return Ok(None);
     }
     let missing = || crate::Error(
@@ -836,10 +843,6 @@ pub(crate) fn insert_rendered_fragments(
     Err(crate::Error("This layer can’t be inserted into the authored HTML safely. Choose a different parent.".into()))
 }
 
-/// Remove the rendered counterparts of deleted model layers.
-/// Prefer source slices so ordinary edits keep the rest of HTML
-/// byte-identical. Check the slices against the parsed DOM, including HTML with
-/// optional closing tags and HTML parser error recovery.
 pub(crate) fn remove_authored_elements(
     html: &str,
     removed: &BTreeSet<Uuid>,
@@ -858,14 +861,19 @@ pub(crate) fn remove_authored_elements(
         .nodes()
         .iter()
         .copied()
-        .filter(|node| ids(node).iter().any(|id| removed.contains(id)))
+        .filter(|node| {
+            crate::layer_index::is_layer_node(node)
+                && ids(node).iter().any(|id| removed.contains(id))
+        })
         .collect();
     if matches.is_empty() {
         return Ok(None);
     }
     let matching_nodes: HashSet<_> = matches.iter().map(|node| node.id).collect();
     for node in hooks.nodes() {
-        if !ids(node).iter().any(|id| retained.contains(id)) {
+        if !crate::layer_index::is_layer_node(node)
+            || !ids(node).iter().any(|id| retained.contains(id))
+        {
             continue;
         }
         let mut ancestor = Some(*node);
@@ -897,7 +905,6 @@ pub(crate) fn remove_authored_elements(
     let mut spans: Vec<_> = focused_page_html(html, &ids)
         .iter()
         .map(|layer| {
-            // Each layer is a subslice of the same source.
             let start = layer.element.as_ptr() as usize - html.as_ptr() as usize;
             start..start + layer.element.len()
         })
@@ -917,11 +924,6 @@ pub(crate) fn remove_authored_elements(
         return Ok(Some(candidate));
     }
 
-    // Unusual valid markup (for example, an omitted </li>) may not have an
-    // explicit span in the editor's source index. Normalize only if the
-    // resulting document round-trips and retains the same rendering mode.
-    // A noscript node parses differently when scripting is enabled, so avoid
-    // rewriting author markup in that case.
     if !document.select("noscript, template:not([data-desegnos-model])").exists() {
         let reparsed = dom_query::Document::from(expected.as_ref());
         if reparsed.quirks_mode.get() == mode && reparsed.html() == expected {
@@ -968,8 +970,6 @@ pub(crate) fn clean_removed_code_with_source(
                 removed.remove(&id);
             }
         }
-        // Inert now, but template contents may render later. Their hooks
-        // still own their styles even when absent from querySelector today.
         if let Some(Some(template)) = node.query(|node| node.as_element().and_then(|el| el.template_contents)) {
             pending.push(dom_query::NodeRef::new(template, node.tree));
         }
@@ -1028,9 +1028,6 @@ pub(crate) fn clean_removed_code_with_source(
         }else{css});
     let js = remove_layer_listeners(&before.js, &hooks, source);
 
-    // Inline author sheets/scripts are the same source code as the tabs.
-    // Rewrite exact raw text only when it is unambiguous and the changed
-    // DOM proves no markup outside the intended node was affected.
     let mut inline = Vec::new();
     let mut inline_removed = Vec::new();
     for node in document.select("style,script:not([src])").nodes() {
@@ -1342,9 +1339,6 @@ fn strip_pseudo_for_match(selector: &str) -> Option<String> {
                 }
             }
             ':' => {
-                // Skip pseudo-element/class name and optional (...) arguments,
-                // except `:has(...)` or `:scope` which cannot be statically refuted
-                // by stripping alone (return `None` so caller fails safe and keeps).
                 let is_element = chars.peek() == Some(&':');
                 if is_element {
                     chars.next();
@@ -1414,8 +1408,6 @@ fn selector_tokens_used_in_js(selector: &str, js: &str) -> bool {
     let mut hook_ids=BTreeSet::new();
     collect_code_uuids(selector,&mut hook_ids);
     if hook_ids.iter().any(|id|js.contains(&id.to_string())) {return true;}
-    // Extract class names (`.foo`), id names (`#bar`), and attribute names (`[data-open]`)
-    // and check whether JS mentions them directly or via `dataset.<camelCase>`.
     let bytes = selector.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1528,13 +1520,10 @@ fn prune_unused_css_rules_in_stylesheet(
         {
             continue;
         }
-        // CSS Nesting inside a style rule (`& .child { ... }`) contains inner
-        // braces; never prune nested style containers with flat selector matching.
         let body = &current[block.body_start..block.body_end];
         if body.contains('{') {
             continue;
         }
-        // Only prune rules that target specific classes, IDs, or data-d hooks.
         let targets_specific = split_selector_list_top_level(header).into_iter().all(|arm|
             arm.contains('.') || arm.contains('#') || arm.contains("data-d"));
         if !targets_specific {
@@ -1555,8 +1544,6 @@ fn prune_unused_css_rules_in_stylesheet(
                 if cleaned.is_empty() {
                     return true;
                 }
-                // Fail safe: if `dom_query::Matcher` cannot parse a modern selector,
-                // keep the rule rather than deleting potentially live styles.
                 match dom_query::Matcher::new(&cleaned) {
                     Ok(matcher) => !doc.select_matcher(&matcher).nodes().is_empty(),
                     Err(_) => true,
@@ -1621,9 +1608,6 @@ fn skip_html_tag(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 pub(crate) fn find_inline_style_blocks(html: &str) -> Vec<(usize, usize, usize, usize)> {
-    // Returns (tag_start, body_start, body_end, tag_end) for each <style>...</style> block,
-    // skipping HTML comments, rawtext/RCDATA elements (<script>, <textarea>, <title>, <xmp>,
-    // <iframe>, <noembed>, <noframes>), and quoted attribute values inside HTML tags.
     const SKIP_RAW_ELEMENTS: &[&[u8]] = &[
         b"script",
         b"textarea",
@@ -1736,17 +1720,12 @@ fn remove_unused_css_rules_and_keyframes(
     };
     let doc = dom_query::Document::from(wrapped.as_str());
 
-    // Pass 1: remove class/ID/attribute CSS rules (including inside @media/@layer/@supports)
-    // that match zero elements in HTML and aren't in JS.
     let (mut current, mut removed_count) = prune_unused_css_rules_in_stylesheet(&doc, css, js);
 
-    // Pass 2: remove unused or duplicate `@keyframes <name>` blocks.
     let blocks = crate::page_code::scan_blocks(&current);
     let mut kf_blocks: Vec<(String, std::ops::Range<usize>)> = Vec::new();
     for block in &blocks {
         let header = current[block.header_start..block.header_end].trim();
-        // Do not merge prefixed and unprefixed definitions. Keep
-        // escaped / custom syntax for which byte matching is not proof.
         let rest = header.strip_prefix("@keyframes")
             .filter(|rest|rest.starts_with(char::is_whitespace));
         if let Some(rest) = rest {
@@ -1763,14 +1742,12 @@ fn remove_unused_css_rules_and_keyframes(
         }
     }
     if !preserve_keyframes && !kf_blocks.is_empty() {
-        // Build CSS text excluding all @keyframes definitions so self-references don't count.
         let mut non_kf_css = current.clone();
         for (_, range) in kf_blocks.iter().rev() {
             non_kf_css.replace_range(range.clone(), "");
         }
         let mut seen_used = HashSet::new();
         let mut kf_drop: Vec<std::ops::Range<usize>> = Vec::new();
-        // Keep only the last definition of each actually-referenced keyframe name.
         for (name, range) in kf_blocks.iter().rev() {
             let used = non_kf_css.contains(name.as_str())
                 || extra_css_refs.contains(name.as_str())
@@ -1808,10 +1785,6 @@ fn collect_dom_hook_uuids(html: &str, out: &mut BTreeSet<Uuid>) {
     }
 }
 
-/// Clean orphaned hooks, dead CSS selectors, and unused/duplicate `@keyframes`
-/// on a `PageCode`-owned (`DES-267`) document layout, treating every hook currently
-/// present in `code.html` (plus any dormant/logical-group hooks in `existing_doc`)
-/// as live artwork.
 pub fn clean_document_code(
     code: &PageCode,
     existing_doc: Option<&crate::SharedPageCode>,
@@ -1819,7 +1792,6 @@ pub fn clean_document_code(
     clean_document_code_report(code,existing_doc).map(|(cleaned,_)|cleaned)
 }
 
-/// Reports whether dynamic executable source prevented a proof of dead CSS.
 pub fn clean_document_code_report(
     code: &PageCode,
     existing_doc: Option<&crate::SharedPageCode>,
@@ -1843,8 +1815,6 @@ pub fn clean_document_code_report(
     clean_orphaned_code_with_match_html(code, &live_ids, &dormant_match_html, &dormant_css_refs, true)
 }
 
-/// Class renaming and placeholder expansion are stronger transformations
-/// than dead-rule pruning. Keep executable and reusable authored hooks exact.
 pub fn document_cleanup_can_rewrite_hooks(code:&PageCode,doc:&crate::SharedPageCode)->bool{
     code.js.trim().is_empty() && doc.dormant_layers().is_empty()
         && doc.logical_groups().is_empty()
@@ -1852,9 +1822,6 @@ pub fn document_cleanup_can_rewrite_hooks(code:&PageCode,doc:&crate::SharedPageC
         && !dom_query::Document::from(code.html.as_str()).select("template").exists()
 }
 
-/// Find any element hooks (`data-d` / `data-desegnos-id` / `.d-<id>` / placement rules)
-/// in `code` whose UUID is no longer in `live_ids`, plus unused class/ID CSS rules and
-/// unused or duplicate `@keyframes` blocks, and safely remove them.
 pub fn clean_orphaned_code(
     code: &PageCode,
     live_ids: &BTreeSet<Uuid>,
@@ -1886,12 +1853,7 @@ fn clean_orphaned_code_with_match_html(
     let mut total_removed = 0usize;
     let mut working = code.clone();
 
-    // The old model-backed cleanup owns an explicit list of deleted IDs.
-    // In PageCode, an absent UUID is not a deletion receipt (it can be
-    // constructed at runtime). Only the stylesheet liveness proof below
-    // may remove these rules; never rewrite executable source or markup here.
     if !document_owned && !orphaned.is_empty() {
-        // Never delete an orphaned HTML ancestor that wraps a live element.
         let mut unsafe_ancestors = BTreeSet::new();
         for node in doc.select("[data-d],[data-desegnos-id]").nodes() {
             let is_live = ["data-d", "data-desegnos-id"]
@@ -1937,12 +1899,8 @@ fn clean_orphaned_code_with_match_html(
         std::borrow::Cow::Owned(format!("{}\n{extra_match_html}", working.html))
     };
     let Some(mut runtime_refs)=crate::page_code::cleanup_script_references(&match_html,&working.js) else {
-        // External or computed executable dependencies are not static
-        // evidence of absence; keep the whole authored stylesheet.
         return Ok(((working!=*code && total_removed>0).then_some((working,total_removed)),true));
     };
-    // Detached-but-owned layer IDs and template content can be inserted
-    // into arbitrary contexts; their hooks must survive an unmatched DOM.
     for id in live_ids {runtime_refs.push(' ');runtime_refs.push_str(&id.to_string());}
     let match_doc=dom_query::Document::from(match_html.as_ref());
     let mut pending=vec![match_doc.root()];
@@ -1956,8 +1914,6 @@ fn clean_orphaned_code_with_match_html(
         }
     }
     runtime_refs.push_str(&template_refs);
-    // @keyframes can be referenced from any sibling stylesheet or dormant
-    // fragment. Never delete based on a single sheet's local declarations.
     let mut sibling_css=extra_css_refs.to_owned();
     for (_,start,end,_) in find_inline_style_blocks(&working.html){sibling_css.push_str(&working.html[start..end]);sibling_css.push('\n');}
     let preserve_keyframes=match_doc.select("link[rel~='stylesheet']").exists()
@@ -1971,7 +1927,6 @@ fn clean_orphaned_code_with_match_html(
         total_removed += css_removed;
     }
 
-    // Also prune unused rules and keyframes inside inline <style> tags in HTML.
     let style_blocks = find_inline_style_blocks(&working.html);
     if !style_blocks.is_empty() {
         let mut html_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -1981,8 +1936,6 @@ fn clean_orphaned_code_with_match_html(
             if body.trim().is_empty() {
                 continue;
             }
-            // Exclude this <style> block's own text from the HTML passed for @keyframes
-            // reference detection so a dead @keyframes doesn't self-match.
             let mut html_without_block =
                 String::with_capacity(working.html.len() - (body_end - body_start) + extra_match_html.len());
             html_without_block.push_str(&working.html[..body_start]);
@@ -2044,8 +1997,133 @@ pub enum AuthoredTextStatus {
     Uneditable,
 }
 
-/// Inspect whether an authored HTML element has text that `sync_authored_content`
-/// can safely edit from Properties or inline text editing.
+enum PlainBodyRun {
+    Empty,
+    SingleText(std::ops::Range<usize>),
+    BrSeparated(std::ops::Range<usize>),
+}
+
+fn is_plain_br_tag(raw_tag: &str) -> bool {
+    let Some(inner) = raw_tag.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    let inner = inner.strip_suffix('/').map(str::trim).unwrap_or(inner);
+    inner.eq_ignore_ascii_case("br")
+}
+
+fn scan_plain_editable_body_run(body: &str) -> Option<PlainBodyRun> {
+    enum Token {
+        Text(std::ops::Range<usize>),
+        Br,
+        OtherTag(std::ops::Range<usize>),
+    }
+    let mut tokens = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let end = body[cursor..].find('<').map_or(body.len(), |at| cursor + at);
+        if cursor < end {
+            tokens.push(Token::Text(cursor..end));
+        }
+        if end == body.len() {
+            break;
+        }
+        if let Some(comment) = body[end..].strip_prefix("<!--") {
+            let comment_end = comment.find("-->")?;
+            cursor = end + 4 + comment_end + 3;
+        } else {
+            let next = find_tag_end(body.as_bytes(), end + 1) + 1;
+            if next > body.len() || body.as_bytes().get(next.wrapping_sub(1)) != Some(&b'>') {
+                return None;
+            }
+            let raw_tag = &body[end..next];
+            if is_plain_br_tag(raw_tag) {
+                tokens.push(Token::Br);
+            } else {
+                tokens.push(Token::OtherTag(end..next));
+            }
+            cursor = next;
+        }
+    }
+    let is_content = |tok: &Token| match tok {
+        Token::Text(r) => !body[r.clone()].trim().is_empty(),
+        Token::Br => true,
+        Token::OtherTag(_) => false,
+    };
+    let Some(first_idx) = tokens.iter().position(is_content) else {
+        return Some(PlainBodyRun::Empty);
+    };
+    let last_idx = tokens.iter().rposition(is_content).unwrap_or(first_idx);
+    let mut has_br = false;
+    for tok in &tokens[first_idx..=last_idx] {
+        match tok {
+            Token::OtherTag(_) => return None,
+            Token::Br => has_br = true,
+            Token::Text(_) => {}
+        }
+    }
+    if !has_br {
+        let Token::Text(range) = &tokens[first_idx] else {
+            return None;
+        };
+        return Some(PlainBodyRun::SingleText(range.clone()));
+    }
+    let container_start = tokens[..first_idx]
+        .iter()
+        .rev()
+        .find_map(|tok| match tok {
+            Token::OtherTag(r) => Some(r.end),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let container_end = tokens[last_idx + 1..]
+        .iter()
+        .find_map(|tok| match tok {
+            Token::OtherTag(r) => Some(r.start),
+            _ => None,
+        })
+        .unwrap_or(body.len());
+    Some(PlainBodyRun::BrSeparated(container_start..container_end))
+}
+
+fn decode_br_separated_fragment(fragment: &str) -> Option<String> {
+    let parsed = dom_query::Document::from(format!("<div id=\"d-br-decode\">{fragment}</div>"));
+    let sel = parsed.select("#d-br-decode");
+    let [wrap] = sel.nodes() else {
+        return None;
+    };
+    let mut segments: Vec<String> = vec![String::new()];
+    for child in wrap.children_it(false) {
+        if child.is_text() {
+            segments.last_mut().unwrap().push_str(&child.text());
+        } else if child.node_name().as_deref() == Some("br") && child.attrs().is_empty() {
+            segments.push(String::new());
+        } else if child.is_element() {
+            return None;
+        }
+    }
+    let len = segments.len();
+    for (i, seg) in segments.iter_mut().enumerate() {
+        if i == 0 && len > 1 {
+            let trimmed_start = seg.trim_start();
+            *seg = trimmed_start.to_owned();
+        } else if i == 0 {
+            *seg = seg.trim().to_owned();
+        } else {
+            let stripped = seg
+                .strip_prefix("\r\n")
+                .or_else(|| seg.strip_prefix('\n'))
+                .unwrap_or(seg.as_str());
+            if i + 1 == len {
+                *seg = stripped.trim_end().to_owned();
+            } else {
+                *seg = stripped.to_owned();
+            }
+        }
+    }
+    Some(segments.join("\n"))
+}
+
 pub fn authored_editable_text(html: &str, id: Uuid, allow_empty: bool) -> AuthoredTextStatus {
     let document = dom_query::Document::from(html);
     let matches = document.select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"));
@@ -2097,46 +2175,40 @@ pub fn authored_editable_text(html: &str, id: Uuid, allow_empty: bool) -> Author
     };
     let prefix = start + slice.opening_tag.len();
     let body = &html[prefix..close];
-    let mut range = None;
-    let mut cursor = 0;
-    while cursor < body.len() {
-        let end = body[cursor..].find('<').map_or(body.len(), |at| cursor + at);
-        if !body[cursor..end].trim().is_empty() {
-            if range.is_some() {
+    match scan_plain_editable_body_run(body) {
+        Some(PlainBodyRun::SingleText(_)) => {
+            let mut leaves = node
+                .descendants()
+                .into_iter()
+                .filter(|n| n.is_text() && !n.text().trim().is_empty());
+            match (leaves.next(), leaves.next()) {
+                (Some(leaf), None) => {
+                    AuthoredTextStatus::Editable(leaf.text().trim().to_owned())
+                }
+                _ => AuthoredTextStatus::Uneditable,
+            }
+        }
+        Some(PlainBodyRun::BrSeparated(range)) => {
+            let non_br_text_outside = node.descendants_it().any(|d| {
+                d.is_element()
+                    && d.node_name().as_deref() == Some("br")
+                    && !d.attrs().is_empty()
+            });
+            if non_br_text_outside {
                 return AuthoredTextStatus::Uneditable;
             }
-            range = Some(cursor..end);
+            match decode_br_separated_fragment(&body[range]) {
+                Some(decoded) => AuthoredTextStatus::Editable(decoded),
+                None => AuthoredTextStatus::Uneditable,
+            }
         }
-        if end == body.len() {
-            break;
-        }
-        cursor = if let Some(comment) = body[end..].strip_prefix("<!--") {
-            let Some(comment_end) = comment.find("-->") else {
-                return AuthoredTextStatus::Uneditable;
-            };
-            end + 4 + comment_end + 3
-        } else {
-            find_tag_end(body.as_bytes(), end + 1) + 1
-        };
-    }
-    let mut leaves = node
-        .descendants()
-        .into_iter()
-        .filter(|n| n.is_text() && !n.text().trim().is_empty());
-    match (leaves.next(), leaves.next(), range) {
-        (Some(leaf), None, Some(_)) => {
-            AuthoredTextStatus::Editable(leaf.text().trim().to_owned())
-        }
-        (None, None, None) if allow_empty && body.trim().is_empty() => {
+        Some(PlainBodyRun::Empty) if allow_empty && body.trim().is_empty() => {
             AuthoredTextStatus::Editable(String::new())
         }
         _ => AuthoredTextStatus::Uneditable,
     }
 }
 
-// Rich text owns the contents of one text-only layer, never its opening
-// tag, tagged children, or surrounding document. A separate capability
-// keeps the plain Properties text editor from flattening semantic runs.
 fn rich_inline_node_safe(node: &dom_query::Node<'_>) -> bool {
     if node.is_text() { return true; }
     if !node.is_element() { return false; }
@@ -2196,9 +2268,6 @@ pub fn patch_rich_inline_html(code: &PageCode, id: Uuid, expected: &str, body: &
     let invalid = || crate::Error("This text layer changed or contains custom markup. Edit its content in Code.".into());
     let (range, current) = rich_inline_source_range(&code.html, id).ok_or_else(invalid)?;
     if current != expected { return Err(invalid()); }
-    // Parse in the actual text layer context, then recheck the same hook.
-    // This rejects script/attribute injection, tagged children, malformed
-    // boundaries and any attempt to escape the target's content.
     let mut next = code.clone();
     next.html.replace_range(range.clone(), body);
     let (actual, normal) = rich_inline_source_range(&next.html, id).ok_or_else(invalid)?;
@@ -2208,8 +2277,6 @@ pub fn patch_rich_inline_html(code: &PageCode, id: Uuid, expected: &str, body: &
     if !root.descendants_it().filter(|n| n.node_name().as_deref() != Some("html")).all(|n| rich_inline_node_safe(&n)) {
         return Err(invalid());
     }
-    // Round-trip the sanitized HTML. Browsers can normalize quoting and
-    // escaped characters; they cannot move content into another layer.
     let parsed = dom_query::Document::from(format!("<div id=rich-verify>{body}</div>"));
     let roots = parsed.select("#rich-verify");
     let [wrapper] = roots.nodes() else { return Err(invalid()); };
@@ -2221,8 +2288,6 @@ pub fn patch_rich_inline_html(code: &PageCode, id: Uuid, expected: &str, body: &
 
 #[derive(Default)]
 pub(crate) struct AuthoredContentEdit<'a> {
-    // The validated private editor role takes precedence over author-owned
-    // data attributes. Never write a duplicate marker merely to route edits.
     pub editor_kind: Option<&'a str>,
     pub text: Option<&'a str>,
     pub address: Option<Option<&'a str>>,
@@ -2231,8 +2296,6 @@ pub(crate) struct AuthoredContentEdit<'a> {
     pub select: Option<(&'a [String], &'a str)>,
 }
 
-/// Change only the corresponding content and attributes on a real authored
-/// node. Never replace composite markup or reserialize the rest of the page.
 pub(crate) fn sync_authored_content(
     code: &mut PageCode, id: Uuid, edit: AuthoredContentEdit<'_>,
 ) -> Result<()> {
@@ -2251,7 +2314,7 @@ pub(crate) fn sync_authored_content(
     };
     let matches = document.select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"));
     let node = match matches.nodes() {
-        [] => return Ok(()), // deliberately omitted model layer
+        [] => return Ok(()),
         [node] if node.node_name().as_deref() == Some("template") && node.attr(MODEL_SLOT).is_some() => return Ok(()),
         [node] => *node,
         _ => return Err(unsupported()),
@@ -2378,8 +2441,16 @@ pub(crate) fn sync_authored_content(
         && text.is_none() && image_src.is_none() && input_type.is_none() && select.is_none()
     {
         let media = crate::layer_index::unique_owned_semantic_node(node,media_kind).ok_or_else(unsupported)?;
-        if media.descendants_it().any(|child| child.node_name().as_deref() == Some("source")) {
-            return Err(unsupported());
+        let first_source = media
+            .descendants_it()
+            .find(|child| child.node_name().as_deref() == Some("source"));
+        if let Some(first_source) = first_source {
+            let (at, len) = find_descendant_opening_tag(slice.element, slice.opening_tag.len(), "source").ok_or_else(unsupported)?;
+            patch_opening_tag_attrs(&mut candidate, start + at, len, &[("src", address)])?;
+            if let Some(address) = address { first_source.set_attr("src", address); } else { first_source.remove_attr("src"); }
+            if !matches_edit(&candidate) { return Err(unsupported()); }
+            code.html = candidate;
+            return Ok(());
         }
         let (at,len)=find_descendant_opening_tag(slice.element,slice.opening_tag.len(),media_kind).ok_or_else(unsupported)?;
         patch_opening_tag_attrs(&mut candidate,start+at,len,&[("src",address)])?;
@@ -2413,23 +2484,93 @@ pub(crate) fn sync_authored_content(
         attrs.push(("type", Some(input.html_keyword())));
     }
     if let Some(address) = address {
+        let first_source = if matches!(tag.as_ref(), "video" | "audio") {
+            node.descendants_it()
+                .find(|child| child.node_name().as_deref() == Some("source"))
+        } else {
+            None
+        };
+        if let Some(first_source) = first_source {
+            let (at, len) = find_descendant_opening_tag(slice.element, slice.opening_tag.len(), "source").ok_or_else(unsupported)?;
+            patch_opening_tag_attrs(&mut candidate, start + at, len, &[("src", address)])?;
+            if let Some(address) = address { first_source.set_attr("src", address); } else { first_source.remove_attr("src"); }
+            if !matches_edit(&candidate) { return Err(unsupported()); }
+            code.html = candidate;
+            return Ok(());
+        }
         let attr = match tag.as_ref() {
             "a" => "href",
             "iframe" if !node.has_attr("srcdoc") && !node.has_attr("data-desegnos-embed-src") => "src",
-            "video" | "audio" if !node.descendants_it().any(|child| child.node_name().as_deref() == Some("source")) => "src",
+            "video" | "audio" => "src",
             _ => return Err(unsupported()),
         };
         attrs.push((attr, address));
     }
     let mut box_bg_image: Option<Option<&str>> = None;
+    let mut strip_parent_picture_sources = false;
     if let Some(src) = image_src {
-        if tag.as_ref() == "img" {
-            if node.has_attr("srcset")
-                || node.parent().is_some_and(|parent| parent.node_name().as_deref() == Some("picture"))
-            {
+        if tag.as_ref() == "picture"
+            && text.is_none()
+            && address.is_none()
+            && input_type.is_none()
+            && select.is_none()
+        {
+            let img_node = crate::layer_index::unique_owned_semantic_node(node, "img")
+                .ok_or_else(unsupported)?;
+            let (at, len) =
+                find_descendant_opening_tag(slice.element, slice.opening_tag.len(), "img")
+                    .ok_or_else(unsupported)?;
+            let mut img_attrs = vec![("src", src)];
+            if img_node.has_attr("srcset") {
+                img_attrs.push(("srcset", None));
+            }
+            patch_opening_tag_attrs(&mut candidate, start + at, len, &img_attrs)?;
+            if let Some(s) = src {
+                img_node.set_attr("src", s);
+            } else {
+                img_node.remove_attr("src");
+            }
+            img_node.remove_attr("srcset");
+            let pic_end = candidate[start..]
+                .to_ascii_lowercase()
+                .find("</picture>")
+                .map(|rel| start + rel + "</picture>".len())
+                .ok_or_else(unsupported)?;
+            let source_spans = descendant_opening_tags(
+                &candidate[start..pic_end],
+                slice.opening_tag.len(),
+                "source",
+            );
+            for (sat, slen) in source_spans.into_iter().rev() {
+                candidate.replace_range(start + sat..start + sat + slen, "");
+            }
+            let sources: Vec<_> = node
+                .descendants_it()
+                .filter(|c| c.node_name().as_deref() == Some("source"))
+                .collect();
+            for s in sources {
+                s.remove_from_parent();
+            }
+            if !matches_edit(&candidate) {
                 return Err(unsupported());
             }
+            code.html = candidate;
+            return Ok(());
+        }
+        if tag.as_ref() == "img" {
+            if node.has_attr("srcset") {
+                attrs.push(("srcset", None));
+            }
             attrs.push(("src", src));
+            if let Some(pic) = node.parent().filter(|p| p.node_name().as_deref() == Some("picture")) {
+                let has_other_layers = pic.descendants_it().any(|d| {
+                    d.id != node.id && (d.has_attr("data-d") || d.has_attr("data-desegnos-id"))
+                });
+                if has_other_layers {
+                    return Err(unsupported());
+                }
+                strip_parent_picture_sources = true;
+            }
         } else if matches!(
             tag.as_ref(),
             "div" | "section" | "article" | "aside" | "header" | "footer" | "main" | "figure"
@@ -2466,21 +2607,55 @@ pub(crate) fn sync_authored_content(
                 )?;
             }
         } else {
-            let simple = tag.as_ref() == "select" && node.children().into_iter().all(|child| {
+            let simple = selection.children().into_iter().all(|child| {
                 (child.is_text() && child.text().trim().is_empty())
                     || (child.node_name().as_deref() == Some("option")
-                        && child.attrs().into_iter().all(|attr| attr.name.local.as_ref() == "selected")
+                        && child.attrs().into_iter().all(|attr| {
+                            matches!(attr.name.local.as_ref(), "selected" | "value")
+                        })
                         && child.children().into_iter().all(|n| n.is_text()))
             });
             if !simple { return Err(unsupported()); }
+            let prev_values: std::collections::BTreeMap<String, String> = existing
+                .iter()
+                .filter_map(|opt| {
+                    opt.attr("value")
+                        .map(|val| (opt.text().to_string(), val.to_string()))
+                })
+                .collect();
+            let had_values = !prev_values.is_empty();
             let mut content = String::new();
             for option in options {
-                content.push_str(if option == selected { "<option selected>" } else { "<option>" });
-                content.push_str(&escape_html_text(option));
-                content.push_str("</option>");
+                let value_attr = if let Some(existing_val) = prev_values.get(option) {
+                    format!(r#" value="{}""#, escape_html_text(existing_val).replace('"', "&quot;"))
+                } else if had_values {
+                    let slug = crate::web_codegen::token_slug(option);
+                    format!(r#" value="{}""#, escape_html_text(&slug).replace('"', "&quot;"))
+                } else {
+                    String::new()
+                };
+                let sel_attr = if option == selected { " selected" } else { "" };
+                content.push_str(&format!(
+                    "<option{value_attr}{sel_attr}>{}</option>",
+                    escape_html_text(option)
+                ));
             }
-            node.set_html(content.as_str());
-            candidate.replace_range(start + slice.opening_tag.len()..closing()?, &content);
+            if tag.as_ref() == "select" {
+                node.set_html(content.as_str());
+                candidate.replace_range(start + slice.opening_tag.len()..closing()?, &content);
+            } else {
+                let (sel_at, sel_len) =
+                    find_descendant_opening_tag(slice.element, slice.opening_tag.len(), "select")
+                        .ok_or_else(unsupported)?;
+                let inner_start = start + sel_at + sel_len;
+                let rel_close = slice.element[sel_at + sel_len..]
+                    .to_ascii_lowercase()
+                    .find("</select>")
+                    .ok_or_else(unsupported)?;
+                let inner_end = inner_start + rel_close;
+                selection.set_html(content.as_str());
+                candidate.replace_range(inner_start..inner_end, &content);
+            }
         }
     } else if let Some(text) = text.filter(|_| tag.as_ref() == "input") {
         attrs.push(("placeholder", Some(text)));
@@ -2495,26 +2670,15 @@ pub(crate) fn sync_authored_content(
         let close = closing()?;
         let prefix = start + slice.opening_tag.len();
         let body = &code.html[prefix..close];
-        let mut range = None;
-        let mut cursor = 0;
-        while cursor < body.len() {
-            let end = body[cursor..].find('<').map_or(body.len(), |at| cursor + at);
-            if !body[cursor..end].trim().is_empty() {
-                if range.is_some() { return Err(unsupported()); }
-                range = Some(cursor..end);
-            }
-            if end == body.len() { break; }
-            cursor = if let Some(comment) = body[end..].strip_prefix("<!--") {
-                end + 4 + comment.find("-->").ok_or_else(unsupported)? + 3
-            } else {
-                find_tag_end(body.as_bytes(), end + 1) + 1
-            };
-        }
-        // The lazy DOM iterator holds a tree borrow; collect the node handles
-        // before mutating the selected text node.
-        let mut leaves = node.descendants().into_iter().filter(|n| n.is_text() && !n.text().trim().is_empty());
-        match (leaves.next(), leaves.next(), range) {
-            (Some(leaf), None, Some(range)) => {
+        match scan_plain_editable_body_run(body) {
+            Some(PlainBodyRun::SingleText(range)) => {
+                let mut leaves = node
+                    .descendants()
+                    .into_iter()
+                    .filter(|n| n.is_text() && !n.text().trim().is_empty());
+                let (Some(leaf), None) = (leaves.next(), leaves.next()) else {
+                    return Err(unsupported());
+                };
                 let original = &body[range.clone()];
                 let is_desegnos_layer = slice.opening_tag.contains("data-desegnos-layer");
                 let leading = original.len() - original.trim_start().len();
@@ -2541,10 +2705,62 @@ pub(crate) fn sync_authored_content(
                 } else {
                     prefix + range.end
                 };
-                leaf.set_text(format!("{}{}{}", &code.html[prefix + range.start..from], text, &code.html[to..prefix + range.end]));
+                leaf.set_text(format!(
+                    "{}{}{}",
+                    &code.html[prefix + range.start..from],
+                    text,
+                    &code.html[to..prefix + range.end]
+                ));
                 candidate.replace_range(from..to, &escape_html_text(text));
             }
-            (None, None, None) if body.trim().is_empty() => {
+            Some(PlainBodyRun::BrSeparated(range)) => {
+                let br_parent = node
+                    .descendants_it()
+                    .find(|d| d.is_element() && d.node_name().as_deref() == Some("br"))
+                    .and_then(|br| br.parent())
+                    .ok_or_else(unsupported)?;
+                let original = &body[range.clone()];
+                let is_desegnos_layer = slice.opening_tag.contains("data-desegnos-layer");
+                let leading = original.len() - original.trim_start().len();
+                let trailing = original.len() - original.trim_end().len();
+                let keep_leading = !is_desegnos_layer
+                    && leading > 0
+                    && !text.starts_with(char::is_whitespace);
+                let keep_trailing = !is_desegnos_layer
+                    && keep_leading
+                    && trailing > 0
+                    && !text.ends_with('\n')
+                    && original[original.len() - trailing..]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        <= 1;
+                let from = if keep_leading {
+                    prefix + range.start + leading
+                } else {
+                    prefix + range.start
+                };
+                let to = if keep_trailing {
+                    prefix + range.end - trailing
+                } else {
+                    prefix + range.end
+                };
+                let encoded = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .split('\n')
+                    .map(escape_html_text)
+                    .collect::<Vec<_>>()
+                    .join("<br>");
+                let full_inner = format!(
+                    "{}{encoded}{}",
+                    &code.html[prefix + range.start..from],
+                    &code.html[to..prefix + range.end]
+                );
+                br_parent.set_html(full_inner.as_str());
+                candidate.replace_range(from..to, &encoded);
+            }
+            Some(PlainBodyRun::Empty) if body.trim().is_empty() => {
                 node.set_text(format!("{body}{text}"));
                 candidate.insert_str(close, &escape_html_text(text));
             }
@@ -2566,8 +2782,29 @@ pub(crate) fn sync_authored_content(
     for (span, replacement) in attr_edits.into_iter().rev() {
         candidate.replace_range(start + span.start..start + span.end, &replacement);
     }
-    // Source edits must match the exact DOM change, even with parser recovery
-    // or nested markup. Refuse rather than reserializing surrounding source.
+    if strip_parent_picture_sources {
+        let lower_cand = candidate.to_ascii_lowercase();
+        let pic_start = lower_cand[..start].rfind("<picture").ok_or_else(unsupported)?;
+        let pic_open_end = candidate[pic_start..].find('>').ok_or_else(unsupported)? + 1;
+        let pic_end = lower_cand[pic_start + pic_open_end..]
+            .find("</picture>")
+            .map(|rel| pic_start + pic_open_end + rel + "</picture>".len())
+            .ok_or_else(unsupported)?;
+        let source_spans =
+            descendant_opening_tags(&candidate[pic_start..pic_end], pic_open_end, "source");
+        for (sat, slen) in source_spans.into_iter().rev() {
+            candidate.replace_range(pic_start + sat..pic_start + sat + slen, "");
+        }
+        if let Some(pic) = node.parent() {
+            let sources: Vec<_> = pic
+                .descendants_it()
+                .filter(|c| c.node_name().as_deref() == Some("source"))
+                .collect();
+            for s in sources {
+                s.remove_from_parent();
+            }
+        }
+    }
     if !matches_edit(&candidate) { return Err(unsupported()); }
     code.html = candidate;
     if let Some(bg_src) = box_bg_image {
@@ -2589,7 +2826,6 @@ pub(crate) fn sync_authored_content(
     Ok(())
 }
 
-/// Rewrite only a native code snippet's literal content and language.
 pub(crate) fn edit_document_code_snippet(html: &str, id: Uuid, language: &str, source: &str) -> Result<String> {
     let unsupported = || crate::Error("This Code block has custom markup. Edit its contents in Code.".into());
     let document = dom_query::Document::from(html);
@@ -2660,9 +2896,6 @@ fn patch_editor_visibility(html: &str, id: Uuid, visible: bool, private: bool) -
                     crate::page_code::without_single_literal_inline_hide(&style)
                 });
             } else if isolated {
-                // Plain hidden can lose to an authored display rule. A
-                // removable trailing inline declaration keeps the old
-                // marker and author declarations intact across both states.
                 let original = style.as_deref().unwrap_or_default();
                 if !original.ends_with(INLINE_EDITOR_HIDE) {
                     remaining_style = Some(format!("{original}{INLINE_EDITOR_HIDE}"));
@@ -2676,8 +2909,6 @@ fn patch_editor_visibility(html: &str, id: Uuid, visible: bool, private: bool) -
         ("data-d-visible", (!visible).then_some("false"))
     };
     let mut attributes = if private {
-        // Hide through the managed style. A Reveal may clear the real
-        // hidden attribute but must preserve both authored data attributes.
         if visible { vec![("hidden",None)] } else { vec![] }
     } else {
         vec![("hidden", (!visible).then_some("")), marker]
@@ -2695,17 +2926,21 @@ pub(crate) fn with_logical_group_visibility(html: &str, id: Uuid, visible: bool)
     ])
 }
 
-/// Change a logical group's visibility in a transient document snapshot.
-/// Its physical siblings keep their own source visibility.
 pub fn document_group_play_visibility(source: &crate::SharedPageCode, id: Uuid, visible: bool) -> Result<crate::SharedPageCode> {
     crate::validation::ensure(source.logical_groups().contains_key(&id), "This is not a logical document group.")?;
     let mut draft = source.clone();
-    if source.private_layer_metadata().get(&id).is_some_and(|properties|properties.visible.is_some()) {
-        draft.html=with_private_editor_visibility(&draft.html,id,visible)?;
-        let mut metadata=source.private_layer_metadata().clone();
-        let properties=metadata.get_mut(&id).expect("private layer visibility");
-        properties.visible=Some(visible);
-        properties.logical_hidden=Some(!visible);
+    let is_virtual = source.layer_index()?.get(id).is_some_and(|entry| entry.virtual_group);
+    if is_virtual || source.private_layer_metadata().get(&id).is_some_and(|properties|properties.visible.is_some()) {
+        if !is_virtual {
+            draft.html = with_private_editor_visibility(&draft.html, id, visible)?;
+        }
+        let mut metadata = source.private_layer_metadata().clone();
+        let properties = metadata.entry(id).or_default();
+        if is_virtual && properties.kind.is_none() {
+            properties.kind = Some("group".into());
+        }
+        properties.visible = Some(visible);
+        properties.logical_hidden = Some(!visible);
         return draft.with_private_layer_metadata(metadata);
     }
     draft.html = with_logical_group_visibility(&draft.html, id, visible)?;
@@ -2882,8 +3117,6 @@ fn is_protected_retag(tag_lower: &str) -> bool {
     )
 }
 
-/// Propagate `Command::UpdateElementSemantics` changes (`html_tag`, `alt_text`, `link_new_tab`)
-/// onto the matching element in `code.html` (and direct tag-qualified CSS selectors) when present.
 pub(crate) fn sync_element_semantics_in_code(
     code: &mut PageCode,
     element: &crate::Element,
@@ -3038,7 +3271,6 @@ pub(crate) fn sync_element_semantics_in_code(
     Ok(())
 }
 
-/// Propagate `Command::ConvertLayoutLayer` (`Button` or `Image`) into `code.html` when present.
 pub(crate) fn convert_layout_layer_in_code(
     code: &mut PageCode,
     id: Uuid,
@@ -3155,8 +3387,6 @@ pub(crate) fn convert_layout_layer_in_code(
     Ok(())
 }
 
-/// Wrap matching DOM elements in `html` inside `<div data-d="{group_id}">` in `child_ids` order,
-/// placing the wrapper immediately before `next_sibling_id` (or at the last removed slot).
 pub(crate) fn wrap_authored_elements_in_code(
     html: &mut String,
     group_id: Uuid,
@@ -3178,10 +3408,12 @@ pub(crate) fn wrap_authored_elements_in_code(
         let start = slice.element.as_ptr() as usize - html.as_ptr() as usize;
         let end = start + slice.element.len();
         let mut rm_end = end;
-        if html[rm_end..].starts_with("\r\n") {
-            rm_end += 2;
-        } else if html[rm_end..].starts_with('\n') {
-            rm_end += 1;
+        if child_ids.len() > 1 {
+            if html[rm_end..].starts_with("\r\n") {
+                rm_end += 2;
+            } else if html[rm_end..].starts_with('\n') {
+                rm_end += 1;
+            }
         }
         spans_by_id.insert(slice.id, (start, rm_end, slice.element.to_owned()));
         remove_spans.push((start, rm_end));
@@ -3227,17 +3459,24 @@ pub(crate) fn wrap_authored_elements_in_code(
             .min(without.len())
     };
     let layer_attr = if stack { " data-desegnos-layer=\"stack\"" } else { "" };
-    let wrapper = format!(
-        "<div data-d=\"{group_id}\"{layer_attr}>\n{}\n</div>",
-        ordered_fragments.join("\n")
-    );
+    let wrapper = if ordered_fragments.len() == 1 {
+        format!("<div data-d=\"{group_id}\"{layer_attr}>{}</div>", ordered_fragments[0])
+    } else {
+        format!(
+            "<div data-d=\"{group_id}\"{layer_attr}>\n{}\n</div>",
+            ordered_fragments.join("\n")
+        )
+    };
     let mut candidate = String::with_capacity(without.len() + wrapper.len() + 2);
     candidate.push_str(&without[..insert_at]);
-    if insert_at > 0 && !without[..insert_at].ends_with('\n') {
+    if ordered_fragments.len() > 1 && insert_at > 0 && !without[..insert_at].ends_with('\n') {
         candidate.push('\n');
     }
     candidate.push_str(&wrapper);
-    if !without[insert_at..].starts_with('\n') && !without[insert_at..].is_empty() {
+    if ordered_fragments.len() > 1
+        && !without[insert_at..].starts_with('\n')
+        && !without[insert_at..].is_empty()
+    {
         candidate.push('\n');
     }
     candidate.push_str(&without[insert_at..]);
@@ -3245,7 +3484,6 @@ pub(crate) fn wrap_authored_elements_in_code(
     Ok(true)
 }
 
-/// Unwrap `<div data-d="{group_id}">...</div>` in `html`, leaving its child markup in place.
 pub(crate) fn unwrap_authored_group_in_code(html: &mut String, group_id: Uuid) -> bool {
     if html.trim().is_empty() {
         return false;
@@ -3291,7 +3529,6 @@ fn rewrite_button_selectors_in_css(
     let mut i = 0;
     let mut seg_start = 0;
     while i < len {
-        // Skip comments
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -3300,7 +3537,6 @@ fn rewrite_button_selectors_in_css(
             i = (i + 2).min(len);
             continue;
         }
-        // Skip strings
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let quote = bytes[i];
             i += 1;
@@ -3410,7 +3646,6 @@ fn extend_selector_list_for_linked_button(
     if !header.to_ascii_lowercase().contains("button") {
         return header.to_owned();
     }
-    // Preserve leading whitespace/comments before the first selector.
     let leading_len = header.len() - header.trim_start().len();
     let trailing_len = header.len() - header.trim_end().len();
     let core = header.trim();
@@ -3482,7 +3717,6 @@ fn button_selector_to_anchor(
     document: &dom_query::Document,
     id_str: &str,
 ) -> Option<String> {
-    // Find the start of the last compound selector (after the last top-level combinator).
     let bytes = selector.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -3534,8 +3768,6 @@ fn button_selector_to_anchor(
     {
         return None;
     }
-    // Strip pseudo-elements and dynamic pseudo-classes from the subject to test
-    // whether this selector matched our target <button> in the pre-conversion DOM.
     let match_subject = strip_dynamic_pseudos(subject);
     let match_selector = format!("{}{}", &selector[..subject_start], match_subject);
     let matches_target = document.select(&match_selector).nodes().iter().any(|node| {
@@ -3545,9 +3777,6 @@ fn button_selector_to_anchor(
     if !matches_target {
         return None;
     }
-    // Scope the added `a` selector to this converted element using zero-specificity
-    // `:where(...)` so selector specificity stays identical to `button...` and
-    // unrelated `<a>` elements sharing the same class never inherit button rules.
     let hook_attr = if node_has_attr(document, id_str, "data-d") {
         format!("[data-d=\"{id_str}\"]")
     } else {
@@ -3714,8 +3943,6 @@ pub fn code_button_replacement(
     Ok(html)
 }
 
-/// Inserts a new element with `data-d="<element_id>"` into `code.html` and patches `code.css`
-/// with the output-dependent default layout rules (`Flow` for `Webpage`, `Freeform` for `Slide`/`Image`).
 pub fn insert_code_element(
     code: &mut PageCode,
     output: OutputType,
@@ -3901,7 +4128,6 @@ mod tests {
             code.html,
             format!("<!doctype html><div data-d=\"{id}\">Line 1\nLine 2</div>")
         );
-        // Leading spaces on a Desegnos pre-wrap layer must not double across edits.
         let mut layer = PageCode {
             html: format!("<!doctype html><div data-desegnos-layer data-d=\"{id}\">  Line 1\n  Line 2</div>"),
             ..Default::default()
@@ -3965,7 +4191,15 @@ mod tests {
             .replace("src='/old'", "src=\"/new\"")
             .replace("src='old.png'", "src=\"assets/new.svg\""));
 
-        let mut custom = PageCode { html: format!("<select data-d='{select}'><option value='stable'>Before</option></select>"), ..Default::default() };
+        let mut with_values = PageCode { html: format!("<select data-d='{select}'><option value='stable'>Before</option></select>"), ..Default::default() };
+        let keep_and_add = vec!["Before".to_owned(), "Another".to_owned()];
+        sync_authored_content(&mut with_values, select, AuthoredContentEdit {
+            select: Some((&keep_and_add, "Another")), ..Default::default()
+        }).unwrap();
+        assert!(with_values.html.contains("value=\"stable\""), "preserved value: {}", with_values.html);
+        assert!(with_values.html.contains("<option value=\"another\" selected>Another</option>"), "generated value: {}", with_values.html);
+
+        let mut custom = PageCode { html: format!("<select data-d='{select}'><option data-custom='1'>Before</option></select>"), ..Default::default() };
         let before = custom.clone();
         assert!(sync_authored_content(&mut custom, select, AuthoredContentEdit {
             select: Some((&options, "Another")), ..Default::default()
@@ -4139,7 +4373,6 @@ mod tests {
         assert_eq!(badge.base_css.get("position").map(String::as_str), Some("absolute"));
         assert_eq!(badge.base_css.get("left").map(String::as_str), Some("100px"));
 
-        // Switch slide badge from Freeform -> Flow
         let switch = layout_mode_switch_patch(CodeLayoutMode::Flow, rect);
         slide.css = crate::page_code::patch_managed_css(&slide.css, "badge", None, &switch);
         let switched = index_page_code(&slide, OutputType::Slide);
@@ -4214,7 +4447,6 @@ mod tests {
         assert!(cleaned.css.contains(&live.to_string()));
         assert!(!cleaned.css.contains(&dead.to_string()));
         assert!(!cleaned.js.contains(&dead.to_string()));
-        // Running again finds nothing to clean.
         assert!(clean_orphaned_code(&cleaned, &live_ids).unwrap().is_none());
     }
 
@@ -4430,7 +4662,6 @@ mod tests {
             code.css
         );
 
-        // If the button already has explicit authored text-decoration / text-align, preserve them.
         let id2 = Uuid::new_v4();
         let mut underlined = PageCode {
             html: format!(
@@ -4475,8 +4706,6 @@ mod tests {
             underlined.css
         );
 
-        // Tag-qualified rules like `button.download` must keep matching after `<button>` -> `<a>`
-        // without leaking onto an unrelated `<a class="download">` sharing the same class.
         let id3 = Uuid::new_v4();
         let other_link_id = Uuid::new_v4();
         let mut tag_qualified = PageCode {
@@ -4699,4 +4928,68 @@ mod tests {
         let redone_doc = session.project().page(page_id).unwrap().size(size_id).unwrap().document_source().unwrap();
         assert_eq!(redone_doc.css, cleaned.css);
     }
+}
+
+pub fn find_named_document_layers(code: &crate::SharedPageCode, normalized: &str) -> Vec<Uuid> {
+    let normalized = normalized.trim();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let Ok(index) = code.layer_index() else {
+        return Vec::new();
+    };
+    let doc = dom_query::Document::from(code.html.as_str());
+    let matches_id = |id: Uuid| -> bool {
+        let Some(entry) = index.get(id) else {
+            return false;
+        };
+        if entry
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case(normalized))
+        {
+            return true;
+        }
+        if entry.tag.eq_ignore_ascii_case(normalized)
+            || (normalized.eq_ignore_ascii_case("navbar")
+                && matches!(entry.tag.as_str(), "nav" | "header"))
+        {
+            return true;
+        }
+        let sel = doc.select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"));
+        if let Some(node) = sel.nodes().first() {
+            if node
+                .attr("id")
+                .is_some_and(|html_id| html_id.trim().eq_ignore_ascii_case(normalized))
+            {
+                return true;
+            }
+            if node.attr("class").is_some_and(|classes| {
+                classes.split_ascii_whitespace().any(|cls| {
+                    cls.eq_ignore_ascii_case(normalized)
+                        || cls
+                            .trim_end_matches("-section")
+                            .eq_ignore_ascii_case(normalized)
+                })
+            }) {
+                return true;
+            }
+        }
+        false
+    };
+    let root_matches: Vec<Uuid> = index
+        .roots()
+        .iter()
+        .copied()
+        .filter(|&id| matches_id(id))
+        .collect();
+    if !root_matches.is_empty() {
+        return root_matches;
+    }
+    index
+        .document_order()
+        .iter()
+        .copied()
+        .filter(|&id| matches_id(id))
+        .collect()
 }

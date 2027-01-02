@@ -1,4 +1,3 @@
-// Actual browser stack order, direct selection, runtime safety, and inactive layout scope.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
@@ -59,7 +58,7 @@ export async function verifyDeepSelection({folder,path,input,shot,key,window,pix
   const a=await visibleArtboard(colors.leaf,{tolerance:3}), b=await visibleArtboard(colors.solo,{tolerance:3});
   const passive=await visibleArtboard(colors.passive,{tolerance:3});
   const p=mid(passive);
-  if(passiveKind==='svg') p.y=passive.y+4; // painted top of ring, not its hole
+  if(passiveKind==='svg') p.y=passive.y+4;
   const phone=mid(await visibleArtboard(colors.phone,{tolerance:3}));
   const property={left:window.x+window.width-250,top:window.y+65,right:window.x+window.width-10,bottom:window.y+470};
   const checkName=async name=>{
@@ -82,9 +81,8 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   };
   const original=await readCode();
   await click(mid(b));await checkName('Solo Square');
-  await click(mid(a),['Control']);await checkName('Deep Button');
-  await input({action:'click',point:mid(a),modifiers:['Control'],count:2});
-  await checkName('Deep Button');
+  await click(mid(a),['Control']);await checkName('2 layers');
+  await click(mid(b),['Control']);await checkName('Deep Button');
   await click(p,['Alt'],3);
   const menu={left:p.x,top:p.y,right:p.x+255,bottom:p.y+125};
   let rows=[];
@@ -99,13 +97,12 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
   assert.ok(!phrase(rows,'Invisible Card'),'Invisible overlay excluded from actual stack');
   assert.ok((await pixelBounds([colors.solo],{tolerance:3}))[0],'Stack query must not fire authored style mutation observer');
   await key('Down');await key('Return');await checkName('Top Card');
-  // A second inspection must not change the ordinary browser click route
-  // or leak temporary constructed stylesheets into the author document.
   await click(p,['Alt'],3);await delay(350);await key('Escape');await delay(300);
   await click(p);await checkName('Top Card');
   assert.ok((await pixelBounds([colors.solo],{tolerance:3}))[0],'Repeated stack inspection must restore author stylesheet identity/count and passive input routing');
-  await click(phone,['Control']);await checkName('Phone Button');
-  await click(mid(a),['Control']);await checkName('Deep Button');
+  await click(phone);await checkName('Phone Button');
+  await click(mid(a),['Control']);await checkName('2 layers');
+  await click(phone,['Control']);await checkName('Deep Button');
   await click(phone,['Control','Shift']);await checkName('2 layers');
   await click(phone,['Control','Shift']);await checkName('Deep Button');
   assert.equal(await readCode(),original,'Selection and stack inspection leave both saved layouts byte-exact');

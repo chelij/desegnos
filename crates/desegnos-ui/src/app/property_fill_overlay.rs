@@ -1,27 +1,26 @@
-//! Appearance fill overlays use the canonical background-image stack.
 use super::*;
 use super::property_fields::{FieldRule, NumberFieldPrefix};
 use desegnos_core::FillOverlay;
 
 #[derive(Clone)]
-enum Edit { Add, Colour(String,Option<Uuid>), Alpha(f64), Image(String), Remove }
+enum Edit { Add, Colour(String,Option<Uuid>), Alpha(f64), Image(String), Reorder(isize), Remove }
 
 impl AppView {
-    pub(super) fn fill_overlay_available(&self,hits:&[Hit])->bool{
-        let project=self.session.project();
-        !hits.is_empty() && hits.iter().all(|h|{
-            if !h.editable || !self.is_document_hit(h)
-                || matches!(h.element.kind,ElementKind::Line|ElementKind::Path{..}|ElementKind::Image|ElementKind::Video|ElementKind::Audio|ElementKind::Embed){
+    fn fill_overlay_target_capable(&self, hits: &[Hit]) -> bool {
+        let project = self.session.project();
+        !hits.is_empty() && hits.iter().all(|h| {
+            if !self.is_document_hit(h)
+                || matches!(h.element.kind,ElementKind::Line|ElementKind::Path{..}|ElementKind::Image|ElementKind::Video|ElementKind::Audio|ElementKind::Embed) {
                 return false;
             }
-            // CSS backgrounds do not paint on top of replaced media. Check
-            // the actual tagged DOM node as well as its editor kind; an
-            // authored <img data-d-kind="box"> is still replaced content.
             project.page(h.page).ok().and_then(|p|p.size(h.size)).and_then(|s|s.document_source())
                 .and_then(|code|code.layer_index().ok()).is_some_and(|index|
                     index.get(h.element.id).is_some_and(|entry| !matches!(entry.tag.as_str(),
                         "img"|"video"|"audio"|"canvas"|"iframe"|"object"|"embed"|"svg")))
         })
+    }
+    pub(super) fn fill_overlay_available(&self,hits:&[Hit])->bool{
+        hits.iter().all(|h| h.editable) && self.fill_overlay_target_capable(hits)
     }
     fn fill_overlay_values(&self,hit:&Hit)->std::result::Result<Vec<FillOverlay>,String>{
         let project=self.session.project();
@@ -29,7 +28,7 @@ impl AppView {
         let code=size.document_source().ok_or("There is no document fill to edit.")?;
         if !code.css.contains("--desegnos-fill-overlay-") { return Ok(vec![]); }
         let geometry=self.photo_filter_geometry(hit)?;
-        desegnos_core::read_fill_overlays(code,hit.element.id,f64::from(size.width),geometry.as_ref()).map_err(|e|e.to_string())
+        desegnos_core::read_fill_overlays_for_project(project, code, hit.element.id, f64::from(size.width), geometry.as_ref()).map_err(|e|e.to_string())
     }
     fn overlay_codes(&self,targets:&[Hit],id:Uuid,edit:&Edit)->std::result::Result<BTreeMap<(Uuid,Uuid),desegnos_core::PageCode>,String>{
         let mut changed=BTreeMap::new();
@@ -40,7 +39,11 @@ impl AppView {
             let geometry=self.photo_filter_geometry(hit)?;
             let width=f64::from(size.width);
             let code=changed.entry((hit.page,hit.size)).or_insert_with(||self.code_for_layout(hit.page,hit.size));
-            let current=desegnos_core::read_fill_overlays(&desegnos_core::SharedPageCode::new(code.clone()),hit.element.id,width,geometry.as_ref()).map_err(|e|e.to_string())?;
+            let current=desegnos_core::read_fill_overlays_for_project(project, &desegnos_core::SharedPageCode::new(code.clone()),hit.element.id,width,geometry.as_ref()).map_err(|e|e.to_string())?;
+            if let Edit::Reorder(delta) = edit {
+                desegnos_core::reorder_fill_overlay(project, code, hit.element.id, width, id, *delta, geometry.as_ref()).map_err(|e|e.to_string())?;
+                continue;
+            }
             let current=current.into_iter().find(|v|v.id==id);
             let next=match edit{
                 Edit::Add=>Some(current.unwrap_or_else(||FillOverlay::new(id))),
@@ -56,7 +59,7 @@ impl AppView {
                     Some(value)
                 }
             };
-            desegnos_core::patch_fill_overlay(code,hit.element.id,width,id,next,geometry.as_ref()).map_err(|e|e.to_string())?;
+            desegnos_core::patch_fill_overlay_for_project(project, code, hit.element.id, width, id, next, geometry.as_ref()).map_err(|e|e.to_string())?;
         }
         changed.retain(|(page,size),code|self.code_for_layout(*page,*size)!=*code);
         Ok(changed)
@@ -93,9 +96,10 @@ impl AppView {
     }
     pub(super) fn fill_overlay_rows(&mut self,hits:&[Hit],window:&mut Window,cx:&mut Context<Self>)->Div{
         let mut body=div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
-        if !self.fill_overlay_available(hits){return body;}
+        if !self.fill_overlay_target_capable(hits){return body;}
         let rows=match hits.iter().map(|h|self.fill_overlay_values(h)).collect::<std::result::Result<Vec<_>,_>>(){Ok(rows)=>rows,Err(error)=>return body.child(div().text_xs().text_color(crate::theme::tokens(cx).muted).child(error))};
         let mut order=vec![];for list in &rows{for item in list{if !order.contains(&item.id){order.push(item.id);}}}
+        let overlay_count = order.len();
         let busy=self.properties_busy();let t=crate::theme::tokens(cx);
         for (i,id) in order.into_iter().enumerate(){
             let samples=rows.iter().map(|row|row.iter().find(|v|v.id==id)).collect::<Vec<_>>();
@@ -130,7 +134,55 @@ impl AppView {
             row=row.child(self.field_number(&alpha_key,NumberFieldPrefix::Label("Alpha",None),Some("%"),alpha,"Mixed",
                 {let targets=targets.clone();move|s,text,cx|if let Ok(value)=text.trim().parse::<f64>(){s.change_overlay(&targets,id,Edit::Alpha(value),cx)}},FieldRule::number(Some(0.),Some(100.)),window,cx));
             self.set_scrub_preview(&alpha_key,{let targets=targets.clone();move|s,v|s.preview_overlay(&targets,id,Edit::Alpha(v)).map(|p|(p,None))});
-            body=body.child(div().w_full().flex().items_start().gap_1().child(div().flex_1().min_w(px(0.)).child(row)).child(remove));
+            let mut controls = div().flex().items_center().gap(px(1.)).flex_none();
+            if overlay_count > 1 {
+                if i > 0 {
+                    let targets_up = targets.clone();
+                    controls = controls.child(
+                        div()
+                            .id(SharedString::from(format!("{key}-up")))
+                            .tooltip(crate::ui::tip("Move overlay up"))
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .child(icon("chevron-up", 10., t.muted))
+                            .when(!busy, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |d| d.bg(t.surface_muted))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.change_overlay(&targets_up, id, Edit::Reorder(-1), cx);
+                                    }))
+                            }),
+                    );
+                }
+                if i + 1 < overlay_count {
+                    let targets_down = targets.clone();
+                    controls = controls.child(
+                        div()
+                            .id(SharedString::from(format!("{key}-down")))
+                            .tooltip(crate::ui::tip("Move overlay down"))
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .child(icon("chevron-down", 10., t.muted))
+                            .when(!busy, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |d| d.bg(t.surface_muted))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.change_overlay(&targets_down, id, Edit::Reorder(1), cx);
+                                    }))
+                            }),
+                    );
+                }
+            }
+            controls = controls.child(remove);
+            body=body.child(div().w_full().flex().items_start().gap_1().child(div().flex_1().min_w(px(0.)).child(row)).child(controls));
         }
         body
     }

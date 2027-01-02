@@ -56,10 +56,11 @@ enum SettingsSection {
     Appearance,
     Ai,
     WebSearch,
+    Mcp,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Ai, Self::WebSearch];
+    const ALL: [Self; 5] = [Self::General, Self::Appearance, Self::Ai, Self::WebSearch, Self::Mcp];
 
     fn label(self) -> &'static str {
         match self {
@@ -67,6 +68,7 @@ impl SettingsSection {
             Self::Appearance => "Appearance",
             Self::Ai => "AI",
             Self::WebSearch => "Web Search",
+            Self::Mcp => "MCP",
         }
     }
 
@@ -76,6 +78,7 @@ impl SettingsSection {
             Self::Appearance => "appearance",
             Self::Ai => "ai",
             Self::WebSearch => "web-search",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -230,8 +233,6 @@ fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> 
         other.id != page.id && other.sizes.iter().any(|layout| {
             embeds(&layout.elements(), &page.path)
                 || layout.code().is_some_and(|code| {
-                    // If the authored HTML can't be indexed, use the safe
-                    // full preview rather than cache a possibly stale embed.
                     code.layer_index().map_or(true, |index| index.embeds_page(page))
                 })
         })
@@ -340,9 +341,21 @@ enum LayerReveal {
     Boundary(Uuid),
     Item(CanvasItem),
 }
+struct RootDragCopyRehome {
+    plan: desegnos_core::DocumentDragCopyPlan,
+    origins: Vec<(Uuid, scene_quad::SceneQuad)>,
+    origin_shifts: Vec<(Uuid, (f64, f64))>,
+    layout_origin: (f64, f64),
+}
+
 enum DocumentDragCopy {
     Pending { revision: u64 },
-    Prepared { plan: desegnos_core::DocumentDragCopyPlan, origins: Vec<(Uuid, scene_quad::SceneQuad)> },
+    Prepared {
+        plan: desegnos_core::DocumentDragCopyPlan,
+        origins: Vec<(Uuid, scene_quad::SceneQuad)>,
+        direct_shifts: Option<(Vec<(Uuid, (f64, f64))>, (f64, f64))>,
+        lazy_root_rehome: std::cell::OnceCell<Option<RootDragCopyRehome>>,
+    },
     Unsupported(String),
 }
 
@@ -544,6 +557,7 @@ pub struct AppView {
     hit_index: std::collections::HashMap<(Uuid, Uuid, Uuid), usize>,
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
+    custom_cursor_painted: Rc<Cell<bool>>,
     selection_bar_bounds: Cell<Option<(f64, f64, f64, f64)>>,
     layer_field_bounds: Cell<Option<(f64, f64, f64, f64)>>,
     transform_bar_hidden_for: Option<BTreeSet<(Uuid, Uuid, Uuid)>>,
@@ -564,10 +578,15 @@ pub struct AppView {
     layers_scroll: ScrollHandle,
     properties_scroll: ScrollHandle,
     asset_scroll: ScrollHandle,
+    font_picker_scroll: ScrollHandle,
+    project_tabs_scroll: ScrollHandle,
+    last_scrolled_project_tab: std::cell::RefCell<Option<(String, usize, i32, i32)>>,
+    narrow_dock_expanded: bool,
     layer_search: layers::LayerSearch,
     layers_reveal: Option<LayerReveal>,
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     layers_selection: Option<LayerReveal>,
+    active_layer_drag: Option<layers::LayerDrag>,
     layers_cursor: Option<Uuid>,
     layers_focus: FocusHandle,
     tool: &'static str,
@@ -603,8 +622,6 @@ pub struct AppView {
     minimap_preference: &'static str,
     minimap_geometry: RefCell<Option<MinimapGeometry>>,
     boundary: Option<(Uuid, Uuid)>,
-    // The active layout is also used to route clicks and display page
-    // properties. Only deliberate artboard selection arms layout Delete.
     selected_boundary: Option<(Uuid, Uuid)>,
     additional_boundaries: BTreeSet<(Uuid, Uuid)>,
     reference: Option<Uuid>,
@@ -687,10 +704,14 @@ pub struct AppView {
     inline_text: Option<(Uuid, Uuid, Uuid)>,
     inline_rich_expected: Option<String>,
     inline_deferred_native: Option<(String,Value,Uuid)>,
+    inline_deferred_mode: Option<(&'static str, Uuid)>,
+    deferred_mode_after_edit: Option<(&'static str, Uuid)>,
     inline_format: Option<inline_text::InlineFormat>,
     inline_format_panel: Option<inline_text::InlineFormatPanel>,
     text_draft: Option<TextDraft>,
     request_draft: Option<RequestDraft>,
+    request_draft_attachments: BTreeMap<String, Vec<requests::DraftComposerAttachment>>,
+    open_request_composer_bounds: Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>,
     inline_chat_scroll: (gpui::ScrollHandle, Option<(Uuid, usize)>),
     suspended_requests: BTreeMap<requests::RequestDraftOwner, requests::SuspendedRequest>,
     saved_request_drafts: BTreeMap<Uuid, BTreeMap<requests::ElementDraftKey, requests::ElementRequestDraft>>,
@@ -735,6 +756,7 @@ impl AppView {
             hit_index: std::collections::HashMap::new(),
             hovered_layer: None,
             canvas_bounds: Cell::default(),
+            custom_cursor_painted: Rc::new(Cell::new(false)),
             selection_bar_bounds: Cell::new(None),
             layer_field_bounds: Cell::new(None),
             transform_bar_hidden_for: None,
@@ -755,10 +777,15 @@ impl AppView {
             layers_scroll: ScrollHandle::default(),
             properties_scroll: ScrollHandle::default(),
             asset_scroll: ScrollHandle::default(),
+            font_picker_scroll: ScrollHandle::default(),
+            project_tabs_scroll: ScrollHandle::default(),
+            last_scrolled_project_tab: std::cell::RefCell::new(None),
+            narrow_dock_expanded: false,
             layer_search: layers::LayerSearch::default(),
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
             layers_selection: None,
+            active_layer_drag: None,
             layers_cursor: None,
             layers_focus: cx.focus_handle(),
             tool: "select",
@@ -876,10 +903,14 @@ impl AppView {
             inline_text: None,
             inline_rich_expected: None,
             inline_deferred_native: None,
+            inline_deferred_mode: None,
+            deferred_mode_after_edit: None,
             inline_format: None,
             inline_format_panel: None,
             text_draft: None,
             request_draft: None,
+            request_draft_attachments: BTreeMap::new(),
+            open_request_composer_bounds: Rc::default(),
             inline_chat_scroll: Default::default(),
             suspended_requests: BTreeMap::new(),
             saved_request_drafts: BTreeMap::new(),
@@ -919,7 +950,6 @@ impl AppView {
         })
         .detach();
         cx.on_app_quit(|app, _| {
-            // The save/discard dialog can quit without closing the window first.
             app.shutdown_preview_cef();
             app.cef_canvas.shutdown();
             std::future::ready(())
@@ -972,7 +1002,7 @@ impl AppView {
                         && !mods.platform
                     {
                         if let Some(p) = &app.preview_cef {
-                            p.send_key(&event.keystroke, false);
+                            p.send_key(&event.keystroke, false, window.capslock().on);
                         }
                         return true;
                     }
@@ -1053,27 +1083,24 @@ impl AppView {
                     })
                     .unwrap_or(Duration::from_millis(500));
                 if browser_backlog {
-                    // A GTK batch hit its budget. Yield before resuming the queue.
                     Timer::after(Duration::from_millis(1)).await;
                 } else {
                     wake.wait(Timer::after(delay)).await;
                 }
                 browser_backlog = crate::platform::pump_browser();
                 if entity
-                    .update_in(cx, |app, _window, cx| {
+                    .update_in(cx, |app, window, cx| {
                         let rows = app.messages.borrow_mut().drain(..).collect::<Vec<_>>();
                         for row in rows {
                             app.browser_message(row, cx);
                         }
-                        // Platform SettingsChanged may arrive while CEF is
-                        // idle or an entrance is in its delay. The existing
-                        // event/idle pump forwards only actual changes.
                         let reduced = crate::platform::reduced_motion_preference();
                         if let Some(preview) = &mut app.preview_cef {
                             preview.worker.sync_reduced_motion(reduced);
                         }
                         app.cef_canvas.sync_reduced_motion(reduced);
-                        app.poll(cx);
+                        app.poll_with_window(Some(window), cx);
+                        app.flush_deferred_mode_after_edit(window, cx);
                     })
                     .is_err()
                 {
@@ -1086,6 +1113,7 @@ impl AppView {
             "get_workspace",
             "get_recent_projects",
             "get_app_settings",
+            "get_mcp_settings",
             "get_project_location",
             "pending_crash_report",
             "list_canvas_fonts",
@@ -1094,6 +1122,19 @@ impl AppView {
         }
         app.invoke("get_ai_settings", json!({"refreshModels":false}), cx);
         app
+    }
+    pub(crate) fn open_startup_projects(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            self.invoke(
+                "open_project",
+                json!({"folder": false, "path": path.to_string_lossy()}),
+                cx,
+            );
+        }
     }
     fn execute(&mut self, command: Command, cx: &mut Context<Self>) {
         self.execute_with_release(command, None, cx);
@@ -1135,10 +1176,28 @@ impl AppView {
         );
     }
     fn preview(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.flush_properties(cx);
         if self.preview_open() {
             self.dismiss_preview(cx);
             return;
+        }
+        if self.cef_inline_editing() {
+            self.inline_deferred_mode = Some(("preview", self.session.project().id));
+            self.commit_inline_text(cx);
+            return;
+        }
+        if self.code.has_conflict_for(self.session.project().id, None) {
+            self.error = Some("Resolve the Code conflict before opening Preview.".into());
+            cx.notify();
+            return;
+        }
+        self.flush_properties(cx);
+        if self.has_pending_edit_project() {
+            self.deferred_mode_after_edit = Some(("preview", self.session.project().id));
+            return;
+        }
+        self.prepare_mode_or_tool_transition(cx);
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
         }
         self.preview_epoch += 1;
         self.preview_failed = false;
@@ -1176,6 +1235,11 @@ impl AppView {
         let Some(page) = self.preview_page else {
             return;
         };
+        if self.code.has_conflict_for(self.session.project().id, None) {
+            self.error = Some("Resolve the Code conflict before refreshing Preview.".into());
+            cx.notify();
+            return;
+        }
         self.flush_properties(cx);
         self.preview_epoch += 1;
         self.preview_wait = None;
@@ -1326,6 +1390,10 @@ impl AppView {
     fn show_preview(&mut self, preview: Project, page: Option<Uuid>) {
         if self.home {
             return;
+        }
+        if self.display_project.is_none() && self.width_preview.is_none() && self.play.is_none() {
+            let project = self.session.project();
+            self.cef_canvas.capture_property_preview_inspection(project.id, project.revision);
         }
         self.refresh_canvas(&preview);
         self.drag_preview_page = page;
@@ -1568,8 +1636,6 @@ impl AppView {
         if disabled {
             crate::ui::disabled(button)
         } else {
-            // GPUI's focused clickable element emits one keyboard click on
-            // Enter/Space release. A parallel key-down action runs twice.
             button.on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
         }
     }
@@ -1633,6 +1699,9 @@ impl AppView {
             .bg(if active { t.selected } else { rgba(0x00000000) })
             .text_color(t.text)
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .hover(move |d| d.bg(if active { t.selected } else { t.surface_muted }))
             .active(move |d| d.bg(t.surface_sunken))
             .child(icon(icon_name, 16., t.text))
@@ -1640,39 +1709,50 @@ impl AppView {
 
     fn strip_flyout(&self, id: &'static str, icon_name: &str, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
+        let group = SharedString::from(format!("flyout-{id}"));
         div()
             .id(id)
+            .group(group.clone())
+            .occlude()
             .absolute()
-            .right(px(-3.))
-            .bottom(px(-3.))
-            .w(px(17.))
-            .h(px(17.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .w(px(14.))
+            .h(px(14.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
+            .rounded(px(3.))
             .border_1()
             .border_color(t.border_soft)
             .bg(t.surface_raised)
             .text_color(t.muted)
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
-            .child(icon(icon_name, 12., t.muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(icon_name, 10., t.muted).group_hover(group, move |d| d.text_color(t.text)))
     }
 
     pub(super) fn render_tool_strip(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let shape = self.active_shape();
+        let inset = tool_strip_inset(self.show_rulers);
         let max_height = f64::from(window.viewport_size().height)
             - TOP
-            - 20.
+            - f64::from(inset - crate::theme::SPACE_4)
             - crate::theme::STATUS_BAR_HEIGHT as f64
             - 16.;
         let mut card = div()
             .id("tool-strip")
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .absolute()
-            .left(px(20. + crate::theme::SPACE_4))
-            .top(px(TOP as f32 + 20. + crate::theme::SPACE_4))
+            .left(px(inset))
+            .top(px(TOP as f32 + inset))
             .w(px(44.))
             .max_h(px(max_height as f32))
             .flex()
@@ -1696,14 +1776,17 @@ impl AppView {
             self.strip_button("tool-select", "tool-select", self.tool == "select", cx)
                 .tooltip(crate::ui::tip(actions::action_tooltip("selectTool","Select")))
                 .on_click(cx.listener(|s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     s.set_tool("select");
                     cx.notify();
                 })),
         );
-        let boundary_top = TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34.;
+        let boundary_top = crate::theme::SPACE_2 + 34.;
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button(
                         "tool-boundary",
@@ -1721,6 +1804,7 @@ impl AppView {
                         }
                     )))
                     .on_click(cx.listener(|s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool("boundary");
                         cx.notify();
                     })),
@@ -1735,13 +1819,26 @@ impl AppView {
                                 _ => "Page",
                             }
                         )))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, _| {
+                                if s.input_router.overlays.tool_menu().is_some_and(|(g, _)| g == "boundary") {
+                                    s.cache.insert("suppress-tool-flyout".into(), json!("boundary"));
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.input_router.overlays.push(
-                                input_router::OverlaySurface::ToolMenu {
-                                    group: "boundary",
-                                    top: boundary_top,
-                                },
-                            );
+                            if s.cache.remove("suppress-tool-flyout").as_ref().and_then(Value::as_str) == Some("boundary") {
+                                s.input_router.overlays.close_tool_menu();
+                            } else {
+                                s.input_router.overlays.push(
+                                    input_router::OverlaySurface::ToolMenu {
+                                        group: "boundary",
+                                        top: boundary_top,
+                                    },
+                                );
+                            }
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1750,10 +1847,13 @@ impl AppView {
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button("tool-request", "tool-request", self.tool == "request", cx)
                         .tooltip(crate::ui::tip(actions::action_tooltip("requestTool","Request")))
                         .on_click(cx.listener(|s, _, _, cx| {
+                            s.prepare_mode_or_tool_transition(cx);
                             s.set_tool("request");
                             cx.notify();
                         })),
@@ -1770,13 +1870,26 @@ impl AppView {
                                 _ => "Pick",
                             }
                         )))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, _| {
+                                if s.input_router.overlays.tool_menu().is_some_and(|(g, _)| g == "request") {
+                                    s.cache.insert("suppress-tool-flyout".into(), json!("request"));
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.input_router.overlays.push(
-                                input_router::OverlaySurface::ToolMenu {
-                                    group: "request",
-                                    top: request_top,
-                                },
-                            );
+                            if s.cache.remove("suppress-tool-flyout").as_ref().and_then(Value::as_str) == Some("request") {
+                                s.input_router.overlays.close_tool_menu();
+                            } else {
+                                s.input_router.overlays.push(
+                                    input_router::OverlaySurface::ToolMenu {
+                                        group: "request",
+                                        top: request_top,
+                                    },
+                                );
+                            }
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1785,6 +1898,7 @@ impl AppView {
             self.strip_button("tool-text", "tool-text", self.tool == "text", cx)
                 .tooltip(crate::ui::tip(actions::action_tooltip("textTool","Text")))
                 .on_click(cx.listener(|s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     s.set_tool("text");
                     cx.notify();
                 })),
@@ -1793,6 +1907,8 @@ impl AppView {
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button(
                         "tool-shape",
@@ -1812,6 +1928,7 @@ impl AppView {
                         })
                     )))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool(shape);
                         s.cache
                             .insert("remembered-shape".into(), json!(shape));
@@ -1828,13 +1945,26 @@ impl AppView {
                                 _ => "Rectangle",
                             }
                         )))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, _| {
+                                if s.input_router.overlays.tool_menu().is_some_and(|(g, _)| g == "shape") {
+                                    s.cache.insert("suppress-tool-flyout".into(), json!("shape"));
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.input_router.overlays.push(
-                                input_router::OverlaySurface::ToolMenu {
-                                    group: "shape",
-                                    top: shape_top,
-                                },
-                            );
+                            if s.cache.remove("suppress-tool-flyout").as_ref().and_then(Value::as_str) == Some("shape") {
+                                s.input_router.overlays.close_tool_menu();
+                            } else {
+                                s.input_router.overlays.push(
+                                    input_router::OverlaySurface::ToolMenu {
+                                        group: "shape",
+                                        top: shape_top,
+                                    },
+                                );
+                            }
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1884,21 +2014,13 @@ impl AppView {
                 self.strip_button(id, name, self.tool == tool, cx)
                     .tooltip(crate::ui::tip(actions::action_tooltip(action,title)))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool(tool);
                         cx.notify();
                     })),
             );
         }
         card
-    }
-
-    fn menu_scrim(id: &'static str) -> Stateful<Div> {
-        div()
-            .id(id)
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
     }
 
     pub(super) fn render_tool_menu(&self, window: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
@@ -1927,15 +2049,17 @@ impl AppView {
             + crate::theme::SPACE_2 * 2.
             + 2.;
         let top = tool_flyout_top(
-            base_top,
+            TOP as f32 + tool_strip_inset(self.show_rulers) + base_top,
             f32::from(self.tool_strip_scroll.offset().y),
             menu_height,
             f32::from(window.viewport_size().height),
         );
         let mut popup = div()
             .id("tool-menu")
+            .occlude()
+            .cursor(CursorStyle::Arrow)
             .absolute()
-            .left(px(78.))
+            .left(px(tool_flyout_left(self.show_rulers)))
             .top(px(top))
             .w(px(190.))
             .flex()
@@ -1973,9 +2097,14 @@ impl AppView {
                 .gap(px(crate::theme::SPACE_3))
                 .px(px(crate::theme::SPACE_2))
                 .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(rgba(0x00000000))
                 .text_size(px(crate::theme::TEXT_SM))
                 .text_color(t.text)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .hover(move |d| d.bg(t.surface_muted))
                 .child(
                     div()
@@ -1992,6 +2121,7 @@ impl AppView {
                 .child(icon(icon_name, 14., t.text))
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label))
                 .on_click(cx.listener(move |s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     match kind {
                         "boundary" => {
                             s.boundary_kind = match value {
@@ -2025,15 +2155,39 @@ impl AppView {
                 }));
             popup = popup.child(row);
         }
+        let (c_left, c_top, c_right, c_bottom) = self.canvas_bounds.get();
+        let canvas_shield = div()
+            .id("tool-menu-scrim")
+            .absolute()
+            .left(px(c_left as f32))
+            .top(px(c_top as f32))
+            .w(px((c_right - c_left).max(0.) as f32))
+            .h(px((c_bottom - c_top).max(0.) as f32))
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.input_router.overlays.close_tool_menu();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        let popup = popup.on_mouse_down_out(cx.listener(|s, _, _, cx| {
+            if s.input_router.overlays.tool_menu().is_some() {
+                s.input_router.overlays.close_tool_menu();
+                cx.notify();
+            }
+        }));
         Some(
-            Self::menu_scrim("tool-menu-scrim")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, cx| {
-                        s.input_router.overlays.close_tool_menu();
-                        cx.notify();
-                    }),
-                )
+            div()
+                .id("tool-menu-layer")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .child(canvas_shield)
                 .child(popup),
         )
     }
@@ -2045,7 +2199,7 @@ impl AppView {
             || self.input_router.overlays.tool_menu().is_some()
             || self.hold_pan
             || self.hold_zoom
-            || self.input_router.canvas_drag().is_some()
+            || self.input_router.has_active_gesture()
         {
             return false;
         }
@@ -2054,6 +2208,22 @@ impl AppView {
                 self.tool,
                 "rectangle" | "ellipse" | "line" | "boundary" | "request" | "pointer" | "note" | "insert"
             )
+    }
+
+    fn active_custom_canvas_cursor(&self) -> Option<CustomCanvasCursor> {
+        if self.artwork_drag_pointer().is_some()
+            || self.input_router.has_active_gesture()
+            || self.canvas_cursor() != CursorStyle::None
+        {
+            return None;
+        }
+        if let Some(icon) = self.cursor_tool_icon() {
+            return Some(CustomCanvasCursor::ToolIcon(icon));
+        }
+        if let Some(artwork_transform::Pointer::Rotate(angle)) = self.artwork_hover {
+            return Some(CustomCanvasCursor::Rotate(angle));
+        }
+        None
     }
 
     fn canvas_cursor(&self) -> CursorStyle {
@@ -2080,7 +2250,7 @@ impl AppView {
         }
     }
 
-    fn scroll_canvas(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_canvas(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(px(20.));
         if !f32::from(d.x).is_finite() || !f32::from(d.y).is_finite() {
             return;
@@ -2096,6 +2266,7 @@ impl AppView {
                 self.camera[1] + f64::from(d.y),
             );
         }
+        self.refresh_active_drag_after_camera_change(window, cx);
         cx.notify();
     }
 }
@@ -2105,14 +2276,18 @@ impl AppView {
             return;
         }
         self.camera[..2].copy_from_slice(&[x, y]);
-        self.detail_motion = (self.camera[2] > 1.)
-            .then(|| DetailMotion::Pan(Instant::now() + DetailMotion::QUIET));
+        self.detail_motion = Some(DetailMotion::Pan(Instant::now() + DetailMotion::QUIET));
     }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_deferred_mode_after_edit(window, cx);
         self.fields.composer_rings.clear();
+        self.open_request_composer_bounds.borrow_mut().clear();
+        if self.request_draft.is_none() {
+            self.request_draft_attachments.remove("request-draft");
+        }
         if let Some(bounds) = self.history_reveal.take() {
             let (left, top, width, height) = self.surface_box(window);
             let [pan_x, pan_y, zoom] = self.camera;
@@ -2122,7 +2297,6 @@ impl Render for AppView {
                 self.needs_fit = false;
             }
         }
-        // Keep the thumb at the release position until the edit reply updates Properties.
         if self.fields.slider_released.is_some() && !self.properties_busy() {
             self.fields.slider_released = None;
         }
@@ -2205,8 +2379,6 @@ impl Render for AppView {
                 self.minimap_geometry.borrow_mut().take();
                 self.detail_motion = None;
                 window.request_atlas_upload_trim();
-                // Let the renderer retire the previous scene's image textures
-                // even when Home has no further input or animation.
                 window.on_next_frame(|window, _| {
                     window.refresh();
                     window.on_next_frame(|window, _| window.refresh());
@@ -2237,9 +2409,8 @@ impl Render for AppView {
             .on_key_down(cx.listener(Self::key))
             .capture_key_up(cx.listener(Self::release_camera_hold))
             .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_mouse_move(cx.listener(|s,e,w,cx|{
-                // During Play only the hit-tested canvas child may send
-                // browser motion; motion over native chrome just leaves it.
                 if s.play.is_some(){s.cef_cancel_play_pointer();}else{s.movement(e,w,cx);}
             }))
             .on_mouse_up(
@@ -2270,14 +2441,17 @@ impl Render for AppView {
             .set((LEFT, TOP, LEFT + canvas_width, TOP + canvas_height));
         self.selection_bar_bounds.set(None);
         self.layer_field_bounds.set(None);
+        self.custom_cursor_painted.set(false);
+        let canvas_cursor = self.canvas_cursor();
+        let canvas_surface_hitbox: Rc<RefCell<Option<Hitbox>>> = Rc::new(RefCell::new(None));
+        let surface_hitbox_slot = canvas_surface_hitbox.clone();
         let canvas = div()
             .absolute()
             .left(px(LEFT as f32))
             .top(px(TOP as f32))
             .w(px(canvas_width as f32))
             .h(px(canvas_height as f32))
-            .overflow_hidden()
-            .cursor(self.canvas_cursor());
+            .overflow_hidden();
         let mut canvas = canvas
             .id("canvas-interaction")
             .on_mouse_move(cx.listener(|s,e,w,cx|{
@@ -2295,7 +2469,22 @@ impl Render for AppView {
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::up_out))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up_out))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up_out))
-            .on_scroll_wheel(cx.listener(Self::scroll_canvas));
+            .on_scroll_wheel(cx.listener(Self::scroll_canvas))
+            .child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                        *surface_hitbox_slot.borrow_mut() = Some(hitbox.clone());
+                        hitbox
+                    },
+                    move |_, hitbox, window, _| {
+                        window.set_cursor_style(canvas_cursor, &hitbox);
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            );
         let web_artwork = self.sync_cef_canvas(window, cx);
         self.sync_cef_code_highlights(web_artwork, window);
         self.sync_cef_inspected_styles(web_artwork);
@@ -2313,6 +2502,7 @@ impl Render for AppView {
                 false,
                 cx,
             )
+            .occlude()
             .w(px(FIRST_PAGE_ACTION_WIDTH))
             .track_focus(&self.first_page_focus)
             .when(focused, move |d| d.border_2().border_color(t.focus))
@@ -2553,7 +2743,7 @@ impl Render for AppView {
             && !outlines.iter().any(|selection| selection.element.id == h.element.id)
         {
             let quad = self.scene_quad_for(h);
-            let [tl, tr, br, bl] = quad.corners;
+            let [tl, tr, _br, bl] = quad.corners;
             let axis_aligned = (tr.1 - tl.1).abs() < 1e-3 && (bl.0 - tl.0).abs() < 1e-3;
             if axis_aligned {
                 canvas = canvas.child(layer_outline(quad.aabb()).border_color(t.canvas_hover));
@@ -2744,7 +2934,7 @@ impl Render for AppView {
             canvas = canvas.children(self.render_request_outline(cx));
             if self.tool == "transform" {
                 canvas = canvas.child(self.render_artwork_handles(cx));
-                canvas = canvas.child(self.render_selection_bar(window, cx));
+                canvas = canvas.child(self.render_artwork_mode_bar(window, cx));
             } else {
                 canvas = canvas.child(self.render_selection_chrome(window, cx));
             }
@@ -2757,9 +2947,6 @@ impl Render for AppView {
                 let centers_close = ((guide.spans[0].0 + guide.spans[0].1
                     - guide.spans[1].0 - guide.spans[1].1) * 0.5 * z).abs()
                     < if horizontal { 56. } else { 20. };
-                // Put the bracket and its label outside all three shapes
-                // whenever the viewport allows. The true measured spans are
-                // unchanged; no resize handle or border can cross the label.
                 let cross_limit = if horizontal { height as f32 } else { width as f32 };
                 let axis_limit = if horizontal { width as f32 } else { height as f32 };
                 let label_depth = if horizontal { 21. } else { 58. };
@@ -2773,8 +2960,6 @@ impl Render for AppView {
                 } else if after {
                     edge_end + 10.
                 } else {
-                    // Zoomed/clipped rows may leave no outside margin. Render
-                    // above selection chrome so text remains readable.
                     ((cross_origin + guide.cross * z) as f32)
                         .clamp(0., cross_limit.max(0.))
                 };
@@ -2823,69 +3008,79 @@ impl Render for AppView {
             if let Some(overlay) = self.render_vector_edit_overlay(cx) {
                 canvas = canvas.child(overlay);
             }
-            // A Request composer is interactive chrome, not artwork.
-            // Its input and actions must stay above selection handles.
             canvas = canvas.children(self.render_inline_variation_frames(window, cx));
             canvas = canvas.children(self.request_draft_editors(window, cx));
             if let Some(bar) = self.render_inline_edit_bar(window, cx) {
                 canvas = canvas.child(bar);
             }
         }
-        if self.input_router.artwork_drag().is_none()
-            && self.canvas_cursor() == CursorStyle::None
-            && !self.pointer_over_floating_toolbar(window.mouse_position())
-            && let Some(artwork_transform::Pointer::Rotate(angle)) = self.artwork_hover
-        {
-            let local = window.mouse_position() - point(px(LEFT as f32), px(TOP as f32));
-            canvas = canvas.child(artwork_transform::rotation_pointer(local, angle));
-        }
-        if let Some(tool_icon) = self.cursor_tool_icon() {
+        if let Some(custom_cursor) = self.active_custom_canvas_cursor() {
             let pos = window.mouse_position();
             let (left, top, right, bottom) = self.canvas_bounds.get();
             let mx = f64::from(pos.x);
             let my = f64::from(pos.y);
             if (left..right).contains(&mx) && (top..bottom).contains(&my) {
-                let lx = (mx - LEFT) as f32;
-                let ly = (my - TOP) as f32;
-                let hotspot = gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let cx = bounds.origin.x + px(9.);
-                        let cy = bounds.origin.y + px(9.);
-                        for (w, color) in [(3.0, rgb(0xffffff)), (1.2, rgb(0x111111))] {
-                            let mut h = PathBuilder::stroke(px(w));
-                            h.move_to(point(cx - px(7.), cy));
-                            h.line_to(point(cx + px(7.), cy));
-                            if let Ok(path) = h.build() {
-                                window.paint_path(path, color);
-                            }
-                            let mut v = PathBuilder::stroke(px(w));
-                            v.move_to(point(cx, cy - px(7.)));
-                            v.line_to(point(cx, cy + px(7.)));
-                            if let Ok(path) = v.build() {
-                                window.paint_path(path, color);
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .left(px(lx - 9.))
-                .top(px(ly - 9.))
-                .w(px(18.))
-                .h(px(18.));
-                canvas = canvas.child(hotspot).child(
-                    div()
+                let overlay_el: AnyElement = match custom_cursor {
+                    CustomCanvasCursor::Rotate(angle) => {
+                        let local = pos - point(px(LEFT as f32), px(TOP as f32));
+                        artwork_transform::rotation_pointer(local, angle).into_any_element()
+                    }
+                    CustomCanvasCursor::ToolIcon(tool_icon) => {
+                        let lx = (mx - LEFT) as f32;
+                        let ly = (my - TOP) as f32;
+                        let hotspot = gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let cx = bounds.origin.x + px(9.);
+                                let cy = bounds.origin.y + px(9.);
+                                for (w, color) in [(3.0, rgb(0xffffff)), (1.2, rgb(0x111111))] {
+                                    let mut h = PathBuilder::stroke(px(w));
+                                    h.move_to(point(cx - px(7.), cy));
+                                    h.line_to(point(cx + px(7.), cy));
+                                    if let Ok(path) = h.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                    let mut v = PathBuilder::stroke(px(w));
+                                    v.move_to(point(cx, cy - px(7.)));
+                                    v.line_to(point(cx, cy + px(7.)));
+                                    if let Ok(path) = v.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                }
+                            },
+                        )
                         .absolute()
-                        .left(px(lx + 5.))
-                        .top(px(ly + 5.))
-                        .child(icon(tool_icon, 13., rgb(0xffffff))),
-                ).child(
-                    div()
-                        .absolute()
-                        .left(px(lx + 4.))
-                        .top(px(ly + 4.))
-                        .child(icon(tool_icon, 13., rgb(0x111111))),
-                );
+                        .left(px(lx - 9.))
+                        .top(px(ly - 9.))
+                        .w(px(18.))
+                        .h(px(18.));
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .child(hotspot)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(lx + 5.))
+                                    .top(px(ly + 5.))
+                                    .child(icon(tool_icon, 13., rgb(0xffffff))),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(lx + 4.))
+                                    .top(px(ly + 4.))
+                                    .child(icon(tool_icon, 13., rgb(0x111111))),
+                            )
+                            .into_any_element()
+                    }
+                };
+                canvas = canvas.child(HoveredHitboxOverlay::new(
+                    canvas_surface_hitbox.clone(),
+                    self.custom_cursor_painted.clone(),
+                    overlay_el,
+                ));
             }
         }
         if (self.show_rulers || self.show_guides) && !self.presenting() {
@@ -2986,7 +3181,7 @@ impl Render for AppView {
                 .flex_1().min_w(px(0.)).truncate()
                 .text_size(px(crate::theme::TEXT_XS))
                 .font_weight(crate::theme::WEIGHT_MEDIUM)
-                .child(if self.preview_stale() { "Preview · Out of date" } else { "Preview" });
+                .child(if self.preview_stale() { "Preview (out of date)" } else { "Preview" });
             let mut bar = div()
                 .h(px(36.)).flex_none()
                 .flex().items_center().gap(px(crate::theme::SPACE_2))
@@ -3001,8 +3196,7 @@ impl Render for AppView {
                     cx,
                 ).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
             }
-            bar = bar.child(crate::ui::close_button("close-preview", cx)
-                .tooltip(crate::ui::tip("Close preview (Esc)"))
+            bar = bar.child(crate::ui::close_button_with_tip("close-preview", "Close preview (Esc)", cx)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|s, _, _, cx| s.dismiss_preview(cx))));
             let controls = detached && !loading && !failed;
@@ -3033,15 +3227,31 @@ impl Render for AppView {
         if !self.panels_hidden {
             root = root.child(self.render_dock(window, cx));
         } else {
+            let inset = tool_strip_inset(self.show_rulers);
             root = root.child(
                 div()
+                    .id("restore-panels-float")
                     .absolute()
-                    .left(px(10.))
-                    .top(px((TOP + 10.) as f32))
+                    .left(px(inset))
+                    .top(px(TOP as f32 + inset))
+                    .occlude()
+                    .cursor(CursorStyle::Arrow)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         crate::ui::button("restore-panels", "Show panels", cx)
                             .shadow(crate::theme::tokens(cx).shadow_2())
-                            .tooltip(crate::ui::tip("Show panels")),
+                            .tooltip(crate::ui::tip(actions::action_tooltip(
+                                "hidePanels",
+                                "Show panels",
+                            )))
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.panels_hidden = false;
+                                window.focus(&s.focus);
+                                cx.notify();
+                            })),
                     ),
             );
         }
@@ -3064,6 +3274,7 @@ impl Render for AppView {
                 move |_, _, window, _| window.set_window_cursor_style(pointer.native()),
             ).absolute().size_0());
             if let artwork_transform::Pointer::Rotate(angle) = pointer {
+                self.custom_cursor_painted.set(true);
                 root.child(artwork_transform::rotation_pointer(window.mouse_position(), angle))
             } else {
                 root
@@ -3082,6 +3293,91 @@ impl Render for AppView {
             }).absolute().size_0()
         }));
         root.into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CustomCanvasCursor {
+    ToolIcon(&'static str),
+    Rotate(f64),
+}
+
+struct HoveredHitboxOverlay {
+    hitbox: Rc<RefCell<Option<Hitbox>>>,
+    painted: Rc<Cell<bool>>,
+    child: AnyElement,
+}
+
+impl HoveredHitboxOverlay {
+    fn new(
+        hitbox: Rc<RefCell<Option<Hitbox>>>,
+        painted: Rc<Cell<bool>>,
+        child: AnyElement,
+    ) -> Self {
+        Self {
+            hitbox,
+            painted,
+            child,
+        }
+    }
+}
+
+impl IntoElement for HoveredHitboxOverlay {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for HoveredHitboxOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.hitbox.borrow().as_ref().is_some_and(|h| h.is_hovered(window)) {
+            self.painted.set(true);
+            self.child.paint(window, cx);
+        }
     }
 }
 
@@ -3133,6 +3429,7 @@ mod scene_quad;
 mod snap_solver;
 mod grid;
 mod identity_review;
+mod mcp_bridge;
 mod imports;
 mod inline_text;
 mod insert;
@@ -3163,6 +3460,8 @@ mod property_pivot;
 mod property_photo;
 mod property_fill_overlay;
 mod property_mask;
+#[cfg(test)]
+mod headless_harness;
 mod property_stroke;
 mod request_geometry;
 mod request_markers;
@@ -3179,6 +3478,14 @@ mod transform;
 mod artwork_transform;
 mod usage;
 mod view;
+
+fn tool_strip_inset(show_rulers: bool) -> f32 {
+    crate::theme::SPACE_4 + if show_rulers { 20. } else { 0. }
+}
+
+fn tool_flyout_left(show_rulers: bool) -> f32 {
+    tool_strip_inset(show_rulers) + 44. + crate::theme::SPACE_3
+}
 
 fn tool_flyout_top(
     base_top: f32,
@@ -3760,25 +4067,21 @@ mod preview_tests {
         let menu_height = 97.;
         let min_top = super::TOP as f32 + 8.;
 
-        // Unscrolled in a tall viewport stays anchored at base_top.
         assert_eq!(
             super::tool_flyout_top(base_top, 0., menu_height, 900.),
             base_top
         );
 
-        // Scrolling the tool strip down (negative GPUI offset.y) shifts the flyout up.
         assert_eq!(
             super::tool_flyout_top(base_top, -64., menu_height, 900.),
             base_top - 64.
         );
 
-        // Scrolling far enough clamps at TOP + 8.
         assert_eq!(
             super::tool_flyout_top(base_top, -500., menu_height, 900.),
             min_top
         );
 
-        // In a short viewport, clamps cleanly above the status bar.
         let short_viewport = 260.;
         let expected_max =
             (short_viewport - menu_height - crate::theme::STATUS_BAR_HEIGHT - 8.).max(min_top);

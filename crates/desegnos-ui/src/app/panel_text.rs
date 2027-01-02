@@ -84,7 +84,6 @@ pub(super) fn selectable_text(
                 selection.dragging = true;
                 cx.notify();
             });
-            // Selection owns the gesture, not the floating window or canvas.
             cx.stop_propagation();
         })
         .on_key_down({

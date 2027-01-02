@@ -1,5 +1,3 @@
-//! Code-only diagnostics and token insertion. No command/Project edits are
-//! issued here; the sole write is a normal, fenced local InputState edit.
 use super::*;
 use desegnos_core::{DraftDiagnostic,VarCompletion};
 use std::ops::Range;
@@ -22,8 +20,6 @@ impl Assistance{
         self.analysis_ready=false;
         self.analysis_task.take();
         self.diagnostics.clear();
-        // Retain last parsed authored root list until the new draft parse
-        // completes, but never display stale results after a text change.
         self.roots.clear();
         self.completion=None;
         self.selected=0;
@@ -60,7 +56,6 @@ fn token_candidates(styles:&desegnos_core::ProjectStyles,roots:&BTreeMap<String,
         let var=format!("--token-{}",desegnos_core::token_slug(&entry.name));
         insert(entry.name.clone(),var.clone(),var,entry.value.clone(),None);
     }
-    // Text Styles expose their real generated individual CSS properties.
     for style in &styles.text{
         for (property,label,value) in [
             ("font-family","Font family",style.font_family.clone()),
@@ -70,21 +65,17 @@ fn token_candidates(styles:&desegnos_core::ProjectStyles,roots:&BTreeMap<String,
             ("letter-spacing","Letter spacing",format!("{}px",style.letter_spacing)),
             ("font-style","Font style",if style.italic{"italic"}else{"normal"}.into()),
         ]{
-            let name=format!("{} · {label}",style.name);
+            let name=format!("{} ({label})",style.name);
             let variable=format!("--text-{}-{property}",style.id);
             insert(name,variable.clone(),variable,value,None);
         }
     }
     for (variable,value) in roots{
         if let Some(existing)=values.get_mut(variable){
-            // Keep the project token's stable name and identity while exposing
-            // the authored declaration rather than promising a false value.
             existing.value=format!("CSS: {value}");
             existing.swatches=None;
         }else if let Some(c)=values.values().find(|c|c.alias==*variable).cloned(){
-            // A locally declared alias may win over the generated alias;
-            // insert its actual authored name as a distinct binding.
-            values.insert(variable.clone(),Candidate{name:format!("{} · CSS alias",c.name),variable:variable.clone(),alias:variable.clone(),
+            values.insert(variable.clone(),Candidate{name:format!("{} (CSS alias)",c.name),variable:variable.clone(),alias:variable.clone(),
                 value:value.clone(),swatches:None});
         }else{
             values.insert(variable.clone(),Candidate{name:variable.trim_start_matches("--").to_owned(),variable:variable.clone(),
@@ -99,8 +90,6 @@ fn token_candidates(styles:&desegnos_core::ProjectStyles,roots:&BTreeMap<String,
             .then_some((if name.starts_with(&lower){0}else if variable.trim_start_matches("--").starts_with(&lower)||alias.trim_start_matches("--").starts_with(&lower){1}else{2},c))
     }).collect::<Vec<_>>();
     result.sort_by(|(a,x),(b,y)|a.cmp(b).then_with(||x.name.to_lowercase().cmp(&y.name.to_lowercase())).then_with(||x.variable.cmp(&y.variable)));
-    // A bounded viewport (five visible rows), not a truncated index. Keyboard
-    // navigation can traverse any matching name without creating many GPUI rows.
     result.into_iter().map(|(_,c)|c).collect()
 }
 
@@ -110,8 +99,6 @@ impl AppView{
         let Some((project,page,size))=self.code.layout else{return true};
         if project!=self.session.project().id||self.code.removed_owners.contains(&(project,page,size)){return true}
         if self.request_locks_page(page){return true}
-        // A whole source draft can change any layer on this layout, including
-        // hidden/unrendered hooks, so inspect the actual request lock scope.
         self.cache.get("inline-edit").is_some_and(|run|{
             run["status"]=="working"&&run["projectId"]==json!(project)&&
                 if let Some(targets)=run["lockedElementTargets"].as_array(){
@@ -183,7 +170,7 @@ impl AppView{
     fn code_popup_allowed(&self,window:&Window)->bool{
         self.code_editing(window)&&window.is_window_active()&&!self.code_layout_read_only()
             &&self.modal.is_none()&&!self.choosing_file()&&!self.preview_open()
-            &&self.input_router.overlays.is_empty()&&!self.code.cleanup_menu
+            &&self.input_router.overlays.is_empty()
     }
     fn actual_code_completion_caret(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
         let Some(editor)=self.code.editors.get_mut(&Tab::Css)else{return false};
@@ -238,8 +225,6 @@ impl AppView{
         let Some(range)=editor.range.clone().filter(|r|r.start==r.end)else{return};
         let input=editor.input.clone();
         let text=input.read(cx).text();
-        // The async token search is fenced, but recheck exact caret/span
-        // before the write as keyboard/mouse actions can queue a late click.
         if !span.replace.contains(&range.start)&&range.start!=span.replace.end{return}
         let replace=text.offset_to_offset_utf16(span.replace.start)..text.offset_to_offset_utf16(span.replace.end);
         let replacement=if span.append_close{format!("{variable})")}else{variable.to_owned()};

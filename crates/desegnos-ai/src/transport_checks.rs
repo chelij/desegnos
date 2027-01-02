@@ -61,7 +61,6 @@ async fn fixture(replies: Vec<Reply>) -> (String, JoinHandle<Vec<TurnFixture>>) 
                 "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n\r\n",
                 body.len(),
             ).as_bytes()).await.unwrap();
-            // Exercise SSE over fragmented reads, rather than only assembler calls.
             let split = body.len() / 2;
             socket.write_all(&body.as_bytes()[..split]).await.unwrap();
             tokio::task::yield_now().await;

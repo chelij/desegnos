@@ -1,7 +1,6 @@
 
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap");
 
-/* Archivo is self-hosted (variable weight 100–900, width 62–125%). SIL OFL, see fonts/archivo/OFL.txt */
 @font-face {
   font-family: "Archivo";
   src: url("fonts/archivo/Archivo-wdth-wght.woff2") format("woff2"),

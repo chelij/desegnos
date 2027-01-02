@@ -1,6 +1,6 @@
 use desegnos_core::{
     Appearance, BoundaryKind, CanvasTemplate, Command, ElementKind, ElementMove, OutputType, Page,
-    PageSize, Project, Rect, empty_element,
+    Project, Rect, empty_element,
 };
 use uuid::Uuid;
 
@@ -154,7 +154,6 @@ fn project_clone_and_incremental_layout_rect_edits_preserve_structural_sharing()
     let size_id = project.page(home).unwrap().base_size_id();
     project.pages[0].sizes[0].legacy_elements_mut().push(box_el);
 
-    // 1. Project::clone() is O(1) for pages, sizes, and elements.
     let cloned = project.clone();
     assert!(project.pages.ptr_eq(&cloned.pages));
     assert!(project.page(other_id).unwrap().sizes.ptr_eq(&cloned.page(other_id).unwrap().sizes));
@@ -164,8 +163,6 @@ fn project_clone_and_incremental_layout_rect_edits_preserve_structural_sharing()
             .ptr_eq(&cloned.page(home).unwrap().sizes[0].elements())
     );
 
-    // 2. Editing a rect on `home` via Session::execute (incremental validate_layout_rects)
-    // keeps `other`'s SharedSizes pointer-identical and supports undo/redo.
     let other_sizes_before = project.page(other_id).unwrap().sizes.clone();
     let mut session = Session::new(project).unwrap();
     let moved_rect = rect(40.0, 50.0, 120.0, 60.0);
@@ -209,7 +206,6 @@ fn project_clone_and_incremental_layout_rect_edits_preserve_structural_sharing()
         moved_rect
     );
 
-    // 3. Incremental layout validation still rejects invalid rects.
     let mut bad = session.project().clone();
     bad.pages[0].sizes[0].legacy_elements_mut()[0].rect.width = f64::NAN;
     assert!(bad.validate_layout_rects(home, size_id, &[0]).is_err());

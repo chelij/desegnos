@@ -7,22 +7,6 @@ use desegnos_core::{
 use gpui_component::input::{Input, InputEvent};
 use std::{collections::HashMap, ops::Range};
 
-pub(super) fn layer_deletion(
-    elements: Vec<(Uuid, Uuid)>,
-    reference_ids: Vec<Uuid>,
-    request_ids: Vec<Uuid>,
-) -> Command {
-    Command::DeleteItems {
-        elements,
-        reference_ids,
-        pointer_ids: vec![],
-        request_ids,
-        page_ids: vec![],
-        size_ids: vec![],
-        linked_ids: vec![],
-    }
-}
-
 fn layer_row_content(id: SharedString) -> Stateful<Div> {
     div()
         .id(id)
@@ -103,8 +87,6 @@ impl gpui::Element for LayerRowsViewport {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        // Reserve the existing row heights and gaps in the outer Layers scroller.
-        // An inner scroll view would split scrolling and keyboard reveal across two lists.
         let height = (self.count as f32 * LAYER_ROW_PITCH - LAYER_ROW_GAP).max(0.);
         let layout = div()
             .w_full()
@@ -180,11 +162,12 @@ fn layer_range_selection(
     let (start, end) = if a <= b { (a, b) } else { (b, a) };
     Some(ordered_ids[start..=end].to_vec())
 }
-const LAYER_MENU_ACTIONS: [&str; 11] = [
+const LAYER_MENU_ACTIONS: [&str; 12] = [
     "cut",
     "copy",
     "paste",
     "duplicate",
+    "delete",
     "group",
     "ungroup",
     "wrapInStack",
@@ -200,7 +183,7 @@ type SectionAdd = Option<(
 )>;
 
 #[derive(Clone)]
-struct LayerDrag {
+pub(super) struct LayerDrag {
     project: Uuid,
     targets: Vec<(Uuid, Uuid, Uuid)>,
 }
@@ -935,39 +918,7 @@ pub(super) fn boundary_command(
 }
 
 pub(super) fn suggested_page_path(name: &str, paths: &[String]) -> String {
-    const RESERVED: [&str; 20] = [
-        "assets", "src", "node_modules", "con", "prn", "aux", "nul", "com1", "com2", "com3",
-        "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
-    ];
-    let mut slug = String::new();
-    let mut dash = false;
-    for character in name.trim().to_lowercase().chars() {
-        if character.is_alphanumeric() {
-            slug.push(character);
-            dash = false;
-        } else if !slug.is_empty() && !dash {
-            slug.push('-');
-            dash = true;
-        }
-    }
-    let mut slug = slug.trim_end_matches('-').to_owned();
-    if slug.is_empty() {
-        slug = "page".into();
-    }
-    if RESERVED.contains(&slug.as_str()) {
-        slug.push_str("-page");
-    }
-    let base = format!("/{slug}");
-    let mut path = base.clone();
-    let mut suffix = 2;
-    while paths
-        .iter()
-        .any(|existing| existing.to_lowercase() == path.to_lowercase())
-    {
-        path = format!("{base}-{suffix}");
-        suffix += 1;
-    }
-    path
+    desegnos_core::suggested_page_path(name, paths)
 }
 
 fn reference_label(item: &desegnos_core::ReferenceItem) -> String {
@@ -1184,10 +1135,11 @@ impl AppView {
         &mut self,
         key: &'static str,
         title: &'static str,
+        query: &str,
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.section_open(key);
+        let open = !query.is_empty() || self.section_open(key);
         let mut section = div()
             .flex()
             .flex_col()
@@ -1248,12 +1200,12 @@ impl AppView {
             row = row.relative().child(overlay);
         }
         let mut content = layer_row_content(SharedString::from(format!("{kind}-row-{id}")))
+            .cursor_pointer()
             .when(picked, |d| d.bg(t.selected).border_color(t.accent))
             .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
             .child(icon(icon_name, 12., colour));
-        if let Some(tooltip) = tooltip {
-            content = content.tooltip(crate::ui::tip(tooltip));
-        }
+        let tip_text = tooltip.unwrap_or_else(|| SharedString::from(label.clone()));
+        content = content.tooltip(crate::ui::tip(tip_text));
         content = content
             .child(div().truncate().child(label))
             .on_click(cx.listener(move |s, _, window, cx| {
@@ -1308,16 +1260,10 @@ impl AppView {
             return;
         }
         let key = normalized(event.keystroke.key.as_str());
-        if matches!(key.as_str(), "down" | "up" | "left" | "right")
-            && (self.selected.is_some() || !self.additional.is_empty())
-        {
-            // Let the editor's nudge shortcuts handle the selected layers.
-            return;
-        }
         if !matches!(key.as_str(), "down" | "up" | "home" | "end" | "left" | "right") {
             return;
         }
-        let Some((page_id, size_id)) = self.boundary else {
+        let Some((page_id, size_id)) = self.boundary.or_else(|| self.selected.map(|(p, _, s)| (p, s))) else {
             return;
         };
         let query = self.fields.value("layers-search", cx).trim().to_lowercase();
@@ -1342,7 +1288,8 @@ impl AppView {
         let Some(rows) = self.layer_search.navigation.as_ref().map(|navigation| &navigation.rows) else {
             return;
         };
-        let Some(index) = self.layers_cursor.and_then(|id| rows.iter().position(|row| row.id == id)) else {
+        let cursor = self.layers_cursor.or_else(|| self.selected.map(|(_, id, _)| id));
+        let Some(index) = cursor.and_then(|id| rows.iter().position(|row| row.id == id)) else {
             return;
         };
         let row = rows[index];
@@ -1597,13 +1544,6 @@ impl AppView {
             .and_then(|layout| layout.document_source())
         {
             let Ok(layers) = code.layer_index() else { return };
-            let before = match parent {
-                Some(id) => match layers.get(id) {
-                    Some(parent) => parent.children.clone(),
-                    None => return,
-                },
-                None => layers.roots().to_vec(),
-            };
             let moving: BTreeSet<_> = drag.targets.iter()
                 .filter_map(|&(p, id, s)| (p == page && s == size).then_some(id)).collect();
             if moving.is_empty() { return; }
@@ -1612,43 +1552,345 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if let Some(group_id) = parent
+                && let Some(logical_children) = layers.logical_members(group_id)
+            {
+                let dom_parent = layers.get(group_id).and_then(|entry| entry.dom_parent);
+                let dom_before = match dom_parent {
+                    Some(id) => match layers.get(id) {
+                        Some(entry) => entry.children.clone(),
+                        None => return,
+                    },
+                    None => layers.roots().to_vec(),
+                };
+                if !moving.iter().all(|id| logical_children.contains(id)) {
+                    let ordered_moving: Vec<Uuid> = drag
+                        .targets
+                        .iter()
+                        .filter_map(|&(p, id, s)| (p == page && s == size).then_some(id))
+                        .collect();
+                    let need_reparent = !ordered_moving.iter().all(|id| {
+                        layers.get(*id).is_some_and(|e| e.dom_parent == dom_parent)
+                    });
+                    if need_reparent {
+                        let hits: Vec<_> = self
+                            .hits
+                            .iter()
+                            .filter(|hit| {
+                                hit.page == page
+                                    && hit.size == size
+                                    && moving.contains(&hit.element.id)
+                            })
+                            .cloned()
+                            .collect();
+                        let stack_or_grid = dom_parent.and_then(|id| layers.get(id)).is_some_and(|entry| {
+                            self.session.project().page(page).ok().and_then(|owner| owner.size(size)).is_some_and(|layout|
+                                desegnos_core::resolve_element_css_property_from_shared_code_for_width(
+                                    code, entry.id, "display", f64::from(layout.width),
+                                ).is_some_and(|value| matches!(value.trim(), "flex" | "inline-flex" | "grid" | "inline-grid")))
+                        });
+                        let rects = if stack_or_grid {
+                            self.document_group_rects(&hits, None)
+                        } else {
+                            self.document_group_rects(&hits, dom_parent)
+                        };
+                        let Some(rects) = rects.filter(|rects| rects.len() == moving.len()) else {
+                            self.error = Some(
+                                "Drop visible layers with measured bounds into this Group.".into(),
+                            );
+                            cx.notify();
+                            return;
+                        };
+                        let dom_before_physical: Vec<Uuid> = dom_before
+                            .iter()
+                            .copied()
+                            .filter(|id| layers.get(*id).is_some_and(|e| !e.virtual_group))
+                            .collect();
+                        self.execute(
+                            Command::EditBatch {
+                                commands: vec![
+                                    Command::StructureDocumentLayers {
+                                        page_id: page,
+                                        size_id: size,
+                                        edit: desegnos_core::DocumentStructure::Reparent {
+                                            parent: dom_parent,
+                                            before: dom_before_physical,
+                                            next: None,
+                                            rects,
+                                        },
+                                    },
+                                    Command::StructureDocumentLayers {
+                                        page_id: page,
+                                        size_id: size,
+                                        edit: desegnos_core::DocumentStructure::AttachLogicalMembers {
+                                            group_id,
+                                            members: ordered_moving,
+                                            index: Some(index),
+                                        },
+                                    },
+                                ],
+                                nudge: false,
+                            },
+                            cx,
+                        );
+                    } else {
+                        self.execute(
+                            Command::StructureDocumentLayers {
+                                page_id: page,
+                                size_id: size,
+                                edit: desegnos_core::DocumentStructure::AttachLogicalMembers {
+                                    group_id,
+                                    members: ordered_moving,
+                                    index: Some(index),
+                                },
+                            },
+                            cx,
+                        );
+                    }
+                    self.collapsed_layers.remove(&group_id);
+                    return;
+                }
+                let at = index.min(logical_children.len());
+                let removed_before = logical_children[..at]
+                    .iter()
+                    .filter(|id| moving.contains(*id))
+                    .count();
+                let mut logical_after: Vec<_> = logical_children
+                    .iter()
+                    .copied()
+                    .filter(|id| !moving.contains(id))
+                    .collect();
+                let insert_logical = at.saturating_sub(removed_before).min(logical_after.len());
+                let moved_logical: Vec<_> = logical_children
+                    .iter()
+                    .copied()
+                    .filter(|id| moving.contains(id))
+                    .collect();
+                let next_stationary = logical_after.get(insert_logical).copied();
+                let prev_stationary = insert_logical
+                    .checked_sub(1)
+                    .and_then(|idx| logical_after.get(idx).copied());
+                logical_after.splice(insert_logical..insert_logical, moved_logical);
+                if logical_after == logical_children {
+                    return;
+                }
+                let mut dom_moving = moving.clone();
+                for &id in &moving {
+                    if code.logical_groups().contains_key(&id)
+                        && let Ok(sub) = layers.editor_subtree(&[id])
+                    {
+                        for member in sub {
+                            if dom_before.contains(&member) {
+                                dom_moving.insert(member);
+                            }
+                        }
+                    }
+                }
+                let mut dom_after: Vec<_> = dom_before
+                    .iter()
+                    .copied()
+                    .filter(|id| !dom_moving.contains(id))
+                    .collect();
+                let dom_insert = if let Some(anchor) = next_stationary {
+                    let anchor_set = if code.logical_groups().contains_key(&anchor) {
+                        layers.editor_subtree(&[anchor]).unwrap_or_default()
+                    } else {
+                        BTreeSet::from([anchor])
+                    };
+                    dom_after
+                        .iter()
+                        .position(|id| anchor_set.contains(id))
+                        .unwrap_or(dom_after.len())
+                } else if let Some(anchor) = prev_stationary {
+                    let anchor_set = if code.logical_groups().contains_key(&anchor) {
+                        layers.editor_subtree(&[anchor]).unwrap_or_default()
+                    } else {
+                        BTreeSet::from([anchor])
+                    };
+                    dom_after
+                        .iter()
+                        .rposition(|id| anchor_set.contains(id))
+                        .map_or(dom_after.len(), |idx| idx + 1)
+                } else {
+                    dom_after.len()
+                };
+                dom_after.splice(
+                    dom_insert..dom_insert,
+                    dom_before.iter().copied().filter(|id| dom_moving.contains(id)),
+                );
+                if dom_after != dom_before {
+                    self.execute(
+                        Command::ReorderDocumentLayers {
+                            orders: vec![desegnos_core::DocumentSiblingOrder {
+                                page_id: page,
+                                size_id: size,
+                                parent: dom_parent,
+                                before: dom_before,
+                                after: dom_after,
+                                moving: dom_moving.into_iter().collect(),
+                            }],
+                        },
+                        cx,
+                    );
+                }
+                return;
+            }
+            let before = match parent {
+                Some(id) => match layers.get(id) {
+                    Some(parent) => parent.children.clone(),
+                    None => return,
+                },
+                None => layers.roots().to_vec(),
+            };
+            let detaching_logical = moving.iter().any(|&id| {
+                layers
+                    .editor_parent(id)
+                    .is_some_and(|ep| layers.logical_members(ep).is_some() && Some(ep) != parent)
+            });
+            if detaching_logical && moving.iter().all(|id| before.contains(id)) {
+                let after = resolve_editor_drop_order(
+                    &layers,
+                    parent,
+                    &before,
+                    index,
+                    &moving,
+                    &moving,
+                );
+                let detach_cmd = Command::StructureDocumentLayers {
+                    page_id: page,
+                    size_id: size,
+                    edit: desegnos_core::DocumentStructure::DetachLogicalMembers {
+                        members: moving.iter().copied().collect(),
+                    },
+                };
+                if after != before {
+                    let reorder_cmd = Command::ReorderDocumentLayers {
+                        orders: vec![desegnos_core::DocumentSiblingOrder {
+                            page_id: page,
+                            size_id: size,
+                            parent,
+                            before,
+                            after,
+                            moving: moving.into_iter().collect(),
+                        }],
+                    };
+                    self.execute(
+                        Command::EditBatch {
+                            commands: vec![reorder_cmd, detach_cmd],
+                            nudge: false,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.execute(detach_cmd, cx);
+                }
+                return;
+            }
             if !moving.iter().all(|id| before.contains(id)) {
+                let mut physical_moving: BTreeSet<Uuid> = BTreeSet::new();
+                for &id in &moving {
+                    if layers.get(id).is_some_and(|e| e.virtual_group) {
+                        if let Ok(sub) = layers.editor_subtree(&[id]) {
+                            let phys: BTreeSet<Uuid> = sub
+                                .into_iter()
+                                .filter(|mid| layers.get(*mid).is_some_and(|e| !e.virtual_group))
+                                .collect();
+                            for &mid in &phys {
+                                let parent_in_phys = layers
+                                    .get(mid)
+                                    .and_then(|e| e.parent)
+                                    .is_some_and(|pid| phys.contains(&pid));
+                                if !parent_in_phys {
+                                    physical_moving.insert(mid);
+                                }
+                            }
+                        }
+                    } else {
+                        physical_moving.insert(id);
+                    }
+                }
                 let hits: Vec<_> = self.hits.iter()
-                    .filter(|hit| hit.page == page && hit.size == size && moving.contains(&hit.element.id))
+                    .filter(|hit| hit.page == page && hit.size == size && physical_moving.contains(&hit.element.id))
                     .cloned().collect();
-                let stack = parent.and_then(|id| layers.get(id)).is_some_and(|entry| {
-                    matches!(entry.editor_kind.as_deref(), Some("group" | "stack"))
-                        && self.session.project().page(page).ok().and_then(|owner| owner.size(size)).is_some_and(|layout|
-                            desegnos_core::resolve_element_css_property_from_shared_code_for_width(
-                                code, entry.id, "display", f64::from(layout.width),
-                            ).is_some_and(|value| matches!(value.trim(), "flex" | "inline-flex")))
+                let stack_or_grid = parent.and_then(|id| layers.get(id)).is_some_and(|entry| {
+                    self.session.project().page(page).ok().and_then(|owner| owner.size(size)).is_some_and(|layout|
+                        desegnos_core::resolve_element_css_property_from_shared_code_for_width(
+                            code, entry.id, "display", f64::from(layout.width),
+                        ).is_some_and(|value| matches!(value.trim(), "flex" | "inline-flex" | "grid" | "inline-grid")))
                 });
-                // A Stack assigns the offset in flow; only the measured box
-                // size matters. A free Group needs its actual padding origin.
-                let Some(rects) = self.document_group_rects(&hits, if stack { None } else { parent })
-                    .filter(|rects| rects.len() == moving.len())
+                let rects = if stack_or_grid {
+                    self.document_group_rects(&hits, None)
+                } else {
+                    self.document_group_rects(&hits, parent)
+                };
+                let Some(rects) = rects.filter(|rects| !rects.is_empty() && rects.len() == physical_moving.len())
                 else {
                     self.error = Some("Drop visible layers into a Group or Stack.".into());
                     cx.notify();
                     return;
                 };
-                let next = before.iter().skip(index).find(|id| !moving.contains(id)).copied();
+                let physical_before: Vec<Uuid> = before
+                    .iter()
+                    .copied()
+                    .filter(|id| layers.get(*id).is_some_and(|e| !e.virtual_group))
+                    .collect();
+                let editor_siblings: Vec<Uuid> = before
+                    .iter()
+                    .copied()
+                    .filter(|&id| layers.editor_parent(id) == parent)
+                    .collect();
+                let next = editor_siblings
+                    .iter()
+                    .skip(index)
+                    .find(|id| !moving.contains(id) && !physical_moving.contains(id))
+                    .copied()
+                    .and_then(|id| {
+                        if layers.get(id).is_some_and(|e| e.virtual_group) {
+                            let members = layers.editor_subtree(&[id]).ok()?;
+                            physical_before
+                                .iter()
+                                .copied()
+                                .find(|child| members.contains(child) && !physical_moving.contains(child))
+                        } else {
+                            Some(id)
+                        }
+                    });
                 self.execute(Command::StructureDocumentLayers {
                     page_id: page, size_id: size,
-                    edit: desegnos_core::DocumentStructure::Reparent { parent, before, next, rects },
+                    edit: desegnos_core::DocumentStructure::Reparent {
+                        parent,
+                        before: physical_before,
+                        next,
+                        rects,
+                    },
                 }, cx);
                 return;
             }
-            let at = index.min(before.len());
-            let removed_before = before[..at].iter().filter(|id| moving.contains(*id)).count();
-            let mut after: Vec<_> = before.iter().copied().filter(|id| !moving.contains(id)).collect();
-            let at = at.saturating_sub(removed_before).min(after.len());
-            after.splice(at..at, before.iter().copied().filter(|id| moving.contains(id)));
+            let mut dom_moving = moving.clone();
+            for &id in &moving {
+                if code.logical_groups().contains_key(&id)
+                    && let Ok(sub) = layers.editor_subtree(&[id])
+                {
+                    for member in sub {
+                        if before.contains(&member) {
+                            dom_moving.insert(member);
+                        }
+                    }
+                }
+            }
+            let after = resolve_editor_drop_order(
+                &layers,
+                parent,
+                &before,
+                index,
+                &moving,
+                &dom_moving,
+            );
             if after != before {
                 self.execute(Command::ReorderDocumentLayers { orders: vec![
                     desegnos_core::DocumentSiblingOrder {
                         page_id: page, size_id: size, parent, before, after,
-                        moving: moving.into_iter().collect(),
+                        moving: dom_moving.into_iter().collect(),
                     },
                 ] }, cx);
             }
@@ -1675,8 +1917,6 @@ impl AppView {
             };
             let sibling = hit.parent == to_parent;
             let rect = if sibling {
-                // Reordering never bakes rendered (CSS- or layout-controlled)
-                // screen geometry back into the element's saved rectangle.
                 stored.rect
             } else {
                 let Some((x, y)) = parent.and_then(|id| {
@@ -1721,6 +1961,24 @@ impl AppView {
             }, cx);
         }
     }
+    pub(super) fn complete_layer_drag_drop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.active_layer_drag.take() else {
+            return false;
+        };
+        let target = self.cache.remove("layer-drop");
+        cx.stop_active_drag(window);
+        if let Some(target) = target {
+            self.drop_layer(&drag, target, cx);
+            cx.notify();
+            return true;
+        }
+        cx.notify();
+        false
+    }
     pub(super) fn render_layers(
         &mut self,
         window: &mut Window,
@@ -1729,6 +1987,7 @@ impl AppView {
         self.layers_reveal_bounds.set(None);
         if !cx.has_active_drag() {
             self.cache.remove("layer-drop");
+            self.active_layer_drag = None;
         }
         let focus = self.reveal_target();
         if focus != self.layers_selection {
@@ -1745,7 +2004,10 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(1.));
-        tree = tree.child(self.views_section(window, cx));
+        let (views_div, has_views) = self.views_section(&query, window, cx);
+        if query.is_empty() || has_views {
+            tree = tree.child(views_div);
+        }
         let (boundaries, has_boundaries) = self.boundary_sections(&query, window, cx);
         let references = self.reference_section(&query, cx);
         let linked = self.linked_section(&query, cx);
@@ -1753,6 +2015,7 @@ impl AppView {
         let show_empty = layers_search_is_empty(
             &query,
             has_boundaries,
+            has_views,
             references.is_some(),
             linked.is_some(),
             pointers.is_some(),
@@ -1903,10 +2166,10 @@ impl AppView {
                         })),
                     )
                     .child(
-                        crate::ui::dock_link_action("layers-add-layer", "Insert layer…", cx)
-                            .on_click(cx.listener(|s, _, _, cx| {
+                        crate::ui::dock_link_action("layers-add-layer", "Insert layer", cx)
+                            .on_click(cx.listener(|s, _, window, cx| {
                                 s.input_router.overlays.take_layers_toolbar();
-                                s.show_panel("insert", cx);
+                                s.insert_empty_layer(Some(window), cx);
                             })),
                     ),
             );
@@ -1920,6 +2183,143 @@ impl AppView {
                 .child(duplicate)
                 .child(search),
         )
+    }
+
+    pub(super) fn insert_empty_layer(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_properties(cx);
+        let Some((page_id, size_id)) = self.boundary_target(|project| project.pages.first()) else {
+            self.set_notice("Add or select a boundary before inserting a layer.", true, cx);
+            return;
+        };
+        if self.request_locks_page(page_id) {
+            self.set_notice(
+                "Wait for the active AI request on this page to finish before inserting a layer.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let project = self.session.project();
+        let Ok(page) = project.page(page_id) else {
+            self.set_notice("Add or select a boundary before inserting a layer.", true, cx);
+            return;
+        };
+        let Some(layout) = page.size(size_id) else {
+            self.set_notice("Add or select a boundary before inserting a layer.", true, cx);
+            return;
+        };
+        let mut parent_id = None;
+        let mut attach_logical_group: Option<Uuid> = None;
+        let mut ancestors_to_expand = Vec::new();
+        if self.additional.is_empty()
+            && let Some((sel_page, sel_id, sel_size)) = self.selected
+            && sel_page == page_id
+            && sel_size == size_id
+        {
+            if self.request_locks_layer(page_id, size_id, sel_id) {
+                self.set_notice(
+                    "Wait for the active AI request on this layer to finish.",
+                    true,
+                    cx,
+                );
+                return;
+            }
+            if let Some(code) = layout.document_source()
+                && let Ok(index) = code.layer_index()
+            {
+                if index.locked_by_ancestry(sel_id) {
+                    self.set_notice("Unlock this layer before inserting inside it.", true, cx);
+                    return;
+                }
+                let is_component = desegnos_core::DocumentComponentIndex::from_code(project, code)
+                    .ok()
+                    .is_some_and(|components| components.binding(sel_id).is_some());
+                if code.logical_groups().contains_key(&sel_id) && !is_component {
+                    parent_id = index.get(sel_id).and_then(|entry| entry.dom_parent);
+                    attach_logical_group = Some(sel_id);
+                    let mut cursor = Some(sel_id);
+                    while let Some(id) = cursor {
+                        ancestors_to_expand.push(id);
+                        cursor = index.editor_parent(id);
+                    }
+                } else {
+                    let is_container = self
+                        .hit_for_target((page_id, sel_id, size_id))
+                        .is_some_and(|hit| {
+                            !hit.element.meta.document_icon && hit.element.kind.holds_children()
+                        });
+                    if is_container && !is_component {
+                        parent_id = Some(sel_id);
+                        let mut cursor = Some(sel_id);
+                        while let Some(id) = cursor {
+                            ancestors_to_expand.push(id);
+                            cursor = index.editor_parent(id);
+                        }
+                    }
+                }
+            }
+        }
+        let rect = if parent_id.is_some() {
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 160.0,
+                height: 96.0,
+            }
+        } else {
+            Rect {
+                x: 40.0,
+                y: 40.0,
+                width: (f64::from(layout.width) * 0.25).clamp(120.0, 240.0),
+                height: 120.0,
+            }
+        };
+        let mut element = empty_element(ElementKind::Box, rect);
+        element.style.fill = None;
+        let new_id = element.id;
+        let index = super::canvas_items::canvas_insertion_index(layout, parent_id);
+        for ancestor in ancestors_to_expand {
+            self.collapsed_layers.remove(&ancestor);
+        }
+        let insert_cmd = Command::InsertElements {
+            page_id,
+            parent_id,
+            index,
+            elements: vec![element],
+            picture_data_uri: None,
+            size_id: Some(size_id),
+        };
+        let command = if let Some(group_id) = attach_logical_group {
+            Command::EditBatch {
+                commands: vec![
+                    insert_cmd,
+                    Command::StructureDocumentLayers {
+                        page_id,
+                        size_id,
+                        edit: desegnos_core::DocumentStructure::AttachLogicalMembers {
+                            group_id,
+                            members: vec![new_id],
+                            index: None,
+                        },
+                    },
+                ],
+                nudge: false,
+            }
+        } else {
+            insert_cmd
+        };
+        if self.execute_edit_commands(vec![command], cx) {
+            self.set_selected_element((page_id, new_id, size_id));
+            self.boundary = Some((page_id, size_id));
+            if let Some(window) = window {
+                window.focus(&self.layers_focus);
+            }
+            cx.notify();
+        }
     }
 
     fn toggle_layers_toolbar(
@@ -2046,9 +2446,16 @@ impl AppView {
             self.camera = [view.x + LEFT, view.y + TOP, view.zoom];
         }
     }
-    fn views_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("views");
-        let views = self.session.project().views.clone();
+    fn views_section(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> (Div, bool) {
+        let open = !query.is_empty() || self.section_open("views");
+        let views: Vec<_> = self
+            .session
+            .project()
+            .views
+            .iter()
+            .filter(|view| query.is_empty() || view.name.to_lowercase().contains(query))
+            .cloned()
+            .collect();
         let has_views = !views.is_empty();
         let t = crate::theme::tokens(cx);
         let mut body = div()
@@ -2150,9 +2557,9 @@ impl AppView {
                     .tooltip(crate::ui::tip("Delete view")))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        cx.listener(move |s, _e: &MouseDownEvent, _window, cx| {
                             s.jump_to_view(id);
-                            s.open_layer_menu(e, window, cx);
+                            cx.stop_propagation();
                         }),
                     );
             }
@@ -2175,7 +2582,7 @@ impl AppView {
         if open && has_views {
             section = section.child(body);
         }
-        section
+        (section, has_views)
     }
     pub(super) fn select_layer_boundary(&mut self, page_id: Uuid, size_id: Uuid, cx: &mut Context<Self>) {
         self.select_layer_boundary_with_modifiers(page_id, size_id, false, cx);
@@ -2279,52 +2686,164 @@ impl AppView {
                 );
             }
             let fallback_rect = boundary.fallback_rect;
-            let label = layer_row_content(SharedString::from(format!("boundary-select-{size_id}")))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .border_1()
-                .border_color(rgba(0x00000000))
-                .bg(rgba(0x00000000))
-                .text_size(px(crate::theme::TEXT_SM))
-                .text_color(theme.text)
-                .cursor_pointer()
-                .tooltip(crate::ui::tip(boundary.page_path.clone()))
-                .when(selected, |d| {
-                    d.bg(theme.selected).border_color(theme.accent)
-                })
-                .when(!selected, move |d| {
-                    d.hover(move |d| d.bg(theme.surface_muted))
-                })
-                .child(icon(boundary_icon(boundary.output), 13., theme.muted))
-                .child(div().truncate().child(boundary.name.clone()))
-                .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
-                    s.select_layer_boundary_with_modifiers(
-                        page_id,
-                        size_id,
-                        event.modifiers().shift,
-                        cx,
-                    );
-                    if event.click_count() >= 2 && !event.modifiers().shift {
-                        let rect = s
-                            .canvas_project()
-                            .page(page_id)
-                            .ok()
-                            .and_then(|p| p.size(size_id))
-                            .map(|sz| sz.rect())
-                            .unwrap_or(fallback_rect);
-                        s.camera = s.fit_camera(w, rect);
-                        s.detail_motion = None;
-                    }
-                    w.focus(&s.focus);
-                    cx.notify();
-                }));
-            head = head.child(label);
-            head = head.on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
-                s.drop_layer(
-                    drag,
-                    json!({"page": page_id, "size": size_id, "parent": null, "index": count}),
+            let renaming_boundary = self
+                .cache
+                .get("boundary-rename")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == Some(page_id);
+            if renaming_boundary {
+                let key = "boundary-rename-input";
+                let fresh = !self.fields.contains(key);
+                let state = self.fields.state(
+                    key,
+                    &boundary.name,
+                    FieldMode::Single,
+                    window,
                     cx,
                 );
-            }));
+                if fresh {
+                    state.update(cx, |input, cx| input.focus(window, cx));
+                    cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                        if matches!(
+                            event,
+                            gpui_component::input::InputEvent::PressEnter { .. }
+                                | gpui_component::input::InputEvent::Blur
+                        ) {
+                            let next_name = s.fields.value(key, cx);
+                            let trimmed = next_name.trim();
+                            s.cache.remove("boundary-rename");
+                            if !trimmed.is_empty()
+                                && let Ok(page) = s.session.project().page(page_id).cloned()
+                                && trimmed != page.name
+                            {
+                                s.execute(
+                                    Command::UpdatePage {
+                                        page_id,
+                                        name: trimmed.to_owned(),
+                                        path: page.path,
+                                        background: page.background,
+                                        included: page.included,
+                                    },
+                                    cx,
+                                );
+                            }
+                            window.focus(&s.layers_focus);
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                }
+                head = head.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                            if normalized(event.keystroke.key.as_str()) == "escape" {
+                                s.cache.remove("boundary-rename");
+                                window.focus(&s.layers_focus);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(Input::new(&state).small()),
+                );
+            } else {
+                let label = layer_row_content(SharedString::from(format!("boundary-select-{size_id}")))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .bg(rgba(0x00000000))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .tooltip(crate::ui::tip(boundary.page_path.clone()))
+                    .when(selected, |d| {
+                        d.bg(theme.selected).border_color(theme.accent)
+                    })
+                    .when(!selected, move |d| {
+                        d.hover(move |d| d.bg(theme.surface_muted))
+                    })
+                    .child(icon(boundary_icon(boundary.output), 13., theme.muted))
+                    .child(div().truncate().child(boundary.name.clone()))
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        s.select_layer_boundary_with_modifiers(
+                            page_id,
+                            size_id,
+                            event.modifiers().shift,
+                            cx,
+                        );
+                        if event.click_count() >= 2 && !event.modifiers().shift {
+                            let rect = s
+                                .canvas_project()
+                                .page(page_id)
+                                .ok()
+                                .and_then(|p| p.size(size_id))
+                                .map(|sz| sz.rect())
+                                .unwrap_or(fallback_rect);
+                            s.camera = s.fit_camera(w, rect);
+                            s.detail_motion = None;
+                        }
+                        w.focus(&s.focus);
+                        cx.notify();
+                    }));
+                head = head.child(label);
+            }
+            let head_drop_highlight = self.cache.get("layer-drop").is_some_and(|hint| {
+                hint.get("boundary") == Some(&json!(size_id))
+                    && hint.get("size") == Some(&json!(size_id))
+            });
+            if head_drop_highlight {
+                head = head.border_1().border_color(theme.accent);
+            }
+            head = head
+                .on_drag_move::<LayerDrag>(cx.listener(move |s, e: &DragMoveEvent<LayerDrag>, _, cx| {
+                    let position = e.event.position;
+                    let drag = e.drag(cx);
+                    if drag.project == s.session.project().id && s.active_layer_drag.is_none() {
+                        s.active_layer_drag = Some(drag.clone());
+                    }
+                    let within_y = position.y >= e.bounds.top() - px(LAYER_ROW_GAP * 0.5)
+                        && position.y <= e.bounds.bottom() + px(LAYER_ROW_GAP * 0.5);
+                    let within_x =
+                        position.x >= e.bounds.left() && position.x <= e.bounds.right();
+                    if drag.project != s.session.project().id
+                        || !(within_x && within_y)
+                        || !s.layers_scroll.bounds().contains(&position)
+                        || !drag.targets.iter().any(|&(p, _, sz)| p == page_id && sz == size_id)
+                    {
+                        if s.cache.get("layer-drop").is_some_and(|hint| {
+                            hint.get("boundary") == Some(&json!(size_id))
+                                && hint.get("size") == Some(&json!(size_id))
+                        }) {
+                            s.cache.remove("layer-drop");
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    s.active_layer_drag = Some(drag.clone());
+                    let value = json!({
+                        "page": page_id,
+                        "size": size_id,
+                        "boundary": size_id,
+                        "parent": null,
+                        "index": count,
+                        "at": "into"
+                    });
+                    if s.cache.get("layer-drop") != Some(&value) {
+                        s.cache.insert("layer-drop".into(), value);
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
+                    s.active_layer_drag = None;
+                    s.cache.remove("layer-drop");
+                    s.drop_layer(
+                        drag,
+                        json!({"page": page_id, "size": size_id, "parent": null, "index": count}),
+                        cx,
+                    );
+                }));
             head = head.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, window, cx| {
@@ -2730,8 +3249,15 @@ impl AppView {
                 .on_drag_move::<LayerDrag>(cx.listener(move |s, e: &DragMoveEvent<LayerDrag>, _, cx| {
                     let position = e.event.position;
                     let drag = e.drag(cx);
+                    if drag.project == s.session.project().id && s.active_layer_drag.is_none() {
+                        s.active_layer_drag = Some(drag.clone());
+                    }
+                    let within_y = position.y >= e.bounds.top() - px(LAYER_ROW_GAP * 0.5)
+                        && position.y <= e.bounds.bottom() + px(LAYER_ROW_GAP * 0.5);
+                    let within_x =
+                        position.x >= e.bounds.left() && position.x <= e.bounds.right();
                     if drag.project != s.session.project().id
-                        || !e.bounds.contains(&position)
+                        || !(within_x && within_y)
                         || !s.layers_scroll.bounds().contains(&position)
                         || !drag.targets.iter().any(|&(p, source, sz)| p == page && sz == size && source != id)
                     {
@@ -2744,8 +3270,10 @@ impl AppView {
                         }
                         return;
                     }
-                    let offset = f32::from(position.y - e.bounds.top())
-                        / f32::from(e.bounds.size.height).max(1.);
+                    s.active_layer_drag = Some(drag.clone());
+                    let offset = (f32::from(position.y - e.bounds.top())
+                        / f32::from(e.bounds.size.height).max(1.))
+                        .clamp(0., 1.);
                     let at = drop_position(can_contain, offset);
                     let (to_parent, to_index) = drop_target_at(id, parent, index, child_count, at);
                     let value = json!({
@@ -2762,6 +3290,7 @@ impl AppView {
                     }
                 }))
                 .on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
+                    s.active_layer_drag = None;
                     let Some(target) = s.cache.get("layer-drop").cloned() else {
                         return;
                     };
@@ -2793,7 +3322,7 @@ impl AppView {
         let items = reference_rows(
             &self.session.project().reference,
             query,
-            self.section_open("reference"),
+            !query.is_empty() || self.section_open("reference"),
         )?;
         let mut body = Self::item_section_body();
         for (id, label, icon_name) in items {
@@ -2814,7 +3343,7 @@ impl AppView {
             );
             body = body.child(row);
         }
-        Some(self.item_section("reference", "Reference", body, cx))
+        Some(self.item_section("reference", "Reference", query, body, cx))
     }
     fn linked_section(&mut self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
         let mut linked = self
@@ -2850,13 +3379,16 @@ impl AppView {
                     .text_color(t.muted)
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|s, e: &MouseDownEvent, window, cx| {
-                            s.open_layer_menu(e, window, cx)
+                        cx.listener(move |s, _e: &MouseDownEvent, _window, cx| {
+                            s.cache.insert("linked-selection".into(), json!(id));
+                            s.show_panel("linked", cx);
+                            cx.stop_propagation();
                         }),
                     )
                     .child(
                         layer_row_content(SharedString::from(format!("linked-row-{id}")))
                             .cursor_pointer()
+                            .hover(move |d| d.bg(t.surface_muted))
                             .tooltip(crate::ui::tip(format!("Linked element {name}")))
                             .child(icon("linked-copies", 12., t.muted))
                             .child(div().truncate().child(name))
@@ -2877,7 +3409,7 @@ impl AppView {
                     .tooltip(crate::ui::tip("Delete linked element"))),
             );
         }
-        Some(self.item_section("linked", "Linked", body, cx))
+        Some(self.item_section("linked", "Linked", query, body, cx))
     }
     fn pointer_section(&mut self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
         let pointers = self
@@ -2918,9 +3450,9 @@ impl AppView {
             );
             body = body.child(row);
         }
-        Some(self.item_section("pointers", "Pointers", body, cx))
+        Some(self.item_section("pointers", "Pointers", query, body, cx))
     }
-    fn pointer_label(&self, pointer: &desegnos_core::Pointer) -> String {
+    pub(super) fn pointer_label(&self, pointer: &desegnos_core::Pointer) -> String {
         pointer_display_label(
             &pointer.comment,
             &self.endpoint_name(&pointer.from),
@@ -2973,7 +3505,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if self.input_router.overlays.layer_menu().is_none() {
-            self.layer_menu_return = window.focused(cx);
+            self.layer_menu_return = Some(self.layers_focus.clone());
         }
         let actions = self.layer_menu_actions();
         let cursor = actions
@@ -3068,7 +3600,9 @@ impl AppView {
             .flex_col()
             .gap(px(1.))
             .p(px(4.));
-        let mut panel = super::canvas_edit::popup_surface(frame, crate::theme::RADIUS_LG, cx)
+        let mut panel = crate::ui::isolate_floating(
+            super::canvas_edit::popup_surface(frame, crate::theme::RADIUS_LG, cx),
+        )
             .track_focus(&self.layer_menu_focus)
             .on_key_down(cx.listener(Self::layer_menu_key))
             .on_mouse_down_out(cx.listener(|s, _, window, cx| {
@@ -3076,10 +3610,7 @@ impl AppView {
                     s.close_layer_menu(window);
                     cx.notify();
                 }
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+            }));
         let all_hidden = {
             let hits = self.selection();
             !hits.is_empty() && hits.iter().all(|hit| !hit.element.visible)
@@ -3140,14 +3671,14 @@ impl AppView {
                 selection.len() >= 2
                     && selection
                         .iter()
-                        .all(|hit| hit.page == selection[0].page)
+                        .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size)
             }
             "ungroup" => self.ungroup_target().is_some(),
             "wrapInStack" => {
                 !selection.is_empty()
                     && selection
                         .iter()
-                        .all(|hit| hit.page == selection[0].page)
+                        .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size)
             }
             "forward" | "backward" => !selection.is_empty(),
             "renameLayer" => selection.len() == 1 || self.boundary.is_some(),
@@ -3172,52 +3703,100 @@ impl AppView {
         let Some(definition) = self.session.project().linked.get(&id).cloned() else {
             return content;
         };
-        let instances = self
-            .hits
-            .iter()
-            .filter(|h| {
-                self.session
-                    .project()
-                    .element(h.element.id)
-                    .is_some_and(|(_, e)| e.link == Some(id))
-            })
-            .map(|h| h.element.id)
-            .collect::<BTreeSet<_>>();
-        content = content.child(self.fields.surface_input(
-            &format!("linked-name-{id}"),
-            "Name",
-            definition.name.clone(),
+        let mut instances = Vec::<(Uuid, Uuid, Uuid, String)>::new();
+        let project = self.session.project();
+        for page in &project.pages {
+            for layout in &page.sizes {
+                let Some(code) = layout.document_source() else {
+                    continue;
+                };
+                if let Ok(index) = desegnos_core::DocumentComponentIndex::from_code(project, code) {
+                    for inst in index.instances() {
+                        if inst.definition == id {
+                            let label = if page.sizes.len() > 1 {
+                                format!("{} / {}", page.name, layout.label)
+                            } else {
+                                page.name.clone()
+                            };
+                            instances.push((page.id, layout.id, inst.id, label));
+                        }
+                    }
+                }
+            }
+        }
+        let field_key = format!("linked-name-{id}");
+        let name_fresh = !self.fields.contains(&field_key);
+        let name_state = self.fields.state(
+            &field_key,
+            &definition.name,
             FieldMode::Single,
             window,
             cx,
-        ));
-        if let Some(instance) = instances.first().copied() {
-            content = content.child(self.button(
+        );
+        if name_fresh {
+            let commit_key = field_key.clone();
+            cx.subscribe_in(&name_state, window, move |s, _, event, _, cx| {
+                if matches!(
+                    event,
+                    gpui_component::input::InputEvent::PressEnter { .. }
+                        | gpui_component::input::InputEvent::Blur
+                ) {
+                    let next = s.fields.value(&commit_key, cx);
+                    let trimmed = next.trim();
+                    let current = s
+                        .session
+                        .project()
+                        .linked
+                        .get(&id)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or_default();
+                    if !trimmed.is_empty() && trimmed != current {
+                        s.execute(
+                            Command::RenameLinkedDefinition {
+                                id,
+                                name: trimmed.to_owned(),
+                            },
+                            cx,
+                        );
+                    }
+                }
+            })
+            .detach();
+        }
+        let commit_btn_key = field_key.clone();
+        content = content
+            .child(self.fields.surface_input(
+                &field_key,
+                "Name",
+                definition.name.clone(),
+                FieldMode::Single,
+                window,
+                cx,
+            ))
+            .child(self.button(
                 "rename-linked",
                 "Rename linked element",
                 move |s, _, cx| {
-                    let name = s.fields.value(&format!("linked-name-{id}"), cx);
-                    let Some((page, _)) = s.session.project().element(instance) else {
-                        return;
-                    };
-                    s.execute(
-                        Command::UpdateElements {
-                            page_id: page.id,
-                            patches: vec![ElementPatch {
-                                id: instance,
-                                linked_name: Some(Some(name)),
-                                ..Default::default()
-                            }],
-                        },
-                        cx,
-                    );
+                    let name = s.fields.value(&commit_btn_key, cx);
+                    if !name.trim().is_empty() {
+                        s.execute(
+                            Command::RenameLinkedDefinition {
+                                id,
+                                name: name.trim().to_owned(),
+                            },
+                            cx,
+                        );
+                    }
                 },
                 cx,
             ));
-        }
-        let placed_instances = instances.clone();
+        let count_label = if instances.len() == 1 {
+            "1 copy".to_owned()
+        } else {
+            format!("{} copies", instances.len())
+        };
         content = content
-            .child(format!("{} copies", instances.len()))
+            .child(count_label)
             .child(self.button(
                 "place-linked",
                 "Place a copy",
@@ -3227,44 +3806,36 @@ impl AppView {
                         .active_layout_in(project)
                         .map(|(page, layout)| (page.id, layout.id))
                     else {
-                        return;
-                    };
-                    if !placed_instances.is_empty()
-                        && !placed_instances.iter().all(|id| {
-                            project.element_with_size(*id).is_some_and(|(p, layout, _)| {
-                                (p.id, layout.id) == (page, size)
-                            })
-                        })
-                    {
-                        s.error = Some("Linked copies must stay in the same layout.".into());
+                        s.error = Some("Add or select a boundary before placing a copy.".into());
                         cx.notify();
                         return;
-                    }
-                    let mut element = empty_element(
-                        ElementKind::Box,
-                        Rect {
+                    };
+                    s.execute(
+                        Command::InsertLinkedDocumentInstance {
+                            page_id: page,
+                            size_id: size,
+                            definition: id,
                             x: 40.,
                             y: 40.,
-                            ..definition.master.rect
-                        },
-                    );
-                    element.link = Some(id);
-                    element.name = Some(definition.name.clone());
-                    let index = s.insertion_index(page, size);
-                    s.execute(
-                        Command::InsertElements {
-                            page_id: page,
-                            parent_id: None,
-                            index,
-                            elements: vec![element],
-                            picture_data_uri: None,
-                            size_id: Some(size),
                         },
                         cx,
                     );
                 },
                 cx,
             ));
+        for (idx, (page_id, size_id, inst_id, label)) in instances.iter().cloned().enumerate() {
+            content = content.child(self.button(
+                &format!("jump-linked-{inst_id}-{idx}"),
+                &format!("Select in {label}"),
+                move |s, _, cx| {
+                    s.set_selected_element((page_id, inst_id, size_id));
+                    s.boundary = Some((page_id, size_id));
+                    s.panel = None;
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
         if instances.is_empty() {
             content = content.child(self.button(
                 "remove-unused-linked",
@@ -3278,6 +3849,151 @@ impl AppView {
         }
         content
     }
+    pub(super) fn link_single_document_layer(
+        &mut self,
+        page_id: Uuid,
+        size_id: Uuid,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hit) = self.hit_for_target((page_id, id, size_id)) else {
+            return;
+        };
+        let rects = self.collect_document_link_rects(page_id, size_id, &[hit]);
+        if let Some(rects) = rects {
+            self.execute(
+                Command::LinkDocumentLayer {
+                    page_id,
+                    size_id,
+                    id,
+                    rects,
+                },
+                cx,
+            );
+            self.panel = None;
+        } else {
+            self.set_notice("Link visible layers with untransformed bounds.", false, cx);
+        }
+    }
+
+    pub(super) fn collect_document_link_rects(
+        &self,
+        page_id: Uuid,
+        size_id: Uuid,
+        hits: &[&Hit],
+    ) -> Option<BTreeMap<Uuid, Rect>> {
+        let layout_origin = self
+            .session
+            .project()
+            .page(page_id)
+            .ok()
+            .and_then(|p| p.size(size_id))
+            .map(|l| (l.x, l.y))
+            .unwrap_or((0.0, 0.0));
+        let mut rects = BTreeMap::new();
+        fn collect(
+            app: &AppView,
+            page_id: Uuid,
+            size_id: Uuid,
+            origin: (f64, f64),
+            node: &Element,
+            fallback: Option<Rect>,
+            require_untransformed: bool,
+            rects: &mut BTreeMap<Uuid, Rect>,
+        ) -> bool {
+            let live = app.cef_canvas.live_quad((page_id, size_id), node.id);
+            let rect = if require_untransformed {
+                live.filter(|quad| quad.is_plain_identity_linear())
+                    .map(|quad| quad.aabb())
+            } else {
+                live.map(|quad| quad.aabb())
+            }
+            .or(fallback)
+            .or_else(|| (node.rect.width > 0.0 && node.rect.height > 0.0).then_some(node.rect))
+            .or_else(|| {
+                (!require_untransformed).then_some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: node.rect.width.max(1.0),
+                    height: node.rect.height.max(1.0),
+                })
+            });
+            let Some(rect) = rect else {
+                return false;
+            };
+            rects.insert(node.id, rect);
+            for child in &node.children {
+                let child_fallback = (child.rect.width > 0.0 && child.rect.height > 0.0)
+                    .then_some(Rect {
+                        x: rect.x + child.rect.x,
+                        y: rect.y + child.rect.y,
+                        width: child.rect.width,
+                        height: child.rect.height,
+                    });
+                if !collect(
+                    app,
+                    page_id,
+                    size_id,
+                    origin,
+                    child,
+                    child_fallback,
+                    require_untransformed,
+                    rects,
+                ) {
+                    return false;
+                }
+            }
+            true
+        }
+        let layer_index = self
+            .session
+            .project()
+            .page(page_id)
+            .ok()
+            .and_then(|p| p.size(size_id))
+            .and_then(|l| l.document_source())
+            .and_then(|c| c.layer_index().ok());
+        for hit in hits {
+            let is_virtual = layer_index
+                .as_ref()
+                .and_then(|index| index.get(hit.element.id))
+                .is_some_and(|entry| entry.virtual_group);
+            if is_virtual && let Some(ref index) = layer_index {
+                let mut parent = index.get(hit.element.id).and_then(|e| e.parent);
+                while let Some(pid) = parent {
+                    if !rects.contains_key(&pid)
+                        && let Some(quad) = self.cef_canvas.live_quad((page_id, size_id), pid)
+                    {
+                        if !quad.is_plain_identity_linear() {
+                            return None;
+                        }
+                        rects.insert(pid, quad.aabb());
+                    }
+                    parent = index.get(pid).and_then(|e| e.parent);
+                }
+            }
+            let fallback = (hit.rect.width > 0.0 && hit.rect.height > 0.0).then_some(Rect {
+                x: hit.rect.x - layout_origin.0,
+                y: hit.rect.y - layout_origin.1,
+                width: hit.rect.width,
+                height: hit.rect.height,
+            });
+            if !collect(
+                self,
+                page_id,
+                size_id,
+                layout_origin,
+                &hit.element,
+                fallback,
+                is_virtual,
+                &mut rects,
+            ) {
+                return None;
+            }
+        }
+        Some(rects)
+    }
+
     pub(super) fn link_panel(
         &self,
         mut content: Stateful<Div>,
@@ -3285,39 +4001,21 @@ impl AppView {
     ) -> Stateful<Div> {
         let selection = self.selection();
         let ids = selection.iter().map(|h| h.element.id).collect::<Vec<_>>();
-        if let Some(first) = selection.first()
-            && selection.iter().any(|hit| (first.page, first.size) != (hit.page, hit.size))
-        {
+        let Some(first) = selection.first() else {
+            return content.child("Select one or more layers to link.");
+        };
+        if selection.iter().any(|hit| (first.page, first.size) != (hit.page, hit.size)) {
             return content.child("Linked copies must stay in the same layout.");
         }
+        let (page_id, size_id) = (first.page, first.size);
         if let [hit] = selection.as_slice()
             && self.is_document_hit(hit)
         {
-            let (page_id, size_id, id) = (hit.page, hit.size, hit.element.id);
+            let id = hit.element.id;
             return content.child(self.button(
-                "link-document-layer", "Create linked component",
-                move |s, _, cx| {
-                    let Some(hit) = s.hit_for_target((page_id, id, size_id)) else { return; };
-                    let mut ids = vec![id];
-                    fn collect(nodes: &[Element], ids: &mut Vec<Uuid>) {
-                        for node in nodes {
-                            ids.push(node.id);
-                            collect(&node.children, ids);
-                        }
-                    }
-                    collect(&hit.element.children, &mut ids);
-                    let rects = ids.into_iter().map(|layer| {
-                        let quad = s.cef_canvas.live_quad((page_id, size_id), layer)
-                            .filter(|quad| quad.is_plain_identity_linear())?;
-                        Some((layer, quad.aabb()))
-                    }).collect::<Option<BTreeMap<_, _>>>();
-                    if let Some(rects) = rects {
-                        s.execute(Command::LinkDocumentLayer { page_id, size_id, id, rects }, cx);
-                        s.panel = None;
-                    } else {
-                        s.set_notice("Link visible layers with untransformed bounds.", false, cx);
-                    }
-                },
+                "link-document-layer",
+                "Create linked component",
+                move |s, _, cx| s.link_single_document_layer(page_id, size_id, id, cx),
                 cx,
             ));
         }
@@ -3329,14 +4027,25 @@ impl AppView {
                 &format!("link-source-{source_id}"),
                 &format!("Use {}", hit.element.label()),
                 move |s, _, cx| {
-                    s.execute(
-                        Command::LinkElements {
-                            ids: ids.clone(),
-                            source_id: Some(source_id),
-                        },
-                        cx,
-                    );
-                    s.panel = None;
+                    let hits: Vec<_> = ids
+                        .iter()
+                        .filter_map(|&id| s.hit_for_target((page_id, id, size_id)))
+                        .collect();
+                    if let Some(rects) = s.collect_document_link_rects(page_id, size_id, &hits) {
+                        s.execute(
+                            Command::LinkDocumentLayers {
+                                page_id,
+                                size_id,
+                                source_id,
+                                ids: ids.clone(),
+                                rects,
+                            },
+                            cx,
+                        );
+                        s.panel = None;
+                    } else {
+                        s.set_notice("Link visible layers with untransformed bounds.", false, cx);
+                    }
                 },
                 cx,
             ));
@@ -4000,7 +4709,6 @@ mod tests {
         let mut cache = LayerPanelCache::default();
         let mut collapsed = BTreeSet::new();
 
-        // First render builds boundaries, support, and flattened rows once.
         let scope = LayerProjectScope::from_session(&session);
         search.prepare(&session, "");
         cache.prepare(scope, "", &collapsed);
@@ -4009,7 +4717,6 @@ mod tests {
         let r1 = cache.boundary_rows(session.project(), &mut search, page_id, size_id, false, &collapsed);
         assert_eq!((cache.boundaries_builds, cache.support_builds, cache.rows_builds), (1, 1, 1));
 
-        // Cached rows and drop markers match uncached flattening exactly.
         let uncached_elements = desegnos_core::resolve_layout_elements(
             session.project(),
             session.project().page(page_id).unwrap(),
@@ -4023,7 +4730,6 @@ mod tests {
             drop_marker_row(&expected_rows, 0, DropAt::After),
         );
 
-        // Repeated frame with identical scope/query/collapsed hits every cache with pointer equality.
         cache.prepare(scope, "", &collapsed);
         let b2 = cache.boundaries(session.project());
         let s2 = cache.support(session.project());
@@ -4033,7 +4739,6 @@ mod tests {
         assert!(Rc::ptr_eq(&r1.rows, &r2.rows));
         assert_eq!((cache.boundaries_builds, cache.support_builds, cache.rows_builds), (1, 1, 1));
 
-        // Collapsing a group invalidates flattened rows only (boundaries + support stay cached).
         collapsed.insert(parent.id);
         cache.prepare(scope, "", &collapsed);
         let b3 = cache.boundaries(session.project());
@@ -4045,7 +4750,6 @@ mod tests {
         assert_eq!(r3.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![parent.id, footer.id]);
         assert_eq!((cache.boundaries_builds, cache.support_builds, cache.rows_builds), (1, 1, 2));
 
-        // Changing the search query invalidates flattened rows only.
         search.prepare(&session, "title");
         cache.prepare(scope, "title", &collapsed);
         let r4 = cache.boundary_rows(session.project(), &mut search, page_id, size_id, true, &collapsed);
@@ -4053,7 +4757,6 @@ mod tests {
         assert_eq!(r4.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![parent.id, child.id]);
         assert_eq!((cache.boundaries_builds, cache.support_builds, cache.rows_builds), (1, 1, 3));
 
-        // Editing the project bumps revision and invalidates boundaries, support, and rows.
         session.execute(session.project().revision, Command::UpdateElements {
             page_id,
             patches: vec![ElementPatch {
@@ -4103,7 +4806,7 @@ mod tests {
         let generated = super::pointer_display_label("", "Crimson Block", "Azure Block");
         assert_eq!(generated, "Crimson Block → Azure Block");
         assert!(generated.to_lowercase().contains("→"));
-        assert!(!super::layers_search_is_empty("→", false, false, false, true));
+        assert!(!super::layers_search_is_empty("→", false, false, false, false, true));
 
         let multiline = super::pointer_display_label(
             "Open checkout\nHidden second line",
@@ -4118,27 +4821,223 @@ mod tests {
             false,
             false,
             false,
+            false,
             multiline.to_lowercase().contains("hidden"),
         ));
 
-        // Reference-only and linked-only matches suppress the empty state.
-        assert!(!super::layers_search_is_empty("ref", false, true, false, false));
-        assert!(!super::layers_search_is_empty("nav", false, false, true, false));
+        assert!(!super::layers_search_is_empty("hero-view", false, true, false, false, false));
+        assert!(!super::layers_search_is_empty("ref", false, false, true, false, false));
+        assert!(!super::layers_search_is_empty("nav", false, false, false, true, false));
 
-        // Truly unmatched query shows the empty state; clearing the query hides it.
-        assert!(super::layers_search_is_empty("zzznomatch", false, false, false, false));
-        assert!(!super::layers_search_is_empty("", false, false, false, false));
+        assert!(super::layers_search_is_empty("zzznomatch", false, false, false, false, false));
+        assert!(!super::layers_search_is_empty("", false, false, false, false, false));
     }
+
+    #[test]
+    fn root_logical_group_detach_drop_reorders_dom_and_undoes_in_one_step() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let project = Project::untitled_document(
+            "Root Detach".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::Website,
+        )
+        .unwrap();
+        let page = project.pages[0].id;
+        let size = project.pages[0].sizes[0].id;
+        let code = desegnos_core::PageCode {
+            html: format!(
+                r#"<div data-d="{a}" class="a">A</div><div data-d="{b}" class="b">B</div><div data-d="{c}" class="c">C</div>"#
+            ),
+            css: ".a,.b,.c{position:absolute;width:80px;height:40px;}".into(),
+            ..Default::default()
+        };
+        let mut session = desegnos_core::Session::new(project).unwrap();
+        let r0 = session.project().revision;
+        session
+            .execute(
+                r0,
+                Command::SetLayoutCode {
+                    page_id: page,
+                    size_id: size,
+                    code,
+                },
+            )
+            .unwrap();
+        let r1 = session.project().revision;
+        let mut rects = std::collections::BTreeMap::new();
+        rects.insert(a, Rect { x: 10.0, y: 10.0, width: 80.0, height: 40.0 });
+        rects.insert(b, Rect { x: 100.0, y: 10.0, width: 80.0, height: 40.0 });
+        session
+            .execute(
+                r1,
+                Command::StructureDocumentLayers {
+                    page_id: page,
+                    size_id: size,
+                    edit: desegnos_core::DocumentStructure::Group {
+                        group_id: Uuid::new_v4(),
+                        stack: false,
+                        rects,
+                    },
+                },
+            )
+            .unwrap();
+        let src = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(size)
+            .unwrap()
+            .document_source()
+            .unwrap()
+            .clone();
+        let g = *src.logical_groups().keys().next().unwrap();
+        let layers = src.layer_index().unwrap();
+        let before = layers.roots().to_vec();
+        assert_eq!(before, vec![a, b, g, c]);
+        let moving = BTreeSet::from([a]);
+        let after = super::resolve_editor_drop_order(&layers, None, &before, 2, &moving, &moving);
+        assert_eq!(after, vec![b, g, c, a]);
+
+        let rev_before = session.project().revision;
+        session
+            .execute(
+                rev_before,
+                Command::EditBatch {
+                    commands: vec![
+                        Command::ReorderDocumentLayers {
+                            orders: vec![desegnos_core::DocumentSiblingOrder {
+                                page_id: page,
+                                size_id: size,
+                                parent: None,
+                                before,
+                                after,
+                                moving: vec![a],
+                            }],
+                        },
+                        Command::StructureDocumentLayers {
+                            page_id: page,
+                            size_id: size,
+                            edit: desegnos_core::DocumentStructure::DetachLogicalMembers {
+                                members: vec![a],
+                            },
+                        },
+                    ],
+                    nudge: false,
+                },
+            )
+            .unwrap();
+        assert!(session.project().revision > rev_before);
+        let after_src = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(size)
+            .unwrap()
+            .document_source()
+            .unwrap();
+        let after_layers = after_src.layer_index().unwrap();
+        let physical_after: Vec<Uuid> = after_layers
+            .roots()
+            .iter()
+            .copied()
+            .filter(|id| after_layers.get(*id).is_some_and(|e| !e.virtual_group))
+            .collect();
+        assert_eq!(physical_after, vec![b, c, a]);
+        assert!(after_src.logical_groups().is_empty());
+
+        session.undo().unwrap();
+        let undone_src = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(size)
+            .unwrap()
+            .document_source()
+            .unwrap();
+        assert_eq!(undone_src.layer_index().unwrap().roots(), &[a, b, g, c]);
+        assert_eq!(undone_src.logical_groups().get(&g), Some(&vec![a, b]));
+    }
+}
+
+fn resolve_editor_drop_order(
+    layers: &desegnos_core::LayerIndex,
+    parent: Option<Uuid>,
+    before: &[Uuid],
+    index: usize,
+    moving: &BTreeSet<Uuid>,
+    dom_moving: &BTreeSet<Uuid>,
+) -> Vec<Uuid> {
+    let editor_siblings: Vec<Uuid> = before
+        .iter()
+        .copied()
+        .filter(|&id| layers.editor_parent(id) == parent)
+        .collect();
+    let at = index.min(editor_siblings.len());
+    let removed_before = editor_siblings[..at]
+        .iter()
+        .filter(|id| moving.contains(*id))
+        .count();
+    let editor_after: Vec<Uuid> = editor_siblings
+        .iter()
+        .copied()
+        .filter(|id| !moving.contains(id))
+        .collect();
+    let insert_editor = at.saturating_sub(removed_before).min(editor_after.len());
+    let next_stationary = editor_after.get(insert_editor).copied();
+    let prev_stationary = insert_editor
+        .checked_sub(1)
+        .and_then(|idx| editor_after.get(idx).copied());
+    let mut after: Vec<Uuid> = before
+        .iter()
+        .copied()
+        .filter(|id| !dom_moving.contains(id))
+        .collect();
+    let dom_insert = if let Some(anchor) = next_stationary {
+        let anchor_set = if layers.logical_members(anchor).is_some() {
+            layers.editor_subtree(&[anchor]).unwrap_or_default()
+        } else {
+            BTreeSet::from([anchor])
+        };
+        after
+            .iter()
+            .position(|id| anchor_set.contains(id))
+            .unwrap_or(after.len())
+    } else if let Some(anchor) = prev_stationary {
+        let anchor_set = if layers.logical_members(anchor).is_some() {
+            layers.editor_subtree(&[anchor]).unwrap_or_default()
+        } else {
+            BTreeSet::from([anchor])
+        };
+        after
+            .iter()
+            .rposition(|id| anchor_set.contains(id))
+            .map_or(after.len(), |idx| idx + 1)
+    } else {
+        after.len()
+    };
+    after.splice(
+        dom_insert..dom_insert,
+        before.iter().copied().filter(|id| dom_moving.contains(id)),
+    );
+    after
 }
 
 fn layers_search_is_empty(
     query: &str,
     has_boundaries: bool,
+    has_views: bool,
     has_references: bool,
     has_linked: bool,
     has_pointers: bool,
 ) -> bool {
-    !query.is_empty() && !has_boundaries && !has_references && !has_linked && !has_pointers
+    !query.is_empty()
+        && !has_boundaries
+        && !has_views
+        && !has_references
+        && !has_linked
+        && !has_pointers
 }
 
 fn pointer_display_label(comment: &str, from_name: &str, to_name: &str) -> String {

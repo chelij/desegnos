@@ -22,7 +22,6 @@ impl Project {
             .map(|(page, _, element)| (page, element))
     }
 
-    /// Finds a stored layer and its exact layout.
     pub fn element_with_size(&self, id: Uuid) -> Option<(&Page, &PageSize, &Element)> {
         self.pages.iter().find_map(|page| {
             page.sizes.iter().find_map(|size| {
@@ -50,6 +49,53 @@ impl Project {
                 let (page, size) = layouts.next()?;
                 layouts.next().is_none().then_some((page, size.id))
             })
+    }
+
+    pub(crate) fn resolve_layer_layout(
+        &self,
+        page_id: Uuid,
+        explicit_size: Option<Uuid>,
+        id: Uuid,
+    ) -> Option<Uuid> {
+        let page = self.page(page_id).ok()?;
+        let has_in_size = |size: &crate::PageSize| {
+            find_element(&size.elements(), id).is_some() || Self::document_layout_has_layer(size, id)
+        };
+        if let Some(size_id) = explicit_size {
+            return page.size(size_id).filter(|s| has_in_size(s)).map(|s| s.id);
+        }
+        let base_id = page.base_size_id();
+        if page.size(base_id).is_some_and(has_in_size) {
+            return Some(base_id);
+        }
+        page.sizes.iter().find(|s| has_in_size(s)).map(|s| s.id)
+    }
+
+    pub(crate) fn any_layout_owner(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
+        if let Some(unique) = self.layout_owner(id) {
+            return Some(unique);
+        }
+        let mut matched_page: Option<Uuid> = None;
+        let mut preferred_size: Option<Uuid> = None;
+        for page in &self.pages {
+            let base_id = page.base_size_id();
+            for size in &page.sizes {
+                if Self::document_layout_has_layer(size, id)
+                    || find_element(&size.elements(), id).is_some()
+                {
+                    if let Some(prev_page) = matched_page
+                        && prev_page != page.id
+                    {
+                        return None;
+                    }
+                    matched_page = Some(page.id);
+                    if preferred_size.is_none() || size.id == base_id {
+                        preferred_size = Some(size.id);
+                    }
+                }
+            }
+        }
+        matched_page.zip(preferred_size)
     }
 
     pub(crate) fn document_layout_has_layer(layout: &crate::PageSize, id: Uuid) -> bool {
@@ -106,8 +152,6 @@ impl Project {
         Ok(&mut *roots)
     }
 
-    /// Layer identity in an authored file is the (page, layout, hook) tuple.
-    /// A repeated hook on a sibling layout is not part of this subtree.
     pub fn element_subtree_ids_in_layout(&self, page_id: Uuid, size_id: Uuid, id: Uuid) -> BTreeSet<Uuid> {
         let Ok(page) = self.page(page_id) else { return BTreeSet::new() };
         let Some(size) = page.size(size_id) else { return BTreeSet::new() };
@@ -151,7 +195,7 @@ impl Project {
                 let mut path = Vec::new();
                 collect_nested_ids(location.instance, node, &mut path, &mut ids);
             }
-        } else if let Some((page, size)) = self.layout_owner(element_id)
+        } else if let Some((page, size)) = self.any_layout_owner(element_id)
             && let Some(index) = self.page(page).ok().and_then(|page| page.size(size))
                 .and_then(|layout| layout.document_source())
                 .and_then(|code| code.layer_index().ok())
@@ -177,8 +221,6 @@ impl Project {
         }
     }
 
-    /// Ephemeral Properties preview. The adopted source is already validated;
-    /// these enum values cannot change structure, IDs, URLs or asset ownership.
     pub fn preview_text_alignment(
         &self,
         targets: &[(Uuid, Uuid, Uuid)],
@@ -298,13 +340,16 @@ impl Project {
         let (html, css) = crate::web_codegen::document_insert_fragment(self, page, &base, &elements, &parent_layout)?;
         let mut transaction = crate::DocTransaction::begin(&base);
         transaction.edit_code(|code| {
-            if let Some(sibling) = siblings.get(index) {
+            if parent_id.is_none() {
+                insert_root_document_html(&mut code.html, &html, siblings, index)?;
+            } else if let Some(sibling) = siblings.get(index) {
                 let slices = crate::focused_page_html(&code.html, &[*sibling]);
                 let [slice] = slices.as_slice() else { return Err(Error("This sibling no longer exists.".into())); };
                 let start = slice.element.as_ptr() as usize - code.html.as_ptr() as usize;
                 code.html.insert_str(start, &html);
             } else {
-                insert_pasted_html_snippet(&mut code.html, &html, None, parent_id);
+                let after_sibling = siblings.last().copied();
+                insert_pasted_html_snippet(&mut code.html, &html, after_sibling, parent_id);
             }
             append_css_block(&mut code.css, &css);
             let after = crate::SharedPageCode::new(code.clone()).layer_index()?;
@@ -424,8 +469,6 @@ impl Project {
         patches: Vec<ElementPatch>,
     ) -> Result<Option<Uuid>> {
         ensure(!patches.is_empty(), "Choose a layer to change.")?;
-        // Validate ownership up front. A claimed size must never redirect an ID
-        // belonging to a different layout, including within a batched edit.
         let targets = patches
             .iter()
             .map(|patch| self.edit_layout_id(page_id, patch.size_id, [patch.id]))
@@ -515,7 +558,6 @@ impl Project {
                         }
                         let mut layout_hooks = (!changes.is_empty() && !content.changed() && instances.len() > 1)
                             .then(|| crate::authored_geometry::HtmlHookIndex::parse(&code.html));
-                        // Sharing linked content is intentional; leave all other layers alone.
                         for root in instances {
                             let id = if location.path.is_empty() { root }
                                 else { crate::elements::nested_element_id(root, &location.path) };
@@ -559,8 +601,6 @@ impl Project {
                 let mut document = crate::DocTransaction::begin(code);
                 document.set_layer_lock(id, locked)?;
                 let committed = document.commit(code)?;
-                // Keep the old editor's projection for now. The authored value
-                // in PageCode is the source; the element is not edited separately.
                 target.locked = committed
                     .layer_index()?
                     .get(id)
@@ -641,6 +681,8 @@ impl Project {
     ) -> Result<()> {
         let layout = self.page(page)?.size(size).ok_or_else(|| Error("This document no longer exists.".into()))?;
         let old_code = layout.code().ok_or_else(|| Error("This layout has no source.".into()))?.clone();
+        let layers = old_code.layer_index()?;
+        ensure(!layers.locked_by_ancestry(id), "Unlock this layer before changing its component overrides.")?;
         let index = crate::DocumentComponentIndex::from_code(self, &old_code)?;
         let binding = index.instance(id).ok_or_else(|| Error("Only a component instance has overrides.".into()))?;
         let definition = self.linked.get(&binding.definition)
@@ -650,6 +692,42 @@ impl Project {
         let before = crate::elements::resolved_instance(&view, definition);
         view.meta.component_overrides = overrides.clone();
         let after = crate::elements::resolved_instance(&view, definition);
+        for (subject, slot_binding) in index.subjects(id) {
+            let resolve_node = |root: &Element| -> Result<Element> {
+                let mut element = root;
+                for &at in &slot_binding.path {
+                    element = element.children.get(at)
+                        .ok_or_else(|| Error("A component slot changed before the override was applied.".into()))?;
+                }
+                Ok(element.clone())
+            };
+            let old = resolve_node(&before)?;
+            let new = resolve_node(&after)?;
+            let override_entry_changed = match slot_binding.slot {
+                Some(slot_id) => binding.overrides.children.get(&slot_id) != overrides.children.get(&slot_id),
+                None => {
+                    binding.overrides.text != overrides.text
+                        || binding.overrides.fill != overrides.fill
+                        || binding.overrides.text_color != overrides.text_color
+                        || binding.overrides.stroke_color != overrides.stroke_color
+                        || binding.overrides.link != overrides.link
+                        || binding.overrides.image != overrides.image
+                        || binding.overrides.visible != overrides.visible
+                }
+            };
+            let node_changed = old.text != new.text
+                || old.url != new.url
+                || old.image != new.image
+                || old.visible != new.visible
+                || !inspector_style_diff(&old, &new).is_empty()
+                || (overrides.is_empty() && old.style.fill != new.style.fill);
+            if (override_entry_changed || node_changed) && layers.locked_by_ancestry(subject) {
+                return Err(Error(
+                    "Unlock every locked layer inside this component before changing or resetting its overrides."
+                        .into(),
+                ));
+            }
+        }
         let mut transaction = crate::DocTransaction::begin(&old_code);
         transaction.edit_code(|code| {
             for (subject, binding) in index.subjects(id) {
@@ -675,9 +753,10 @@ impl Project {
                 ));
                 AuthoredContent::for_patch(&old, &patch, image_path)
                     .with_document_role(&old_code,subject).apply(code, subject)?;
-                let mut css = inspector_changes(
-                    crate::web_codegen::sidebar_style(&old), crate::web_codegen::sidebar_style(&new),
-                );
+                let mut css = inspector_style_diff(&old, &new);
+                if overrides.is_empty() && old.style.fill != new.style.fill && !css.contains_key("background-image") {
+                    css.insert("background-image".into(), None);
+                }
                 if old.visible != new.visible {
                     css.remove("visibility");
                     code.html = crate::code_index::with_editor_visibility(&code.html, subject, new.visible)?;
@@ -702,9 +781,6 @@ impl Project {
         let Some(binding) = index.binding(id).cloned() else { return Ok(None) };
         let definition = index.instance(binding.instance)
             .ok_or_else(|| Error("This component instance no longer exists.".into()))?.definition;
-        // A shared edit may need to retire an old instance on another
-        // layout. Project every affected owner before any definition write;
-        // the outer command keeps this and the edit in one Undo snapshot.
         let legacy_owners: Vec<_> = self.pages.iter().flat_map(|page|
             page.sizes.iter().filter(|layout| crate::elements::tree_has_link(&layout.elements(), definition))
                 .map(|layout|(page.id,layout.id))
@@ -724,6 +800,40 @@ impl Project {
         } else { Ok(master) }
     }
 
+    fn refresh_linked_canonical_source(&mut self, definition: Uuid, preferred: Option<(Uuid, Uuid, Uuid)>) {
+        let donor = preferred
+            .filter(|&(p, s, id)| {
+                self.page(p)
+                    .ok()
+                    .and_then(|pg| pg.size(s))
+                    .and_then(|l| l.code())
+                    .and_then(|c| crate::DocumentComponentIndex::from_code(self, c).ok())
+                    .and_then(|idx| idx.instance(id).cloned())
+                    .is_some_and(|inst| inst.definition == definition && inst.overrides.is_empty())
+            })
+            .or_else(|| {
+                for pg in &self.pages {
+                    for sz in &pg.sizes {
+                        let Some(code) = sz.code() else { continue };
+                        let Ok(idx) = crate::DocumentComponentIndex::from_code(self, code) else { continue };
+                        if let Some(inst) = idx
+                            .instances()
+                            .find(|i| i.definition == definition && i.overrides.is_empty())
+                        {
+                            return Some((pg.id, sz.id, inst.id));
+                        }
+                    }
+                }
+                None
+            });
+        if let Some((p, s, id)) = donor
+            && let Ok(Some(bundle)) = self.capture_authored_copy(&[(p, s, id)])
+            && let Some(def) = self.linked.get_mut(&definition)
+        {
+            def.master.meta.component_source = Some(bundle);
+        }
+    }
+
     fn share_document_component_text(
         &mut self, page: Uuid, size: Uuid, id: Uuid, after: &str,
     ) -> Result<bool> {
@@ -737,6 +847,7 @@ impl Project {
             self.apply_document_draft(draft)?;
         }
         self.linked_node_mut(definition, &binding.path)?.text = after.to_owned();
+        self.refresh_linked_canonical_source(definition, Some((page, size, binding.instance)));
         Ok(true)
     }
 
@@ -753,7 +864,7 @@ impl Project {
             if let Some(geometry) = geometry
                 && let Some(code) = layout.code().filter(|code| code.has_container_queries())
             {
-                current.style = crate::CascadeLens::from_shared(code, f64::from(layout.width))
+                current.style = crate::CascadeLens::for_project(project, code, f64::from(layout.width))
                     .with_container_geometry(geometry).element_style(id, &current.style);
             }
             Ok::<_, Error>(current)
@@ -792,8 +903,7 @@ impl Project {
             shared.fill = style.fill.clone();
             shared.references.fill = style.references.fill;
         }
-        // Do not layer a second per-instance override over the shared change.
-        // The selected instance can still have an intentional override.
+        self.refresh_linked_canonical_source(definition, Some((page, size, binding.instance)));
         let current = layer(self)?;
         if text {
             style.text_style.color = current.style.text_style.color;
@@ -851,8 +961,6 @@ impl Project {
                         other.parent == source.parent && other.order < source.order
                     }).count();
                     let before = entry.children.get(source.order.saturating_sub(earlier_hidden)).and_then(|&next| {
-                        // Do not insert beside a hook nested in an untagged
-                        // wrapper: the archive belongs directly to its parent.
                         let parsed = dom.select(&format!(r#"[data-d="{next}"],[data-desegnos-id="{next}"]"#));
                         let next_node = parsed.nodes().first()?;
                         let physical = next_node.parent()?;
@@ -895,7 +1003,63 @@ impl Project {
         }
         let layers = document.layer_index()?;
         let owner = layers.get(patch.id).ok_or_else(|| Error("This document layer no longer exists.".into()))?;
-        let document_icon=owner.ui_icon;
+        if owner.virtual_group {
+            ensure(owner.editor_locked != Some(true) || patch.locked == Some(false),
+                "Unlock this layer before changing it.")?;
+            ensure(layers.editor_parent(patch.id).is_none_or(|parent| !layers.locked_by_ancestry(parent)),
+                "Unlock the layer's parent before changing it.")?;
+            ensure(
+                patch.rect.is_none()
+                    && patch.rotation.is_none()
+                    && patch.style.is_none()
+                    && patch.text.is_none()
+                    && patch.url.is_none()
+                    && patch.path.is_none()
+                    && patch.source.is_none()
+                    && patch.language.is_none()
+                    && patch.image.is_none()
+                    && patch.layout.is_none(),
+                "Edit a group's layers individually or convert it to a Stack to style the group container.",
+            )?;
+            let id = patch.id;
+            let mut before = crate::document_layers::editor_document_layer(self, layout, id)?;
+            let rename = patch.name.is_some();
+            let lock = patch.locked.is_some();
+            let visibility = patch.visible.is_some();
+            let ratio_lock = patch.aspect_ratio_locked;
+            let update_image_note = patch.image_source.is_some();
+            patch.apply(&mut before)?;
+            let source = layout.code().expect("document layout").clone();
+            if rename || lock || visibility || ratio_lock.is_some() {
+                let mut metadata = source.private_layer_metadata().clone();
+                let properties = metadata.entry(id).or_default();
+                if properties.kind.is_none() {
+                    properties.kind = Some("group".into());
+                }
+                if rename {
+                    properties.label = Some(before.name.unwrap_or_default());
+                }
+                if lock {
+                    properties.locked = Some(before.locked);
+                }
+                if visibility {
+                    properties.visible = Some(before.visible);
+                    properties.logical_hidden = Some(!before.visible);
+                }
+                if let Some(locked) = ratio_lock {
+                    properties.aspect_ratio_locked = locked.then_some(true);
+                }
+                let mut transaction = crate::DocTransaction::begin(&source);
+                transaction.replace_private_layer_metadata(metadata)?;
+                self.commit_layout_document(page, size, &source, transaction)?;
+            }
+            if update_image_note {
+                self.document_layer_notes.entry(size).or_default().entry(id).or_default()
+                    .image_source = before.meta.image_source;
+            }
+            return Ok(());
+        }
+        let _owner_ui_icon = owner.ui_icon;
         let managed_embed = owner.embed_page.is_some();
         let isolated_name = owner.isolated_name;
         let private = document.private_layer_metadata().get(&patch.id);
@@ -928,6 +1092,7 @@ impl Project {
             "This layer property must be edited through its document source.",
         )?;
         let mut before = crate::document_layers::editor_document_layer(self, layout, id)?;
+        let document_icon = owner.ui_icon || before.meta.document_icon;
         let style_geometry = patch.document_style_containers.take();
         if let Some(geometry) = style_geometry.as_ref() {
             let source = layout.code().filter(|code| code.has_container_queries())
@@ -938,14 +1103,11 @@ impl Project {
                     .all(|containers| containers.len() <= 64 && containers.iter()
                         .all(|container| container.width.is_finite() && container.width >= 0.)),
                 "Invalid inspected container geometry.")?;
-            // Diff against the *same* resting projection used by Properties.
-            // In particular, a static default of 1 must not turn a deliberate
-            // browser-measured opacity .6 -> 1 into an empty CSS edit.
             let underlying=crate::document_box_stroke_base(source,id);
             let vector=document_icon||matches!(before.kind,ElementKind::Path{..}|ElementKind::Line);
             let stroke=before.style.stroke.clone();let pin=before.style.references.stroke;
             let fill=before.style.fill.clone();let fill_pin=before.style.references.fill;
-            before.style = crate::CascadeLens::from_shared(underlying.as_ref().unwrap_or(source), layout_width)
+            before.style = crate::CascadeLens::for_project(self, underlying.as_ref().unwrap_or(source), layout_width)
                 .with_container_geometry(geometry).element_style(id, &before.style);
             if vector{before.style.stroke=stroke;before.style.references.stroke=pin;}
             if document_icon{before.style.fill=fill;before.style.references.fill=fill_pin;}
@@ -957,27 +1119,74 @@ impl Project {
         }
         let mut content = AuthoredContent::for_patch(&before, &patch, image_path)
             .with_document_role(layout.document_source().expect("document layout"),id);
+        let wrote_multiline_plain_text = content
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains('\n'))
+            && !matches!(
+                before.kind,
+                ElementKind::Input { .. }
+                    | ElementKind::Select { .. }
+                    | ElementKind::Textarea
+                    | ElementKind::Code { .. }
+            );
         let embed_address = if managed_embed { content.address.take() } else { None };
         let mut after = before.clone();
         let update_image_note = patch.image_source.is_some();
         let rename = patch.name.is_some();
         let lock = patch.locked.is_some();
         let visibility = patch.visible.is_some();
+        let ratio_lock = patch.aspect_ratio_locked;
         let rotation = patch.rotation;
         let edits_snippet = patch.source.is_some() || patch.language.is_some();
         patch.apply(&mut after)?;
-        let mut css = inspector_changes(
-            crate::web_codegen::sidebar_style(&before), crate::web_codegen::sidebar_style(&after),
-        );
-        // Hidden is an HTML state in a document layout, not a second CSS
-        // visibility rule which could make a subsequent unhide ineffective.
+        let mut css = inspector_style_diff(&before, &after);
         if visibility {
             css.remove("visibility");
             css.remove("display");
             css.remove("--desegnos-initial-display");
         }
         if let Some(rotation) = rotation {
-            css.insert("rotate".into(), Some(format!("{rotation}deg")));
+            let code = layout.code().expect("document layout");
+            let lens = crate::CascadeLens::for_project(self, code, layout_width);
+            let rest_tf = lens.get(id, crate::CascadeState::Default, "transform");
+            let rest_rot = lens.get(id, crate::CascadeState::Default, "rotate");
+            let has_any_transform_rule = rest_tf.is_some()
+                || crate::css_ast::has_state_dependent_property_for_element(
+                    &code.html,
+                    &code.css,
+                    id,
+                    "transform",
+                    layout_width,
+                );
+            let rewritten_tf = match rest_tf {
+                Some(ref decl) => rewrite_rest_transform_rotation(
+                    &decl.raw_value,
+                    &decl.resolved_value,
+                    rotation,
+                    has_any_transform_rule,
+                )?,
+                None => None,
+            };
+            let next_tf = rewritten_tf.or_else(|| {
+                has_any_transform_rule.then(|| {
+                    if rotation.abs() > 1e-6 {
+                        format!("rotate({rotation}deg)")
+                    } else {
+                        "none".into()
+                    }
+                })
+            });
+            if let Some(next_tf) = next_tf {
+                css.insert("transform".into(), Some(next_tf));
+                if rest_rot.is_some() {
+                    css.insert("rotate".into(), Some("0deg".into()));
+                } else {
+                    css.insert("rotate".into(), None);
+                }
+            } else {
+                css.insert("rotate".into(), Some(format!("{rotation}deg")));
+            }
         }
         if (after.style.flip_x, after.style.flip_y) != (before.style.flip_x, before.style.flip_y) {
             css.insert("scale".into(), Some(format!("{} {}",
@@ -1098,7 +1307,6 @@ impl Project {
                         &code.html, &code.css, id, DISPLAY_TOKEN, layout_width,
                     ).is_some()
                 {
-                    // Restore only an existing generated display token.
                     css.insert(DISPLAY_TOKEN.into(),
                         crate::web_codegen::sidebar_style(&after).get(DISPLAY_TOKEN).cloned());
                 }
@@ -1110,19 +1318,507 @@ impl Project {
                 css.remove("filter");
                 crate::document_effects::patch_document_filter_with_geometry(self, code, &before, &after, layout_width,style_geometry.as_ref())?;
             }
+            if before.style.backdrop_blur != after.style.backdrop_blur {
+                let shared_now = crate::SharedPageCode::new(code.clone());
+                let mut chain = crate::document_effects::CssFilterChain::parse_for_project(
+                    Some(self),
+                    &shared_now,
+                    id,
+                    layout_width,
+                    "backdrop-filter",
+                    Some("-webkit-backdrop-filter"),
+                    style_geometry.as_ref(),
+                )?;
+                chain.set_blur_px(
+                    after.style.backdrop_blur,
+                    crate::document_effects::VarFilterPolicy::PreserveTokenOrRefuse,
+                )?;
+                let composed = chain.to_css();
+                css.insert("backdrop-filter".into(), Some(composed.clone()));
+                css.insert("-webkit-backdrop-filter".into(), Some(composed));
+            }
+            if before.style.padding != after.style.padding
+                && let (Some(bp), Some(ap)) = (before.style.padding, after.style.padding)
+            {
+                let side_diffs = [
+                    ("padding-top", bp.top, ap.top),
+                    ("padding-right", bp.right, ap.right),
+                    ("padding-bottom", bp.bottom, ap.bottom),
+                    ("padding-left", bp.left, ap.left),
+                ];
+                let changed_count = side_diffs
+                    .iter()
+                    .filter(|(_, b, a)| (*b - *a).abs() > 1e-6)
+                    .count();
+                if changed_count > 0 && changed_count < 4 {
+                    css.remove("padding");
+                    for (prop, b, a) in side_diffs {
+                        if (b - a).abs() > 1e-6 {
+                            let rounded = (a * 100.0).round() / 100.0;
+                            let val = if (rounded - rounded.round()).abs() < 1e-6 {
+                                format!("{}px", rounded.round() as i64)
+                            } else {
+                                format!("{rounded}px")
+                            };
+                            css.insert(prop.into(), Some(val));
+                        } else {
+                            css.remove(prop);
+                        }
+                    }
+                }
+            }
+            if after.style.stroke.sides.is_all()
+                && let Some(Some(border_val)) = css.get("border").cloned()
+            {
+                for side_prop in ["border-top", "border-right", "border-bottom", "border-left"] {
+                    if css.get(side_prop).is_some_and(|v| v.is_none() || v.as_deref() == Some("none")) {
+                        css.insert(side_prop.into(), Some(border_val.clone()));
+                    }
+                }
+            }
+            let text_color_changed = before.style.text_style.color != after.style.text_style.color;
+            let box_fill_changed = before.style.fill != after.style.fill
+                || before.style.references.fill != after.style.references.fill;
+            if text_color_changed || box_fill_changed {
+                let shared_now = crate::SharedPageCode::new(code.clone());
+                let lens = crate::CascadeLens::for_project(self, &shared_now, layout_width);
+                let clip_decl = lens
+                    .get(id, crate::CascadeState::Default, "background-clip")
+                    .or_else(|| lens.get(id, crate::CascadeState::Default, "-webkit-background-clip"));
+                let clip_layers: Vec<String> = clip_decl
+                    .as_ref()
+                    .map(|d| {
+                        crate::css_ast::split_top_level_commas(&d.resolved_value)
+                            .into_iter()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let has_text_clip = clip_layers.iter().any(|c| c == "text");
+                let transparent_fill = lens
+                    .get(id, crate::CascadeState::Default, "-webkit-text-fill-color")
+                    .is_some_and(|d| d.resolved_value.trim().eq_ignore_ascii_case("transparent"));
+                let raw_img_decl = lens.get(id, crate::CascadeState::Default, "background-image");
+                let raw_img = raw_img_decl
+                    .as_ref()
+                    .map(|d| d.raw_value.as_str())
+                    .unwrap_or("");
+                let resolved_img = raw_img_decl
+                    .as_ref()
+                    .map(|d| d.resolved_value.as_str())
+                    .unwrap_or("");
+                let split_non_empty = |val: &str| -> Vec<String> {
+                    if val.trim().is_empty() || val.trim().eq_ignore_ascii_case("none") {
+                        Vec::new()
+                    } else {
+                        crate::css_ast::split_top_level_commas(val)
+                            .into_iter()
+                            .map(|s| s.trim().to_owned())
+                            .collect()
+                    }
+                };
+                let raw_img_layers = split_non_empty(raw_img);
+                let resolved_img_layers = split_non_empty(resolved_img);
+                let whole_list_var_multi = raw_img_layers.len() != resolved_img_layers.len()
+                    && resolved_img_layers.len() > 1
+                    && has_text_clip;
+                if whole_list_var_multi {
+                    return Err(Error(
+                        "This multi-layer background comes from a single CSS variable and cannot be partially edited here without breaking its token link. Edit it in Code."
+                            .into(),
+                    ));
+                }
+                let img_layers: Vec<String> =
+                    if raw_img_layers.len() == resolved_img_layers.len() || resolved_img_layers.is_empty() {
+                        raw_img_layers
+                    } else {
+                        resolved_img_layers
+                    };
+                let is_transparent_placeholder = |s: &str| {
+                    let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    if compact.eq_ignore_ascii_case("linear-gradient(transparent,transparent)") {
+                        return true;
+                    }
+                    crate::elements::CssGradient::parse(s).is_some_and(|g| {
+                        !g.stops.is_empty()
+                            && g.stops.iter().all(|st| {
+                                let c = st.color.trim();
+                                c.eq_ignore_ascii_case("transparent")
+                                    || (c.starts_with('#') && c.len() == 9 && c.ends_with("00"))
+                                    || c.eq_ignore_ascii_case("rgba(0,0,0,0)")
+                                    || c.eq_ignore_ascii_case("rgba(0, 0, 0, 0)")
+                            })
+                    })
+                };
+                let has_visible_bg_color = lens
+                    .get(id, crate::CascadeState::Default, "background-color")
+                    .is_some_and(|d| {
+                        let v = d.resolved_value.trim().to_ascii_lowercase();
+                        !v.is_empty()
+                            && v != "transparent"
+                            && v != "rgba(0, 0, 0, 0)"
+                            && v != "#0000"
+                            && v != "#00000000"
+                    })
+                    || before.style.fill.as_deref().is_some_and(|f| {
+                        !f.trim().is_empty()
+                            && !f.eq_ignore_ascii_case("transparent")
+                            && !f.to_ascii_lowercase().contains("gradient(")
+                    });
+
+                if text_color_changed {
+                    let is_gradient_text_after = after
+                        .style
+                        .text_style
+                        .color
+                        .to_ascii_lowercase()
+                        .contains("gradient(");
+
+                    if !box_fill_changed {
+                        css.remove("background");
+                        css.remove("background-color");
+                    }
+
+                    if is_gradient_text_after {
+                        css.remove("background");
+                        let next_grad = after.style.text_style.color.trim().to_owned();
+                        css.insert("-webkit-text-fill-color".into(), Some("transparent".into()));
+                        css.insert("color".into(), Some("transparent".into()));
+                        if has_text_clip && !img_layers.is_empty() {
+                            let mut next_imgs = Vec::with_capacity(img_layers.len());
+                            let mut next_clips = Vec::with_capacity(img_layers.len());
+                            for (i, img) in img_layers.iter().enumerate() {
+                                let clip_for_i = clip_layers
+                                    .get(i % clip_layers.len())
+                                    .map(String::as_str)
+                                    .unwrap_or("border-box");
+                                if clip_for_i == "text" {
+                                    next_imgs.push(next_grad.clone());
+                                    next_clips.push("text".to_owned());
+                                } else {
+                                    next_imgs.push(img.clone());
+                                    next_clips.push(clip_for_i.to_owned());
+                                }
+                            }
+                            let joined_clips = next_clips.join(", ");
+                            css.insert("background-image".into(), Some(next_imgs.join(", ")));
+                            css.insert("background-clip".into(), Some(joined_clips.clone()));
+                            css.insert("-webkit-background-clip".into(), Some(joined_clips));
+                        } else if !img_layers.is_empty() {
+                            let box_count = img_layers.len();
+                            let mut next_imgs = vec![next_grad];
+                            next_imgs.extend(img_layers.iter().cloned());
+                            let mut next_clips = vec!["text".to_owned()];
+                            for i in 0..box_count {
+                                let c = if clip_layers.is_empty() {
+                                    "border-box".to_owned()
+                                } else {
+                                    clip_layers[i % clip_layers.len()].clone()
+                                };
+                                next_clips.push(c);
+                            }
+                            let joined_clips = next_clips.join(", ");
+                            css.insert("background-image".into(), Some(next_imgs.join(", ")));
+                            css.insert("background-clip".into(), Some(joined_clips.clone()));
+                            css.insert("-webkit-background-clip".into(), Some(joined_clips));
+                            for (prop, default_val) in [
+                                ("background-size", "auto"),
+                                ("background-position", "0% 0%"),
+                                ("background-position-x", "0%"),
+                                ("background-position-y", "0%"),
+                                ("background-repeat", "repeat"),
+                                ("background-origin", "padding-box"),
+                                ("background-attachment", "scroll"),
+                                ("background-blend-mode", "normal"),
+                            ] {
+                                if let Some(d) = lens.get(id, crate::CascadeState::Default, prop) {
+                                    let parts = crate::css_ast::split_top_level_commas(&d.raw_value);
+                                    if parts.len() > 1 {
+                                        let mut padded = Vec::with_capacity(box_count + 1);
+                                        padded.push(default_val.to_owned());
+                                        for i in 0..box_count {
+                                            padded.push(parts[i % parts.len()].trim().to_owned());
+                                        }
+                                        css.insert(prop.into(), Some(padded.join(", ")));
+                                    }
+                                }
+                            }
+                        } else if has_visible_bg_color {
+                            css.insert(
+                                "background-image".into(),
+                                Some(format!("{next_grad}, linear-gradient(transparent, transparent)")),
+                            );
+                            css.insert("background-clip".into(), Some("text, border-box".into()));
+                            css.insert("-webkit-background-clip".into(), Some("text, border-box".into()));
+                        } else {
+                            css.insert("background-image".into(), Some(next_grad));
+                            css.insert("background-clip".into(), Some("text".into()));
+                            css.insert("-webkit-background-clip".into(), Some("text".into()));
+                        }
+                    } else if has_text_clip || transparent_fill {
+                        css.insert("-webkit-text-fill-color".into(), Some("currentcolor".into()));
+                        if has_text_clip {
+                            let mut kept_indices = Vec::new();
+                            let mut kept_imgs = Vec::new();
+                            let mut kept_clips = Vec::new();
+                            for (i, img) in img_layers.iter().enumerate() {
+                                let c = clip_layers
+                                    .get(i % clip_layers.len())
+                                    .map(String::as_str)
+                                    .unwrap_or("border-box");
+                                if c != "text" && !is_transparent_placeholder(img) {
+                                    kept_indices.push(i);
+                                    kept_imgs.push(img.clone());
+                                    kept_clips.push(c.to_owned());
+                                }
+                            }
+                            if !kept_imgs.is_empty() {
+                                if kept_imgs
+                                    .iter()
+                                    .any(|img| crate::authored_geometry::has_css_var_function(img))
+                                    && kept_imgs.len() != img_layers.len()
+                                {
+                                    if raw_img_decl.as_ref().is_some_and(|d| {
+                                        crate::authored_geometry::has_css_var_function(&d.resolved_value)
+                                    }) {
+                                        return Err(Error(
+                                            "This multi-layer gradient uses an unresolved CSS variable. Edit it in Code."
+                                                .into(),
+                                        ));
+                                    }
+                                }
+                                let clips_str = kept_clips.join(", ");
+                                css.insert("background-clip".into(), Some(clips_str.clone()));
+                                css.insert("-webkit-background-clip".into(), Some(clips_str));
+                                css.insert("background-image".into(), Some(kept_imgs.join(", ")));
+                                for prop in [
+                                    "background-size",
+                                    "background-position",
+                                    "background-position-x",
+                                    "background-position-y",
+                                    "background-repeat",
+                                    "background-origin",
+                                    "background-attachment",
+                                    "background-blend-mode",
+                                ] {
+                                    if let Some(d) = lens.get(id, crate::CascadeState::Default, prop) {
+                                        let parts =
+                                            crate::css_ast::split_top_level_commas(&d.raw_value);
+                                        if parts.len() > 1 {
+                                            let reindexed: Vec<String> = kept_indices
+                                                .iter()
+                                                .map(|&idx| parts[idx % parts.len()].trim().to_owned())
+                                                .collect();
+                                            css.insert(prop.into(), Some(reindexed.join(", ")));
+                                        }
+                                    }
+                                }
+                            } else {
+                                css.insert("background-clip".into(), Some("border-box".into()));
+                                css.insert("-webkit-background-clip".into(), Some("border-box".into()));
+                                if after.style.fill.is_none() || has_visible_bg_color {
+                                    css.insert("background-image".into(), Some("none".into()));
+                                }
+                            }
+                        }
+                    }
+                } else if box_fill_changed && has_text_clip && !img_layers.is_empty() {
+                    css.remove("background");
+                    let text_entries: Vec<(usize, String)> = img_layers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, img)| {
+                            let c = clip_layers
+                                .get(i % clip_layers.len())
+                                .map(String::as_str)
+                                .unwrap_or("border-box");
+                            (c == "text").then(|| (i, img.clone()))
+                        })
+                        .collect();
+                    if !text_entries.is_empty() {
+                        let next_fill = after
+                            .style
+                            .references
+                            .fill
+                            .map(|rid| format!("var(--colour-{rid})"))
+                            .or_else(|| after.style.fill.clone());
+                        match next_fill {
+                            Some(val) if val.to_ascii_lowercase().contains("gradient(") => {
+                                let mut next_imgs: Vec<String> =
+                                    text_entries.iter().map(|(_, img)| img.clone()).collect();
+                                let mut next_clips = vec!["text".to_owned(); text_entries.len()];
+                                next_imgs.push(val);
+                                next_clips.push("border-box".to_owned());
+                                let clips_str = next_clips.join(", ");
+                                css.insert("background-image".into(), Some(next_imgs.join(", ")));
+                                css.insert("background-clip".into(), Some(clips_str.clone()));
+                                css.insert("-webkit-background-clip".into(), Some(clips_str));
+                                css.insert("background-color".into(), Some("transparent".into()));
+                            }
+                            Some(solid_val) => {
+                                let mut next_imgs: Vec<String> =
+                                    text_entries.iter().map(|(_, img)| img.clone()).collect();
+                                let mut next_clips = vec!["text".to_owned(); text_entries.len()];
+                                next_imgs.push("linear-gradient(transparent, transparent)".to_owned());
+                                next_clips.push("border-box".to_owned());
+                                let clips_str = next_clips.join(", ");
+                                css.insert("background-image".into(), Some(next_imgs.join(", ")));
+                                css.insert("background-clip".into(), Some(clips_str.clone()));
+                                css.insert("-webkit-background-clip".into(), Some(clips_str));
+                                css.insert("background-color".into(), Some(solid_val));
+                            }
+                            None => {
+                                let next_imgs: Vec<String> =
+                                    text_entries.iter().map(|(_, img)| img.clone()).collect();
+                                let next_clips = vec!["text".to_owned(); text_entries.len()];
+                                let clips_str = next_clips.join(", ");
+                                css.insert("background-image".into(), Some(next_imgs.join(", ")));
+                                css.insert("background-clip".into(), Some(clips_str.clone()));
+                                css.insert("-webkit-background-clip".into(), Some(clips_str));
+                                css.insert("background-color".into(), Some("transparent".into()));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(Some(next_shadow_css)) = css.get("box-shadow").cloned()
+                && next_shadow_css != "none"
+            {
+                let shared_now = crate::SharedPageCode::new(code.clone());
+                let lens = crate::CascadeLens::for_project(self, &shared_now, layout_width);
+                if let Some(raw_shadow_decl) =
+                    lens.get(id, crate::CascadeState::Default, "box-shadow")
+                    && crate::authored_geometry::has_css_var_function(&raw_shadow_decl.raw_value)
+                {
+                    let raw_parts = crate::css_ast::split_top_level_commas(&raw_shadow_decl.raw_value);
+                    let next_parts = crate::css_ast::split_top_level_commas(&next_shadow_css);
+                    let collect_shadows = |st: &crate::ElementStyle| -> Vec<crate::ElementShadow> {
+                        let mut list = Vec::new();
+                        if st.shadow.color.is_some() {
+                            list.push(st.shadow.clone());
+                        }
+                        list.extend(st.shadows.iter().filter(|s| s.color.is_some()).cloned());
+                        list
+                    };
+                    let before_list = collect_shadows(&before.style);
+                    let after_list = collect_shadows(&after.style);
+                    if raw_parts.len() == before_list.len()
+                        && next_parts.len() == after_list.len()
+                    {
+                        let mut used = vec![false; before_list.len()];
+                        let mut merged = Vec::with_capacity(after_list.len());
+                        for (a_idx, after_sh) in after_list.iter().enumerate() {
+                            let matched_before = if before_list.get(a_idx) == Some(after_sh)
+                                && !used[a_idx]
+                            {
+                                Some(a_idx)
+                            } else {
+                                before_list
+                                    .iter()
+                                    .enumerate()
+                                    .position(|(b_idx, b_sh)| !used[b_idx] && b_sh == after_sh)
+                            };
+                            if let Some(b_idx) = matched_before {
+                                used[b_idx] = true;
+                                merged.push(raw_parts[b_idx].trim().to_owned());
+                            } else {
+                                merged.push(next_parts[a_idx].trim().to_owned());
+                            }
+                        }
+                        css.insert("box-shadow".into(), Some(merged.join(", ")));
+                    }
+                }
+            }
+            let replacing_parsed_gradient_with_solid = css.contains_key("background-color")
+                && !css.contains_key("background-image")
+                && css.get("background").is_none_or(Option::is_none)
+                && before
+                    .style
+                    .fill
+                    .as_deref()
+                    .is_some_and(|f| {
+                        crate::elements::CssGradient::parse(f).is_some()
+                            && !crate::elements::is_css_dot_pattern(f)
+                    })
+                && after
+                    .style
+                    .fill
+                    .as_deref()
+                    .is_none_or(|f| crate::elements::CssGradient::parse(f).is_none() && !crate::elements::is_css_dot_pattern(f));
+            if replacing_parsed_gradient_with_solid {
+                let shared_now = crate::SharedPageCode::new(code.clone());
+                let lens = crate::CascadeLens::for_project(self, &shared_now, layout_width);
+                let preserve_stack_or_pattern = lens
+                    .get(id, crate::CascadeState::Default, "background-image")
+                    .is_some_and(|d| {
+                        d.raw_value.contains("--desegnos-fill-")
+                            || crate::elements::is_css_dot_pattern(&d.raw_value)
+                            || crate::elements::is_css_dot_pattern(&d.resolved_value)
+                            || crate::css_ast::split_top_level_commas(&d.raw_value).len() > 1
+                    });
+                if !preserve_stack_or_pattern {
+                    css.insert("background-image".into(), Some("none".into()));
+                }
+            }
+            let preserves_newlines_via_br = wrote_multiline_plain_text && {
+                let doc = dom_query::Document::from(code.html.as_str());
+                let sel = doc.select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"));
+                sel.nodes()
+                    .first()
+                    .is_some_and(|n| n.descendants_it().any(|d| d.node_name().as_deref() == Some("br")))
+            };
+            let ws_preserves_newlines = |val: &str| -> bool {
+                matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "pre" | "pre-wrap" | "pre-line" | "break-spaces"
+                )
+            };
+            if wrote_multiline_plain_text && !preserves_newlines_via_br && !css.contains_key("white-space") {
+                let shared_now = crate::SharedPageCode::new(code.clone());
+                let lens = crate::CascadeLens::for_project(self, &shared_now, layout_width);
+                let current_ws_preserves = lens
+                    .get(id, crate::CascadeState::Default, "white-space")
+                    .is_some_and(|d| ws_preserves_newlines(&d.resolved_value));
+                if !current_ws_preserves {
+                    css.insert("white-space".into(), Some("pre-line".into()));
+                }
+            }
             crate::CascadeWriter::apply_inspector_declarations_with_geometry(code, id, layout_width, css, style_geometry.as_ref())?;
+            if wrote_multiline_plain_text && !preserves_newlines_via_br {
+                let shared_after = crate::SharedPageCode::new(code.clone());
+                let lens_after = crate::CascadeLens::for_project(self, &shared_after, layout_width);
+                let verified_ws = lens_after
+                    .get(id, crate::CascadeState::Default, "white-space")
+                    .is_some_and(|d| ws_preserves_newlines(&d.resolved_value));
+                ensure(
+                    verified_ws,
+                    "This layer's CSS locks white-space so multiline text would collapse. Edit white-space or insert <br> in Code.",
+                )?;
+            }
             if let Some(align)=box_align.as_deref(){*code=crate::document_vector::set_box_stroke_align(code,id,layout_width,align)?;}
             Ok(())
         })?;
-        if rename && private_name || lock && private_lock || visibility && private_visibility {
+        if rename && private_name || lock && private_lock || visibility && private_visibility || ratio_lock.is_some() {
             let mut metadata = source.private_layer_metadata().clone();
-            let properties = metadata.get_mut(&id).expect("private layer metadata");
-            if rename && private_name { properties.label = Some(after.name.unwrap_or_default()); }
-            if lock && private_lock { properties.locked = Some(after.locked); }
-            if visibility && private_visibility {
-                properties.visible = Some(after.visible);
-                if source.logical_groups().contains_key(&id) {
-                    properties.logical_hidden = Some(!after.visible);
+            if rename && private_name || lock && private_lock || visibility && private_visibility {
+                let properties = metadata.get_mut(&id).expect("private layer metadata");
+                if rename && private_name { properties.label = Some(after.name.unwrap_or_default()); }
+                if lock && private_lock { properties.locked = Some(after.locked); }
+                if visibility && private_visibility {
+                    properties.visible = Some(after.visible);
+                    if source.logical_groups().contains_key(&id) {
+                        properties.logical_hidden = Some(!after.visible);
+                    }
+                }
+            }
+            if let Some(locked) = ratio_lock {
+                if locked {
+                    metadata.entry(id).or_default().aspect_ratio_locked = Some(true);
+                } else if let Some(properties) = metadata.get_mut(&id) {
+                    properties.aspect_ratio_locked = None;
+                    if properties.is_empty() {
+                        metadata.remove(&id);
+                    }
                 }
             }
             transaction.replace_private_layer_metadata(metadata)?;
@@ -1305,9 +2001,6 @@ impl Project {
         }
     }
 
-    /// Detach exactly the component instance(s) owned by the selected layout.
-    /// Selecting a slot detaches its instance root once; multiple slots and the
-    /// root can be selected together. Plain selected siblings remain unchanged.
     pub(crate) fn unlink_layout_layers(&mut self,page:Uuid,size:Uuid,ids:Vec<Uuid>)->Result<()>{
         ensure(!ids.is_empty(),"Select a linked layer to unlink.")?;
         let layout=self.page(page)?.size(size)
@@ -1319,7 +2012,11 @@ impl Project {
             for id in ids{
                 ensure(layers.get(id).is_some()||base.has_dormant_hook(id),
                     "This layer no longer exists in the selected layout.")?;
-                if let Some(binding)=index.binding(id){instances.insert(binding.instance);}
+                ensure(!layers.locked_by_ancestry(id),"Unlock this layer before unlinking it.")?;
+                if let Some(binding)=index.binding(id){
+                    ensure(!layers.locked_by_ancestry(binding.instance),"Unlock this layer before unlinking it.")?;
+                    instances.insert(binding.instance);
+                }
             }
             ensure(!instances.is_empty(),"These layers are not linked.")?;
             let mut transaction=crate::DocTransaction::begin(&base);
@@ -1341,7 +2038,6 @@ impl Project {
             })?;
             return self.commit_layout_document(page,size,&base,transaction);
         }
-        // Compatibility artwork remains scoped to its own stored roots.
         let mut instances=BTreeSet::new();
         for id in ids{
             if let Some(location)=crate::link_location_in_layout(self,page,size,id){
@@ -1372,32 +2068,281 @@ impl Project {
         let layout = self.page(page)?.size(size)
             .ok_or_else(|| Error("The selected layout no longer exists.".into()))?;
         ensure(Self::document_layout_has_layer(layout, id), "Choose a document layer to link.")?;
+        let layout_width = f64::from(layout.width);
+        let initial = layout.code().expect("document layout").clone();
+        let initial_index = initial.layer_index()?;
+        ensure(!initial_index.locked_by_ancestry(id), "Unlock this layer before linking it.")?;
+        let was_virtual_group = initial_index.get(id).is_some_and(|entry| entry.virtual_group);
+        if was_virtual_group {
+            let physical_members: Vec<Uuid> = initial_index
+                .logical_paint_roots(id)
+                .into_iter()
+                .filter(|pid| initial_index.get(*pid).is_some_and(|e| !e.virtual_group))
+                .collect();
+            ensure(!physical_members.is_empty(), "This group has no artwork to link.")?;
+            let subtree = initial_index.editor_subtree(&[id])?;
+            ensure(
+                subtree.iter().all(|member| !initial_index.locked_by_ancestry(*member)),
+                "Unlock every layer in this group before linking it.",
+            )?;
+            let components = crate::DocumentComponentIndex::from_code(self, &initial)?;
+            ensure(
+                subtree.iter().all(|member| {
+                    components.binding(*member).is_none() && components.instance(*member).is_none()
+                }),
+                "Link an unlocked layer that does not already belong to a component.",
+            )?;
+            let mut member_rects = BTreeMap::new();
+            for &member in &physical_members {
+                let rect = *rects.get(&member)
+                    .ok_or_else(|| Error("Measure every child before linking this artwork.".into()))?;
+                validate_element_rect(&rect)?;
+                member_rects.insert(member, rect);
+            }
+            let union = Rect {
+                x: member_rects.values().map(|r| r.x).fold(f64::INFINITY, f64::min),
+                y: member_rects.values().map(|r| r.y).fold(f64::INFINITY, f64::min),
+                width: 0.,
+                height: 0.,
+            };
+            let bounds = Rect {
+                width: member_rects.values().map(|r| r.x + r.width).fold(f64::NEG_INFINITY, f64::max) - union.x,
+                height: member_rects.values().map(|r| r.y + r.height).fold(f64::NEG_INFINITY, f64::max) - union.y,
+                ..union
+            };
+            let initial_lens = crate::CascadeLens::for_project(self, &initial, layout_width);
+            let parse_px = |raw: &str| -> Option<f64> {
+                let s = crate::css_ast::strip_css_important(raw).trim();
+                if s == "0" {
+                    return Some(0.0);
+                }
+                s.strip_suffix("px")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+            };
+            let first_phys = physical_members[0];
+            let mut ancestor_chain = Vec::new();
+            let mut cur_parent = initial_index.get(first_phys).and_then(|e| e.parent);
+            while let Some(pid) = cur_parent {
+                if initial_index.get(pid).is_some_and(|e| !e.virtual_group) {
+                    ancestor_chain.push(pid);
+                }
+                cur_parent = initial_index.get(pid).and_then(|e| e.parent);
+            }
+            for &anc_id in &ancestor_chain {
+                let has_transform = initial_lens
+                    .get(anc_id, crate::CascadeState::Default, "transform")
+                    .is_some_and(|d| {
+                        let v = d.resolved_value.trim().to_ascii_lowercase();
+                        !v.is_empty() && v != "none"
+                    });
+                ensure(
+                    !has_transform,
+                    "This group's transformed parent cannot be converted into a linked wrapper without moving artwork.",
+                )?;
+            }
+            let positioned_cb = ancestor_chain.iter().copied().find(|&anc_id| {
+                initial_lens
+                    .get(anc_id, crate::CascadeState::Default, "position")
+                    .is_some_and(|d| {
+                        matches!(
+                            d.resolved_value.trim().to_ascii_lowercase().as_str(),
+                            "relative" | "absolute" | "fixed" | "sticky"
+                        )
+                    })
+            });
+            let (cb_x, cb_y) = if let Some(cb_id) = positioned_cb {
+                let border_left = initial_lens
+                    .get(cb_id, crate::CascadeState::Default, "border-left-width")
+                    .and_then(|d| parse_px(&d.resolved_value))
+                    .unwrap_or(0.0);
+                let border_top = initial_lens
+                    .get(cb_id, crate::CascadeState::Default, "border-top-width")
+                    .and_then(|d| parse_px(&d.resolved_value))
+                    .unwrap_or(0.0);
+                if let Some(cb_rect) = rects.get(&cb_id) {
+                    (cb_rect.x + border_left, cb_rect.y + border_top)
+                } else if let Some((ox, oy)) = physical_members.iter().find_map(|&m| {
+                    let is_abs = initial_lens
+                        .get(m, crate::CascadeState::Default, "position")
+                        .is_some_and(|d| d.resolved_value.trim().eq_ignore_ascii_case("absolute"));
+                    if !is_abs {
+                        return None;
+                    }
+                    let left = initial_lens
+                        .get(m, crate::CascadeState::Default, "left")
+                        .and_then(|d| parse_px(&d.resolved_value))?;
+                    let top = initial_lens
+                        .get(m, crate::CascadeState::Default, "top")
+                        .and_then(|d| parse_px(&d.resolved_value))?;
+                    let mr = member_rects.get(&m)?;
+                    Some((mr.x - left, mr.y - top))
+                }) {
+                    (ox, oy)
+                } else {
+                    let mut sum_x = 0.0;
+                    let mut sum_y = 0.0;
+                    let mut resolved_all = true;
+                    let mut cur = Some(cb_id);
+                    while let Some(aid) = cur {
+                        let pos = initial_lens
+                            .get(aid, crate::CascadeState::Default, "position")
+                            .map(|d| d.resolved_value.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(pos.as_str(), "relative" | "absolute" | "fixed" | "sticky") {
+                            let l = initial_lens
+                                .get(aid, crate::CascadeState::Default, "left")
+                                .and_then(|d| parse_px(&d.resolved_value));
+                            let t = initial_lens
+                                .get(aid, crate::CascadeState::Default, "top")
+                                .and_then(|d| parse_px(&d.resolved_value));
+                            let bl = initial_lens
+                                .get(aid, crate::CascadeState::Default, "border-left-width")
+                                .and_then(|d| parse_px(&d.resolved_value))
+                                .unwrap_or(0.0);
+                            let bt = initial_lens
+                                .get(aid, crate::CascadeState::Default, "border-top-width")
+                                .and_then(|d| parse_px(&d.resolved_value))
+                                .unwrap_or(0.0);
+                            match (l, t) {
+                                (Some(lv), Some(tv)) => {
+                                    sum_x += lv + bl;
+                                    sum_y += tv + bt;
+                                }
+                                _ => {
+                                    resolved_all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        cur = initial_index.get(aid).and_then(|e| e.parent).filter(|p| {
+                            initial_index.get(*p).is_some_and(|e| !e.virtual_group)
+                        });
+                    }
+                    ensure(
+                        resolved_all,
+                        "Measure the positioned parent before converting this group into a linked component.",
+                    )?;
+                    (sum_x, sum_y)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let local_bounds = Rect {
+                x: bounds.x - cb_x,
+                y: bounds.y - cb_y,
+                width: bounds.width,
+                height: bounds.height,
+            };
+            let physical_subtree = document_subtree_ids(&initial_index, &physical_members)?;
+            let compared: BTreeSet<Uuid> = initial_index
+                .document_order()
+                .iter()
+                .copied()
+                .filter(|other| initial_index.get(*other).is_some_and(|e| !e.virtual_group))
+                .collect();
+            let (cascade, stationary) =
+                AuthoredCascadeSnapshot::capture(&initial, layout_width, compared).partition(&physical_subtree);
+            let mut next = (*initial).clone();
+            ensure(
+                crate::code_index::wrap_authored_elements_in_code(
+                    &mut next.html,
+                    id,
+                    &physical_members,
+                    None,
+                    false,
+                )?,
+                "This logical group cannot be wrapped into a linked component without rewriting its markup.",
+            )?;
+            let marker = format!(r#"<div data-d="{id}""#);
+            let label_attr = initial
+                .private_layer_metadata()
+                .get(&id)
+                .and_then(|props| props.label.as_deref())
+                .filter(|label| !label.is_empty())
+                .map(|label| format!(r#" data-d-name="{}""#, crate::code_index::escape_html_text(label).replace('"', "&quot;")))
+                .unwrap_or_default();
+            next.html = next.html.replacen(
+                &marker,
+                &format!(r#"{marker} data-d-group="group"{label_attr}"#),
+                1,
+            );
+            cascade.preserve_after_reparent(&mut next);
+            set_document_structure_rect(&mut next, id, local_bounds, false);
+            for &member in &physical_members {
+                let rect = member_rects[&member];
+                set_document_structure_rect(
+                    &mut next,
+                    member,
+                    Rect { x: rect.x - bounds.x, y: rect.y - bounds.y, ..rect },
+                    false,
+                );
+            }
+            stationary.preserve_after_reparent(&mut next);
+            let mut groups = initial.logical_groups().clone();
+            let mut metadata = initial.private_layer_metadata().clone();
+            groups.remove(&id);
+            metadata.remove(&id);
+            let mut materialize_tx = crate::DocTransaction::begin(&initial);
+            materialize_tx.replace_document(next);
+            materialize_tx.replace_logical_groups_and_metadata(groups, metadata)?;
+            self.commit_layout_document(page, size, &initial, materialize_tx)?;
+        }
+        let layout = self.page(page)?.size(size)
+            .ok_or_else(|| Error("The selected layout no longer exists.".into()))?;
         let before = layout.code().expect("document layout").clone();
         let components = crate::DocumentComponentIndex::from_code(self, &before)?;
         let mut draft = crate::document_layers::editor_document_layer(self, layout, id)?;
         fn measure(
-            element: &mut Element, origin: (f64, f64),
-            rects: &BTreeMap<Uuid, Rect>, components: &crate::DocumentComponentIndex,
+            element: &mut Element,
+            origin: (f64, f64),
+            rects: &BTreeMap<Uuid, Rect>,
+            components: &crate::DocumentComponentIndex,
+            require_exact_rect: bool,
         ) -> Result<()> {
-            ensure(!element.locked && components.binding(element.id).is_none()
-                && components.instance(element.id).is_none(),
-                "Link an unlocked layer that does not already belong to a component.")?;
-            let rect = *rects.get(&element.id)
-                .ok_or_else(|| Error("Measure every child before linking this artwork.".into()))?;
-            validate_element_rect(&rect)?;
-            element.rect = Rect { x: rect.x - origin.0, y: rect.y - origin.1, ..rect };
+            ensure(
+                !element.locked
+                    && components.binding(element.id).is_none()
+                    && components.instance(element.id).is_none(),
+                "Link an unlocked layer that does not already belong to a component.",
+            )?;
+            let next_origin = if let Some(&rect) = rects.get(&element.id)
+                && (require_exact_rect || validate_element_rect(&rect).is_ok())
+            {
+                validate_element_rect(&rect)?;
+                element.rect = Rect {
+                    x: rect.x - origin.0,
+                    y: rect.y - origin.1,
+                    ..rect
+                };
+                (rect.x, rect.y)
+            } else if require_exact_rect {
+                return Err(Error(
+                    "Measure every child before linking this artwork.".into(),
+                ));
+            } else {
+                element.rect = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: element.rect.width.max(1.0),
+                    height: element.rect.height.max(1.0),
+                };
+                origin
+            };
             for child in &mut element.children {
-                measure(child, (rect.x, rect.y), rects, components)?;
+                measure(
+                    child,
+                    next_origin,
+                    rects,
+                    components,
+                    require_exact_rect,
+                )?;
             }
             Ok(())
         }
-        measure(&mut draft, (0., 0.), rects, &components)?;
+        measure(&mut draft, (0., 0.), rects, &components, was_virtual_group)?;
         let name = self.unique_link_name(Some(&draft.label()));
         let definition = self.insert_definition(name, &draft);
         fn bind_children(code: &mut crate::PageCode, nodes: &[Element]) -> Result<()> {
             for node in nodes {
-                // The component master keeps these child slot UUIDs, while
-                // existing runtime hooks remain unchanged.
                 let value = node.id.to_string();
                 code.html = crate::code_index::patch_layer_attributes(&code.html, node.id, &[
                     (crate::DOCUMENT_COMPONENT_SLOT_ATTR, Some(&value)),
@@ -1412,6 +2357,371 @@ impl Project {
                 &code.html, id, definition, &Default::default(),
             )?;
             bind_children(code, &draft.children)?;
+            crate::DocumentComponentIndex::from_code(self, &code.clone().into())?;
+            Ok(())
+        })?;
+        self.commit_layout_document(page, size, &before, transaction)?;
+        self.refresh_linked_canonical_source(definition, Some((page, size, id)));
+        Ok(())
+    }
+
+    pub(crate) fn link_document_layers(
+        &mut self,
+        page: Uuid,
+        size: Uuid,
+        source_id: Uuid,
+        ids: &[Uuid],
+        rects: &BTreeMap<Uuid, Rect>,
+    ) -> Result<()> {
+        ensure(!ids.is_empty(), "Choose a layer to link.")?;
+        if ids.len() == 1 {
+            return self.link_document_layer(page, size, ids[0], rects);
+        }
+        let mut unique = BTreeSet::new();
+        ensure(
+            ids.iter().all(|id| unique.insert(*id)),
+            "A layer was selected twice.",
+        )?;
+        ensure(unique.contains(&source_id), "Choose one of the selected layers as the source.")?;
+        let layout = self
+            .page(page)?
+            .size(size)
+            .ok_or_else(|| Error("The selected layout no longer exists.".into()))?;
+        for &id in ids {
+            ensure(
+                Self::document_layout_has_layer(layout, id),
+                "Choose document layers in the same layout to link.",
+            )?;
+        }
+        let before = layout.code().expect("document layout").clone();
+        let components = crate::DocumentComponentIndex::from_code(self, &before)?;
+        let index = before.layer_index()?;
+        for &id in ids {
+            ensure(
+                !index.locked_by_ancestry(id),
+                "Unlock these layers before linking them.",
+            )?;
+        }
+        let mut drafts = BTreeMap::new();
+        fn measure_tree(
+            element: &mut Element,
+            origin: (f64, f64),
+            rects: &BTreeMap<Uuid, Rect>,
+            components: &crate::DocumentComponentIndex,
+            allow_existing_component: bool,
+        ) -> Result<()> {
+            ensure(
+                !element.locked
+                    && (allow_existing_component
+                        || (components.binding(element.id).is_none()
+                            && components.instance(element.id).is_none())),
+                "Link unlocked layers that do not already belong to another component.",
+            )?;
+            let next_origin = if let Some(&rect) = rects.get(&element.id)
+                && validate_element_rect(&rect).is_ok()
+            {
+                element.rect = Rect {
+                    x: rect.x - origin.0,
+                    y: rect.y - origin.1,
+                    ..rect
+                };
+                (rect.x, rect.y)
+            } else {
+                element.rect = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: element.rect.width.max(1.0),
+                    height: element.rect.height.max(1.0),
+                };
+                origin
+            };
+            for child in &mut element.children {
+                measure_tree(
+                    child,
+                    next_origin,
+                    rects,
+                    components,
+                    allow_existing_component,
+                )?;
+            }
+            Ok(())
+        }
+        for &id in ids {
+            let mut draft = crate::document_layers::editor_document_layer(self, layout, id)?;
+            measure_tree(&mut draft, (0.0, 0.0), rects, &components, id == source_id)?;
+            drafts.insert(id, draft);
+        }
+        let source_draft = drafts
+            .get(&source_id)
+            .ok_or_else(|| Error("The source layer no longer exists.".into()))?
+            .clone();
+        let definition = if let Some(inst) = components.instance(source_id) {
+            inst.definition
+        } else {
+            let name = self.unique_link_name(Some(&source_draft.label()));
+            self.insert_definition(name, &source_draft)
+        };
+        fn bind_matching_slots(
+            code: &mut crate::PageCode,
+            master: &[Element],
+            target: &[Element],
+        ) -> Result<()> {
+            for (m, t) in master.iter().zip(target.iter()) {
+                let value = m.id.to_string();
+                code.html = crate::code_index::patch_layer_attributes(
+                    &code.html,
+                    t.id,
+                    &[(crate::DOCUMENT_COMPONENT_SLOT_ATTR, Some(&value))],
+                )?;
+                bind_matching_slots(code, &m.children, &t.children)?;
+            }
+            Ok(())
+        }
+        let master_children = self
+            .linked
+            .get(&definition)
+            .map(|d| d.master.children.clone())
+            .unwrap_or_default();
+        let mut transaction = crate::DocTransaction::begin(&before);
+        transaction.edit_code(|code| {
+            for &id in ids {
+                if components.instance(id).is_some_and(|i| i.definition == definition) {
+                    continue;
+                }
+                let draft = &drafts[&id];
+                code.html = crate::attach_document_component_root(
+                    &code.html,
+                    id,
+                    definition,
+                    &Default::default(),
+                )?;
+                bind_matching_slots(code, &master_children, &draft.children)?;
+            }
+            crate::DocumentComponentIndex::from_code(self, &code.clone().into())?;
+            Ok(())
+        })?;
+        self.commit_layout_document(page, size, &before, transaction)?;
+        self.refresh_linked_canonical_source(definition, Some((page, size, source_id)));
+        Ok(())
+    }
+
+    pub(crate) fn rename_linked_definition(&mut self, id: Uuid, name: String) -> Result<()> {
+        let trimmed = name.trim();
+        ensure(!trimmed.is_empty(), "Enter a name for this linked element.")?;
+        let cleaned: String = trimmed.chars().take(120).collect();
+        let definition = self
+            .linked
+            .get_mut(&id)
+            .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
+        definition.name = cleaned;
+        Ok(())
+    }
+
+    pub(crate) fn paste_document_linked(
+        &mut self,
+        page: Uuid,
+        size: Uuid,
+        source_ids: &[Uuid],
+        offset: [f64; 2],
+        rects: &BTreeMap<Uuid, Rect>,
+    ) -> Result<()> {
+        ensure(!source_ids.is_empty(), "Copy a layer before pasting a linked copy.")?;
+        for &source_id in source_ids {
+            let layout = self
+                .page(page)?
+                .size(size)
+                .ok_or_else(|| Error("The selected layout no longer exists.".into()))?;
+            let code = layout
+                .code()
+                .ok_or_else(|| Error("This layout has no editable document.".into()))?;
+            let components = crate::DocumentComponentIndex::from_code(self, code)?;
+            if components.instance(source_id).is_none() {
+                self.link_document_layer(page, size, source_id, rects)?;
+            }
+        }
+        let targets: Vec<(Uuid, Uuid, Uuid)> = source_ids.iter().map(|&id| (page, size, id)).collect();
+        let bundle = self
+            .capture_authored_copy(&targets)?
+            .ok_or_else(|| Error("Could not copy linked layers.".into()))?;
+        let (commands, _) = self.plan_authored_paste_at(&bundle, page, size, None, offset)?;
+        for command in commands {
+            *self = self.apply(self.revision, command)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_linked_document_instance(
+        &mut self,
+        page: Uuid,
+        size: Uuid,
+        definition: Uuid,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
+        let def = self
+            .linked
+            .get(&definition)
+            .cloned()
+            .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
+        if let Some(bundle) = def.master.meta.component_source.clone() {
+            let target_has_source = self
+                .page(page)
+                .ok()
+                .and_then(|p| p.size(size))
+                .and_then(|layout| layout.code())
+                .and_then(|code| crate::DocumentComponentIndex::from_code(self, code).ok())
+                .is_some_and(|components| {
+                    components.instances().any(|inst| inst.definition == definition)
+                });
+            let parsed_same_source_live = serde_json::from_value::<AuthoredCopyBundle>(bundle.clone())
+                .ok()
+                .and_then(|b| b.items.first().map(|item| (item.source_page, item.source_size, item.source_id)))
+                .is_some_and(|(sp, ss, sid)| {
+                    sp == page
+                        && ss == size
+                        && self.page(sp).ok().and_then(|p| p.size(ss)).is_some_and(|l| Self::document_layout_has_layer(l, sid))
+                });
+            let offset = if target_has_source && parsed_same_source_live {
+                [24.0, 24.0]
+            } else {
+                [0.0, 0.0]
+            };
+            if let Ok((commands, pasted_ids)) =
+                self.plan_authored_paste_at(&bundle, page, size, None, offset)
+            {
+                for command in commands {
+                    *self = self.apply(self.revision, command)?;
+                }
+                if let Some(&new_id) = pasted_ids.first()
+                    && let Ok(components) = crate::DocumentComponentIndex::for_layout(self, page, size)
+                    && components
+                        .instance(new_id)
+                        .is_some_and(|inst| !inst.overrides.is_empty())
+                {
+                    self.set_document_component_overrides(page, size, new_id, Default::default())?;
+                }
+                return Ok(());
+            }
+        }
+        let find_donor = |require_clean: bool| -> Option<(Uuid, Uuid, Uuid, bool)> {
+            self.page(page)
+                .ok()
+                .and_then(|p| p.size(size))
+                .and_then(|layout| layout.code())
+                .and_then(|code| crate::DocumentComponentIndex::from_code(self, code).ok())
+                .and_then(|components| {
+                    components
+                        .instances()
+                        .find(|inst| {
+                            inst.definition == definition
+                                && (!require_clean || inst.overrides.is_empty())
+                        })
+                        .map(|inst| (page, size, inst.id, true))
+                })
+                .or_else(|| {
+                    for src_page in &self.pages {
+                        for src_size in &src_page.sizes {
+                            let Some(code) = src_size.code() else { continue };
+                            let Ok(components) =
+                                crate::DocumentComponentIndex::from_code(self, code)
+                            else {
+                                continue;
+                            };
+                            if let Some(inst) = components.instances().find(|inst| {
+                                inst.definition == definition
+                                    && (!require_clean || inst.overrides.is_empty())
+                            }) {
+                                return Some((src_page.id, src_size.id, inst.id, false));
+                            }
+                        }
+                    }
+                    None
+                })
+        };
+        let donor = find_donor(true).or_else(|| find_donor(false));
+        if let Some((src_page, src_size, existing_id, same_layout)) = donor {
+            let bundle = self
+                .capture_authored_copy(&[(src_page, src_size, existing_id)])?
+                .ok_or_else(|| Error("Could not copy linked layer.".into()))?;
+            let offset = if same_layout { [24.0, 24.0] } else { [0.0, 0.0] };
+            let (commands, pasted_ids) =
+                self.plan_authored_paste_at(&bundle, page, size, None, offset)?;
+            for command in commands {
+                *self = self.apply(self.revision, command)?;
+            }
+            if let Some(&new_id) = pasted_ids.first()
+                && let Ok(components) = crate::DocumentComponentIndex::for_layout(self, page, size)
+                && components
+                    .instance(new_id)
+                    .is_some_and(|inst| !inst.overrides.is_empty())
+            {
+                self.set_document_component_overrides(page, size, new_id, Default::default())?;
+            }
+            return Ok(());
+        }
+        let mut element = def.master.clone();
+        let new_root_id = Uuid::new_v4();
+        fn assign_fresh_ids(node: &mut Element, root_id: Option<Uuid>) {
+            node.id = root_id.unwrap_or_else(Uuid::new_v4);
+            for child in &mut node.children {
+                assign_fresh_ids(child, None);
+            }
+        }
+        let slot_ids: Vec<Uuid> = {
+            fn collect_slots(nodes: &[Element], out: &mut Vec<Uuid>) {
+                for node in nodes {
+                    out.push(node.id);
+                    collect_slots(&node.children, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect_slots(&def.master.children, &mut out);
+            out
+        };
+        assign_fresh_ids(&mut element, Some(new_root_id));
+        element.rect.x = x;
+        element.rect.y = y;
+        element.link = None;
+        let child_new_ids: Vec<Uuid> = {
+            fn collect_slots(nodes: &[Element], out: &mut Vec<Uuid>) {
+                for node in nodes {
+                    out.push(node.id);
+                    collect_slots(&node.children, out);
+                }
+            }
+            let mut out = Vec::new();
+            collect_slots(&element.children, &mut out);
+            out
+        };
+        let index = self
+            .page(page)?
+            .size(size)
+            .and_then(|l| l.code())
+            .and_then(|c| c.layer_index().ok())
+            .map_or(0, |idx| idx.roots().len());
+        self.insert_document_elements(page, size, None, index, vec![element], None)?;
+        let before = self
+            .page(page)?
+            .size(size)
+            .and_then(|l| l.code())
+            .cloned()
+            .ok_or_else(|| Error("This layout has no editable document.".into()))?;
+        let mut transaction = crate::DocTransaction::begin(&before);
+        transaction.edit_code(|code| {
+            code.html = crate::attach_document_component_root(
+                &code.html,
+                new_root_id,
+                definition,
+                &Default::default(),
+            )?;
+            for (new_id, slot_id) in child_new_ids.iter().zip(slot_ids.iter()) {
+                let value = slot_id.to_string();
+                code.html = crate::code_index::patch_layer_attributes(
+                    &code.html,
+                    *new_id,
+                    &[(crate::DOCUMENT_COMPONENT_SLOT_ATTR, Some(&value))],
+                )?;
+            }
             crate::DocumentComponentIndex::from_code(self, &code.clone().into())?;
             Ok(())
         })?;
@@ -1461,8 +2771,6 @@ impl Project {
         Ok(())
     }
 
-    /// Legacy unscoped API remains valid only for uniquely-owned hooks.
-    /// Never infer one responsive layout from the presence of its component.
     pub(crate) fn unlink_elements(&mut self,ids:Vec<Uuid>)->Result<()>{
         ensure(!ids.is_empty(),"Select a linked layer to unlink.")?;
         let mut groups=BTreeMap::<(Uuid,Uuid),Vec<Uuid>>::new();
@@ -1644,8 +2952,6 @@ impl Project {
         Ok(local_layout)
     }
 
-    /// A pure sibling reorder keeps the original layer geometry and HTML
-    /// nodes. It must not delete authored markup or turn it into model slots.
     fn reorder_siblings(&mut self, moves: &[ElementMove]) -> Result<Option<Option<(Uuid, Uuid)>>> {
         type Container = (Uuid, Uuid, Option<Uuid>);
         let mut groups = BTreeMap::<Container, Vec<&ElementMove>>::new();
@@ -1834,15 +3140,11 @@ impl Project {
                         any_author |= hook == Hook::Author;
                     }
                     if any_author && !crosses_layout {
-                        // Allow reparenting authored/materialized layers within the same
-                        // layout by moving their HTML element directly in code.html.
                         reparent_authored = true;
                         project_insert = false;
                     } else if crosses_layout && all_generated && any_author {
                         project_insert = true;
                     } else if !any_slot && !crosses_layout {
-                        // The author may intentionally omit a layer; a same-layout
-                        // move must not unexpectedly make it render on the page.
                         project_insert = false;
                         for parent in parents {
                             project_insert |= hooks.hook(parent)? == Hook::Model;
@@ -1924,12 +3226,7 @@ impl Project {
             lifted.push((movement, size, element, project_insert, reparent_authored, parent_changed, into_document));
         }
         for (movement, size, element, project_insert, reparent_authored, parent_changed, into_document) in lifted {
-            // A compatibility layout can momentarily look source-only
-            // while its last model layer is lifted. Honor the recorded
-            // destination, not that transient condition.
             if into_document {
-                // Transfer the old snapshot's identity as real source, not a
-                // mutable Element tree that would silently demote the destination.
                 self.insert_visible_elements(movement.to_page_id, movement.to_parent_id,
                     movement.index, vec![element], None, Some(size))?;
                 continue;
@@ -2039,7 +3336,6 @@ impl Project {
         Ok((is_single_layout && !touched_linked).then_some(single_layout).flatten())
     }
 
-    /// Exact authored rules and listeners that would be deleted with this layer.
     pub fn document_layer_removal_source(
         &self, page: Uuid, size: Uuid, id: Uuid,
     ) -> Result<Vec<String>> {
@@ -2061,21 +3357,52 @@ impl Project {
     ) -> Result<(BTreeSet<Uuid>, Option<crate::PageCode>)> {
         if layout.elements().is_empty() && let Some(code) = layout.code() {
             let layers = code.layer_index()?;
-            let deleted = layers.editor_subtree(ids)?;
+            let mut deleted = layers.editor_subtree(ids)?;
+            if !code.logical_groups().is_empty() {
+                let dom = dom_query::Document::from(code.html.as_str());
+                loop {
+                    let mut expanded = false;
+                    for (&group_id, members) in code.logical_groups() {
+                        if !deleted.contains(&group_id)
+                            && members.iter().all(|member| deleted.contains(member))
+                            && (layers.get(group_id).is_some_and(|e| e.virtual_group)
+                                || dom
+                                    .select(&format!(r#"[data-d="{group_id}"]"#))
+                                    .nodes()
+                                    .first()
+                                    .is_some_and(|node| {
+                                        node.attr("data-d-group").as_deref() == Some("group")
+                                    }))
+                        {
+                            deleted.insert(group_id);
+                            expanded = true;
+                        }
+                    }
+                    if !expanded {
+                        break;
+                    }
+                }
+            }
             ensure(deleted.iter().all(|id| !layers.locked_by_ancestry(*id)),
                 "Unlock the selected artwork before cutting or removing it.")?;
-            let retained = layers.document_order().iter().copied()
-                .filter(|id| !deleted.contains(id)).collect();
+            let dom_deleted: BTreeSet<Uuid> = deleted
+                .iter()
+                .copied()
+                .filter(|id| !layers.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
+            let retained: BTreeSet<Uuid> = layers.document_order().iter().copied()
+                .filter(|id| !deleted.contains(id) && !layers.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
             let mut working = (**code).clone();
             if working.html.contains("data-d-vector-clip") {
-                for &id in &deleted {
+                for &id in &dom_deleted {
                     if crate::document_vector_path(&working, id, crate::DocumentVector::Clip)?.is_some() {
                         working = crate::set_document_clip(&working, id, None)?;
                     }
                 }
             }
-            let removed_html = crate::code_index::remove_authored_elements(&working.html, &deleted, &retained)?;
-            let after = crate::code_index::clean_removed_code_with_source(&working, removed_html, &deleted, source).map(|mut code|{
+            let removed_html = crate::code_index::remove_authored_elements(&working.html, &dom_deleted, &retained)?;
+            let after = crate::code_index::clean_removed_code_with_source(&working, removed_html, &dom_deleted, source).map(|mut code|{
                 crate::document_mask::cleanup_unused_modifier_rules(&mut code);code
             });
             return Ok((deleted, after));
@@ -2102,8 +3429,6 @@ impl Project {
         Ok((deleted, code))
     }
 
-    /// Capture an exact in-place paste for a cut of code-backed artwork. The
-    /// caller keeps it local; the system clipboard never gets the whole page.
     pub fn capture_authored_cut(
         &self, page_id: Uuid, size_id: Uuid, ids: &[Uuid],
     ) -> Result<Option<crate::Command>> {
@@ -2144,8 +3469,6 @@ impl Project {
             crate::project_assets::collect_document_picture_ids(file, &mut remaining);
         }
         ids.extend(code.referenced_picture_ids().difference(&remaining).copied());
-        // Pictures removed by the cut must return with the original bytes.
-        // Refuse an oversized paste before discarding the only live copy.
         let pictures: BTreeMap<Uuid, String> = ids.into_iter()
             .filter_map(|id| self.picture_uri(id).map(|uri| (id, uri.to_string())))
             .collect();
@@ -2167,8 +3490,6 @@ impl Project {
         }))
     }
 
-    /// Capture one or more authored (or mixed) layer subtrees for copy/duplicate
-    /// across the same layout, other pages, or other breakpoints.
     pub fn capture_authored_copy(
         &self,
         targets: &[(Uuid, Uuid, Uuid)],
@@ -2204,7 +3525,7 @@ impl Project {
                     subtree_ids: index.document_order().iter().copied().collect(),
                     class_names: Default::default(), owned_clips: Default::default(),
                     markup: None, html_ids: Vec::new(), instance_css: Vec::new(), rest_priority_values: Default::default(),
-                    shared_css: Vec::new(), js_listeners: Vec::new(), dormant: Some(source.clone()),
+                    shared_css: Vec::new(), inherited_vars: Default::default(), js_listeners: Vec::new(), dormant: Some(source.clone()),
                     attached_dormant: Default::default(), private_layer_metadata: Default::default(),
                 });
             }
@@ -2219,8 +3540,6 @@ impl Project {
         let mut logical_groups = crate::LogicalGroups::new();
         let mut group_parent_anchors=BTreeMap::new();
         let mut roots = targets.to_vec();
-        // A display:contents placeholder owns no DOM subtree. Capture its
-        // actual sibling fragments alongside the editor relationship.
         for &(page_id, size_id, root) in targets {
             let Some(code) = self.page(page_id)?.size(size_id).and_then(|l| l.document_source())
                 .filter(|code| !code.logical_groups().is_empty()) else { continue };
@@ -2247,8 +3566,12 @@ impl Project {
                 }
                 true
             }).map(|id| (page, size, id)).collect();
-            group_parent_anchors=copy_group_parent_anchors(&code.html,
-                &roots.iter().map(|&(_,_,id)|id).collect::<Vec<_>>())?;
+            let dom_roots: Vec<Uuid> = roots
+                .iter()
+                .map(|&(_, _, id)| id)
+                .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
+            group_parent_anchors = copy_group_parent_anchors(&code.html, &dom_roots)?;
         }
 
         for (page_id, size_id, root_id) in roots {
@@ -2275,6 +3598,7 @@ impl Project {
             let mut instance_css = Vec::new();
             let mut rest_priority_values = BTreeMap::new();
             let mut shared_css = Vec::new();
+            let mut inherited_vars = BTreeMap::new();
             let mut js_listeners = Vec::new();
             let mut owned_clips = BTreeMap::new();
             let mut class_names = BTreeSet::new();
@@ -2291,7 +3615,6 @@ impl Project {
                 });
                 if let Some(node) = found {
                     any_authored = true;
-                    // Capturing exact slices where possible keeps authored markup spelling.
                     markup = crate::focused_page_html(&code.html, &[root_id]).first()
                         .map(|slice| slice.element.to_owned())
                         .or_else(|| Some(node.html().to_string()));
@@ -2321,7 +3644,12 @@ impl Project {
                     }
 
                     let css = clip_free_code.as_ref().map_or(code.css.as_str(), |source| source.css.as_str());
-                    let mut authored_css = crate::document_mask::strip_modifier_rules_for_copy(css);
+                    let fill_overlay_blocks =
+                        crate::document_fills::extract_fill_overlay_blocks_for_copy(css, &subtree_ids);
+                    let mut authored_css = crate::document_mask::strip_modifier_rules_for_copy(
+                        &crate::document_fills::strip_fill_overlay_blocks_for_copy(css, &subtree_ids),
+                    );
+                    instance_css.extend(fill_overlay_blocks);
                     for &id in &subtree_ids {
                         let values = crate::css_ast::rest_priority_override_values(css,id);
                         if !values.is_empty() {
@@ -2350,12 +3678,28 @@ impl Project {
                             &mut shared_css,
                         );
                     }
+                    inherited_vars = collect_inherited_vars_for_copy(
+                        code,
+                        f64::from(layout.width),
+                        root_id,
+                        markup.as_deref(),
+                        &instance_css,
+                        &shared_css,
+                        &rest_priority_values,
+                    );
                 }
             }
 
-            ensure(element.is_some() || markup.is_some(), "This artwork has no copyable document source.")?;
-            // Document artwork has no stored Element.image. Gather assets from
-            // exactly the markup, CSS rules and listeners that travel with it.
+            let is_virtual_group = logical_groups.contains_key(&root_id)
+                && layout.document_source()
+                    .and_then(|code| code.layer_index().ok())
+                    .and_then(|idx| idx.get(root_id).cloned())
+                    .is_some_and(|entry| entry.virtual_group);
+            if is_virtual_group {
+                any_authored = true;
+                subtree_ids = BTreeSet::from([root_id]);
+            }
+            ensure(element.is_some() || markup.is_some() || is_virtual_group, "This artwork has no copyable document source.")?;
             if include_assets {
                 for source in markup.iter().chain(&instance_css).chain(&shared_css)
                     .chain(rest_priority_values.values().flat_map(|props|props.values()))
@@ -2391,6 +3735,7 @@ impl Project {
                 instance_css,
                 rest_priority_values,
                 shared_css,
+                inherited_vars,
                 js_listeners,
                 dormant: None,
                 attached_dormant, private_layer_metadata,
@@ -2418,11 +3763,9 @@ impl Project {
         Ok(pictures)
     }
 
-    /// A delayed Cut must never discard edits made after the clipboard was captured.
     pub(crate) fn document_reference_scope(
         &self, bundle: &serde_json::Value,
     ) -> Result<((Uuid,Uuid,Uuid),BTreeSet<Uuid>,BTreeSet<Uuid>)> {
-        // This is a single marked subtree, not unchecked pasted project data.
         let decoded:AuthoredCopyBundle=serde_json::from_value(bundle.clone())
             .map_err(|_| Error("The stored reference artwork could not be read.".into()))?;
         let [item]=decoded.items.as_slice() else {
@@ -2463,16 +3806,16 @@ impl Project {
     pub fn authored_clipboard_is_document_only(&self, bundle: &serde_json::Value) -> bool {
         serde_json::from_value::<AuthoredCopyBundle>(bundle.clone()).is_ok_and(|bundle| {
             !bundle.items.is_empty() && bundle.items.iter().all(|entry| {
-                entry.element.is_none() && (entry.markup.is_some() || entry.dormant.is_some())
+                entry.element.is_none()
+                    && (entry.markup.is_some()
+                        || entry.dormant.is_some()
+                        || bundle.logical_groups.contains_key(&entry.source_id))
                     && self.page(entry.source_page).ok().and_then(|p| p.size(entry.source_size))
                         .is_some_and(|layout| layout.elements().is_empty())
             })
         })
     }
 
-    /// Roots whose same-document clipboard offset needs a current measured
-    /// world-to-parent basis. Boxless anchors carry membership, not geometry.
-    /// The value is the exact DOM-parent partition (for hidden siblings).
     pub fn authored_group_clipboard_motion_roots(&self,bundle:&serde_json::Value,page:Uuid,size:Uuid)
         -> Result<Option<BTreeMap<Uuid,Uuid>>>
     {
@@ -2483,15 +3826,17 @@ impl Project {
         let layout=self.page(page)?.size(size).filter(|layout|layout.document_source().is_some())
             .ok_or_else(||Error("The copied group no longer has a document.".into()))?;
         let code=layout.document_source().expect("validated layout");
-        let roots:Vec<_>=snapshot.items.iter().map(|item|item.source_id).collect();
-        let mut contexts=copy_group_parent_anchors(&code.html,&roots)?;
+        let index = code.layer_index()?;
+        let roots: Vec<_> = snapshot.items.iter()
+            .map(|item| item.source_id)
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
+        let mut contexts = copy_group_parent_anchors(&code.html, &roots)?;
         contexts.retain(|id,_|!snapshot.logical_groups.contains_key(id)||
             !crate::document_hook_declares_no_box(code,*id,f64::from(layout.width)));
         Ok(Some(contexts))
     }
 
-    /// Defer selection to visible editor roots, not every physical sibling
-    /// that happened to be carried in the clipboard bundle.
     pub fn authored_clipboard_selection(bundle: &serde_json::Value) -> Vec<Uuid> {
         let Ok(bundle) = serde_json::from_value::<AuthoredCopyBundle>(bundle.clone()) else {
             return vec![];
@@ -2502,8 +3847,6 @@ impl Project {
         ).collect()
     }
 
-    /// Deferred Cut→Paste publishes the entire move or nothing. The source and
-    /// destination are both part of the outer command's one undo snapshot.
     pub(crate) fn move_document_clipboard(
         &mut self,
         bundle: &serde_json::Value,
@@ -2521,8 +3864,6 @@ impl Project {
         if destination.document_source().is_none()
             && (!destination.elements().is_empty() || destination.code().is_some())
         {
-            // Preflight only the destination. A failed projection must not
-            // remove anything from the donor or rewrite unrelated layouts.
             *self = crate::canvas_document::prepare_document_layout(self,page,size)?;
         }
         let destination = self.page(page)?.size(size)
@@ -2532,8 +3873,6 @@ impl Project {
         if !snapshot.logical_groups.is_empty() && parent.is_none()
             && snapshot.items.iter().all(|item| (item.source_page, item.source_size) == (page, size))
         {
-            // A same-layout move is a geometry edit. Keeping the real nodes in
-            // place avoids breaking sibling selectors and authored JS ancestry.
             if offset == [0., 0.] { return Ok(()); }
             let before = Rect { x: 0., y: 0., width: 1., height: 1. };
             let source = destination.document_source()
@@ -2600,8 +3939,6 @@ impl Project {
                 Ok(ids)
             };
             let mut after = after.ok_or_else(|| Error("The cut artwork no longer exists.".into()))?;
-            // Within the same document the same hooks will be inserted again, so
-            // preserve the author's exact stylesheet and script rather than re-emitting them.
             if (from_page, from_size) == (page, size) {
                 same_layout_cascade = Some(AuthoredCascadeSnapshot::capture(
                     &before, f64::from(layout.width), deleted.clone(),
@@ -2629,7 +3966,6 @@ impl Project {
             if !before.logical_groups().is_empty() {
                 let mut groups = before.logical_groups().clone();
                 groups.retain(|group, _| !deleted.contains(group));
-                // An individually cut member must not silently lose its group.
                 ensure(groups.values().flatten().all(|id| !deleted.contains(id)),
                     "Cut the entire logical group to keep its membership. No artwork was moved.")?;
                 transaction.replace_logical_groups(groups)?;
@@ -2647,7 +3983,6 @@ impl Project {
                 self.document_layer_notes.entry(size).or_default().extend(notes);
             }
         }
-        // Ownership must move with preserved hook IDs, before the final paste validates.
         let moved = |from_page: Uuid, from_size: Option<Uuid>, id: Uuid| {
             moved_by_layout.iter().any(|(&(p, s), ids)| {
                 (p, s) != (page, size)
@@ -2678,7 +4013,6 @@ impl Project {
                 *size_id = Some(size);
             }
         }
-        // The planner produces one source-checked command for all document-only roots.
         let [paste]: [crate::Command; 1] = commands.try_into()
             .map_err(|_| Error("The document move could not be prepared atomically.".into()))?;
         let mut pasted = self.apply(self.revision, paste)?;
@@ -2696,9 +4030,6 @@ impl Project {
         Ok(())
     }
 
-    /// Plan commands to paste a captured authored copy bundle onto any target
-    /// page/breakpoint, remapping element UUIDs and HTML `#id`s and bringing
-    /// along scoped CSS rules.
     pub fn plan_authored_paste(
         &self,
         bundle: &serde_json::Value,
@@ -2710,8 +4041,6 @@ impl Project {
         self.plan_authored_clipboard(bundle, target_page_id, target_size_id, target_parent_id, [offset, offset], false)
     }
 
-    /// Plan the paste side of a checked, atomic Cut. A document-only move keeps
-    /// its layer hook UUIDs; a duplicate always allocates new ones.
     pub fn plan_authored_cut_paste(
         &self,
         bundle: &serde_json::Value,
@@ -2737,6 +4066,74 @@ impl Project {
         self.plan_authored_clipboard(bundle, page, size, parent, offset, false)
     }
 
+    pub(crate) fn plan_authored_paste_at_page_root(
+        &self,
+        bundle: &serde_json::Value,
+        page: Uuid,
+        size: Uuid,
+    ) -> Result<(Vec<crate::Command>, Vec<Uuid>)> {
+        self.plan_authored_clipboard_with_placement(bundle, page, size, None, [0., 0.], false, true)
+    }
+
+    pub fn authored_clipboard_uses_flow_layout(&self, bundle: &serde_json::Value) -> bool {
+        let Ok(parsed) = serde_json::from_value::<AuthoredCopyBundle>(bundle.clone()) else {
+            return false;
+        };
+        if parsed.items.is_empty() {
+            return false;
+        }
+        let mut saw_markup = false;
+        for item in &parsed.items {
+            if item.element.is_some() {
+                return false;
+            }
+            let Some(markup) = item.markup.as_deref() else {
+                continue;
+            };
+            saw_markup = true;
+            let live_source = self
+                .page(item.source_page)
+                .ok()
+                .and_then(|p| p.size(item.source_size))
+                .and_then(|s| s.document_source().map(|code| (code.clone(), f64::from(s.width))))
+                .filter(|(code, _)| {
+                    code.layer_index()
+                        .is_ok_and(|idx| idx.get(item.source_id).is_some())
+                });
+            let (code, width) = match live_source {
+                Some(pair) => pair,
+                None => {
+                    let mut combined_css = String::new();
+                    for rule in item.shared_css.iter().chain(item.instance_css.iter()) {
+                        combined_css.push_str(rule);
+                        combined_css.push('\n');
+                    }
+                    (
+                        crate::SharedPageCode::new(crate::PageCode {
+                            html: markup.to_owned(),
+                            css: combined_css,
+                            js: String::new(),
+                        }),
+                        1440.0,
+                    )
+                }
+            };
+            let lens = crate::CascadeLens::for_project(self, &code, width);
+            let is_out_of_flow = lens
+                .get(item.source_id, crate::CascadeState::Default, "position")
+                .is_some_and(|decl| {
+                    matches!(
+                        decl.resolved_value.trim().to_ascii_lowercase().as_str(),
+                        "absolute" | "fixed"
+                    )
+                });
+            if is_out_of_flow {
+                return false;
+            }
+        }
+        saw_markup
+    }
+
     fn plan_authored_clipboard(
         &self,
         bundle: &serde_json::Value,
@@ -2746,12 +4143,32 @@ impl Project {
         offset: [f64; 2],
         preserve_document_ids: bool,
     ) -> Result<(Vec<crate::Command>, Vec<Uuid>)> {
+        self.plan_authored_clipboard_with_placement(
+            bundle,
+            target_page_id,
+            target_size_id,
+            target_parent_id,
+            offset,
+            preserve_document_ids,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_authored_clipboard_with_placement(
+        &self,
+        bundle: &serde_json::Value,
+        target_page_id: Uuid,
+        target_size_id: Uuid,
+        target_parent_id: Option<Uuid>,
+        offset: [f64; 2],
+        preserve_document_ids: bool,
+        force_page_root: bool,
+    ) -> Result<(Vec<crate::Command>, Vec<Uuid>)> {
         ensure(offset.iter().all(|value| value.is_finite()), "A clipboard move needs finite coordinates.")?;
         let mut bundle: AuthoredCopyBundle = serde_json::from_value(bundle.clone())
             .map_err(|_| Error("The copied artwork could not be read. Copy it again.".into()))?;
         ensure(!bundle.items.is_empty(), "There is no copied artwork to paste.")?;
-        // Skip exact pictures the destination already owns. In particular,
-        // the live Alt-drag plan cannot carry independent asset insertions.
         bundle.pictures.retain(|&id, uri| self.picture_uri(id).as_deref() != Some(uri.as_str()));
 
         let target_layout = self
@@ -2785,7 +4202,10 @@ impl Project {
         if copies_private_layer_metadata {
             ensure(target_layout.elements().is_empty() &&
                 (target_layout.document_source().is_some() || original_code.is_none())
-                && bundle.items.iter().all(|item| item.element.is_none() && item.markup.is_some()),
+                && bundle.items.iter().all(|item| {
+                    item.element.is_none()
+                        && (item.markup.is_some() || bundle.logical_groups.contains_key(&item.source_id))
+                }),
                 "Paste artwork with private layer metadata into a document layout.")?;
         }
         let empty_baseline = (original_code.is_none() && target_layout.elements().is_empty()
@@ -2808,7 +4228,10 @@ impl Project {
         if has_groups {
             ensure(target_layout.elements().is_empty() &&
                 (target_layout.code().is_none() || target_layout.document_source().is_some()) &&
-                bundle.items.iter().all(|item| item.element.is_none() && item.markup.is_some()),
+                bundle.items.iter().all(|item| {
+                    item.element.is_none()
+                        && (item.markup.is_some() || bundle.logical_groups.contains_key(&item.source_id))
+                }),
                 "Paste logical groups into standalone document artwork.")?;
             let occupied = original_code.as_ref().map(|code| code.layer_index()).transpose()?;
             for item in &bundle.items {
@@ -2837,8 +4260,11 @@ impl Project {
                 hidden_by_group.extend(mapped.iter().copied());
                 new_groups.insert(remap(group)?, mapped);
             }
-            let roots:Vec<_>=bundle.items.iter().map(|item|item.source_id).collect();
-            let root_ids:BTreeSet<_>=roots.iter().copied().collect();
+            let roots: Vec<_> = bundle.items.iter()
+                .filter(|item| item.markup.is_some())
+                .map(|item| item.source_id)
+                .collect();
+            let root_ids: BTreeSet<_> = roots.iter().copied().collect();
             let parent_receipt=&bundle.group_parent_anchors;
             ensure(parent_receipt.is_empty() || parent_receipt.keys().copied().collect::<BTreeSet<_>>()==root_ids
                 && parent_receipt.values().all(|key|parent_receipt.get(key)==Some(key)),
@@ -2846,10 +4272,6 @@ impl Project {
             let same_scope=target_parent_id.is_none()&&bundle.items.iter().all(|item|
                 (item.source_page,item.source_size)==(target_page_id,target_size_id));
             let spans_contexts=parent_receipt.values().copied().collect::<BTreeSet<_>>().len()>1;
-            // A logical group's paint roots may have different untagged
-            // wrappers. In-place duplicate stays in each exact parent,
-            // after that parent's last selected root. Never flatten them into
-            // a different container without a checked contextual transfer.
             if same_scope {
                 match copy_group_parent_anchors(&next_code.html,&roots) {
                     Ok(anchors)=>{
@@ -2867,9 +4289,6 @@ impl Project {
         let mut pasted_private_layer_metadata = BTreeMap::new();
         let mut pasted_elements = Vec::with_capacity(bundle.items.len());
         let mut pasted_root_ids = Vec::with_capacity(bundle.items.len());
-        // Materialize older clipboard records directly into document markup.
-        // A picture may arrive in the same transaction, so render from a
-        // scratch asset view without changing the live destination.
         let mut render_with_pictures = None;
         if !bundle.pictures.is_empty() && bundle.items.iter().any(|item| item.markup.is_none()) {
             let mut render = self.clone();
@@ -2899,8 +4318,6 @@ impl Project {
                 ensure(pasted_private_layer_metadata.insert(*fresh, label.clone()).is_none(),
                     "Copied layer metadata was assigned twice.")?;
             }
-            // For source-only layers a pure offset needs no approximated rectangle:
-            // only the coordinate difference is used by the placement helper.
             let before_rect = element.as_ref().map(|el| el.rect).unwrap_or(Rect {
                 x: 0., y: 0., width: 1., height: 1.,
             });
@@ -2940,8 +4357,66 @@ impl Project {
                     "The clipboard repeats a recovered child.")?;
             }
             let has_markup = item.markup.is_some();
+            let is_virtual_group = has_groups
+                && !has_markup
+                && element.is_none()
+                && bundle.logical_groups.contains_key(&item.source_id);
+            if is_virtual_group {
+                if !hidden_by_group.contains(&new_root_id) {
+                    pasted_root_ids.push(new_root_id);
+                }
+                continue;
+            }
             let snippet = match item.markup {
-                Some(raw_html) => remap_copied_html(&raw_html, uuid_map, html_id_map),
+                Some(raw_html) => {
+                    let mut remapped = remap_copied_html(&raw_html, uuid_map, html_id_map);
+                    if remapped.contains(crate::DOCUMENT_COMPONENT_ATTR)
+                        && let Ok(parsed) = crate::SharedPageCode::new(crate::PageCode {
+                            html: remapped.clone(),
+                            css: String::new(),
+                            js: String::new(),
+                        })
+                        .layer_index()
+                    {
+                        let dom = dom_query::Document::from(remapped.as_str());
+                        for &layer_id in parsed.document_order() {
+                            let comp = dom
+                                .select(&format!(r#"[data-d="{layer_id}"]"#))
+                                .nodes()
+                                .first()
+                                .and_then(|n| n.attr(crate::DOCUMENT_COMPONENT_ATTR))
+                                .map(|s| s.to_string());
+                            if let Some(comp) = comp
+                                && Uuid::parse_str(&comp)
+                                    .ok()
+                                    .is_none_or(|def_id| !self.linked.contains_key(&def_id))
+                            {
+                                if let Ok(cleaned) = crate::code_index::patch_layer_attributes(
+                                    &remapped,
+                                    layer_id,
+                                    &[
+                                        (crate::DOCUMENT_COMPONENT_ATTR, None),
+                                        (crate::DOCUMENT_COMPONENT_OVERRIDE_ATTR, None),
+                                    ],
+                                ) {
+                                    remapped = cleaned;
+                                }
+                                if let Ok(sub) = parsed.editor_subtree(&[layer_id]) {
+                                    for child_id in sub {
+                                        if let Ok(cleaned) = crate::code_index::patch_layer_attributes(
+                                            &remapped,
+                                            child_id,
+                                            &[(crate::DOCUMENT_COMPONENT_SLOT_ATTR, None)],
+                                        ) {
+                                            remapped = cleaned;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    remapped
+                }
                 None => {
                     let draft = element.as_ref().ok_or_else(|| Error("The copied layer has no artwork.".into()))?;
                     let parent_layout = match target_parent_id {
@@ -2958,13 +4433,13 @@ impl Project {
                         std::slice::from_ref(draft), &parent_layout,
                     )?;
                     append_css_block(&mut next_code.css, &css);
-                    // Generated indentation is not part of the copied subtree.
-                    // Keep the destination's existing whitespace exactly.
                     fragment.trim().to_owned()
                 }
             };
             let group_parent_key=grouped_parent_keys.get(&item.source_id).copied();
-            let after_source = if has_groups {
+            let after_source = if force_page_root {
+                None
+            } else if has_groups {
                 group_parent_key.and_then(|key|grouped_after.get(&key).copied())
             } else if same_layout && target_parent_id.is_none() {
                 Some(item.source_id)
@@ -2975,7 +4450,11 @@ impl Project {
                 let found = crate::focused_page_html(&next_code.html, &[parent]);
                 ensure(found.len() == 1, "The paste destination no longer exists in this document.")?;
             }
-            insert_pasted_html_snippet(&mut next_code.html, &snippet, after_source, target_parent_id);
+            if force_page_root && target_parent_id.is_none() {
+                insert_at_end_of_page_root(&mut next_code.html, &snippet);
+            } else {
+                insert_pasted_html_snippet(&mut next_code.html, &snippet, after_source, target_parent_id);
+            }
             crate::document_mask::install_copied_modifier_rules(&mut next_code,&snippet);
             if let Some(key)=group_parent_key {
                 ensure(after_source.is_some_and(|anchor|
@@ -2996,7 +4475,8 @@ impl Project {
             ensure(!reuse_source || html_id_map.iter().all(|(old, new)| old == new),
                 "An authored HTML ID is ambiguous. Rename it before moving this artwork.")?;
             for rule in item.instance_css.iter().filter(|_| !reuse_source) {
-                let remapped = crate::document_stack::remap_stack_copy_for_destination(rule,uuid_map,&next_code.html)
+                let remapped = crate::document_fills::remap_fill_overlay_block(rule, uuid_map)
+                    .or_else(|| crate::document_stack::remap_stack_copy_for_destination(rule,uuid_map,&next_code.html))
                     .unwrap_or_else(||remap_copied_css(rule, uuid_map, html_id_map));
                 if !remapped.trim().is_empty() {
                     append_css_block(&mut next_code.css, &remapped);
@@ -3012,15 +4492,24 @@ impl Project {
             }
 
             if !same_layout || !had_code || (pure_markup && !reuse_source) {
+                if !item.inherited_vars.is_empty() && (!same_layout || !had_code) {
+                    let mut decls = String::new();
+                    for (var_name, var_val) in &item.inherited_vars {
+                        decls.push_str(&format!("  {var_name}: {var_val};\n"));
+                    }
+                    append_css_block(
+                        &mut next_code.css,
+                        &format!(
+                            "[data-d=\"{new_root_id}\"], [data-desegnos-id=\"{new_root_id}\"] {{\n{decls}}}"
+                        ),
+                    );
+                }
                 for rule in &item.shared_css {
                     let trimmed = rule.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
                     if pure_markup {
-                        // A normal paste after deleting the final consumer may need the
-                        // captured class rule back. A still-live rule for one of its classes
-                        // wins; never paste stale source back on top of it.
                         if same_layout && original_code.as_ref().is_some_and(|active| {
                             shared_rule_has_live_class(trimmed, active, &item.class_names)
                         }) {
@@ -3040,8 +4529,6 @@ impl Project {
                             ensure(!conflicts, "The destination already uses the same animation name. Rename it in Code before pasting.")?;
                             append_css_block(&mut next_code.css, &remapped);
                         } else {
-                            // A class carried from a different layout must not restyle
-                            // existing destination artwork that happens to share its name.
                             let scoped = include_scope_root(&remapped);
                             append_css_block(&mut next_code.css, &format!(
                                 r#"@scope ([data-d="{new_root_id}"], [data-desegnos-id="{new_root_id}"]) {{
@@ -3142,9 +4629,6 @@ impl Project {
 
         if has_groups {
             let width = f64::from(target_layout.width);
-            // Decide against the assembled destination. A sibling or media
-            // rule can make the same hook a real box in one layout and a
-            // marker in another; a partial DOM cannot answer that question.
             let assembled = crate::SharedPageCode::new(next_code.clone());
             measured_group_offsets.retain(|change| !new_groups.contains_key(&change.id)
                 || !crate::document_hook_declares_no_box(&assembled, change.id, width));
@@ -3159,13 +4643,12 @@ impl Project {
             }
             let mut metadata = original_code.as_ref().map(|code| code.private_layer_metadata().clone()).unwrap_or_default();
             metadata.extend(pasted_private_layer_metadata.clone());
-            let grouped = crate::SharedPageCode::new(next_code.clone()).with_private_layer_metadata(metadata)?;
+            let mut validate = original_code.as_ref().map(|code| code.logical_groups().clone()).unwrap_or_default();
+            validate.extend(new_groups.clone());
+            let grouped = crate::SharedPageCode::new(next_code.clone()).with_editor_metadata(validate, metadata)?;
             crate::authored_geometry::verify_document_placements(
                 &grouped, &measured_group_offsets, f64::from(target_layout.width),
             )?;
-            let mut validate = original_code.as_ref().map(|code| code.logical_groups().clone()).unwrap_or_default();
-            validate.extend(new_groups.clone());
-            grouped.with_logical_groups(validate)?;
         }
 
         let insert_index = match target_parent_id {
@@ -3284,7 +4767,9 @@ impl Project {
                 members.retain(|member| !deleted.contains(member));
                 !deleted.contains(group) && !members.is_empty()
             });
-            transaction.replace_logical_groups(groups)?;
+            let mut metadata = before.private_layer_metadata().clone();
+            metadata.retain(|id, _| !deleted.contains(id));
+            transaction.replace_logical_groups_and_metadata(groups, metadata)?;
         }
         self.commit_layout_document(page, size, &before, transaction)?;
         self.prune_requests();
@@ -3324,8 +4809,6 @@ impl Project {
                 }).collect::<BTreeMap<_, _>>();
                 let html = remap_copied_html(&source.html, &ids, &html_ids);
                 let css = remap_copied_css(&source.css, &ids, &html_ids);
-                // Keep the copied default and class rules local to its root
-                // if both recovered fragments are restored later.
                 let css = include_scope_root(&css);
                 (html, format!(r#"@scope ([data-d="{root}"]) {{
 {css}
@@ -3424,41 +4907,139 @@ impl Project {
             ensure(components.binding(*id).is_none_or(|binding| binding.instance == *id),
                 "Reorder component instances, not their shared slots.")?;
         }
+        let dom_before: Vec<Uuid> = edit
+            .before
+            .iter()
+            .copied()
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
+        let dom_after: Vec<Uuid> = edit
+            .after
+            .iter()
+            .copied()
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
         let dom = dom_query::Document::from(before.html.as_str());
         let mut actual_parent = None;
-        for id in &edit.before {
+        let mut same_html_parent = true;
+        for id in &dom_before {
             let selector = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
             let matched = dom.select(&selector);
             let [node] = matched.nodes() else {
                 return Err(Error("A layer has an ambiguous document hook.".into()));
             };
             let parent = node.parent().ok_or_else(|| Error("This layer has no document parent.".into()))?.id;
-            ensure(actual_parent.is_none_or(|other| other == parent),
-                "Reorder only layers that share the same HTML parent.")?;
+            if actual_parent.is_some_and(|other| other != parent) {
+                same_html_parent = false;
+            }
             actual_parent = Some(parent);
         }
-        let mut slices = BTreeMap::new();
-        for slice in crate::focused_page_html(&before.html, &edit.before) {
-            let start = slice.element.as_ptr() as usize - before.html.as_ptr() as usize;
-            slices.insert(slice.id, (start..start + slice.element.len(), slice.element));
-        }
-        ensure(slices.len() == edit.before.len(), "Reordering would rewrite surrounding HTML.")?;
         let mut transaction = crate::DocTransaction::begin(&before);
-        // Replace fixed sibling slots in reverse byte order. Untracked DOM,
-        // comments, scripts, CSS and listener selector IDs are left intact.
-        for (old, new) in edit.before.iter().zip(&edit.after).rev() {
-            if old != new {
-                let (span, expected) = &slices[old];
-                transaction.replace_html(span.clone(), expected, slices[new].1)?;
+        if same_html_parent {
+            let mut slices = BTreeMap::new();
+            for slice in crate::focused_page_html(&before.html, &dom_before) {
+                let start = slice.element.as_ptr() as usize - before.html.as_ptr() as usize;
+                slices.insert(slice.id, (start..start + slice.element.len(), slice.element));
+            }
+            ensure(slices.len() == dom_before.len(), "Reordering would rewrite surrounding HTML.")?;
+            for (old, new) in dom_before.iter().zip(&dom_after).rev() {
+                if old != new {
+                    let (span, expected) = &slices[old];
+                    transaction.replace_html(span.clone(), expected, slices[new].1)?;
+                }
+            }
+        } else {
+            ensure(
+                edit.parent.is_none(),
+                "Reorder only layers that share the same HTML parent.",
+            )?;
+            let original_count = crate::LayerIndex::parse(&before.html)?.document_order().len();
+            let mut next_html = before.html.clone();
+            let mut extracted: BTreeMap<Uuid, String> = BTreeMap::new();
+            for id in dom_before.iter().rev() {
+                if !moving.contains(id) {
+                    continue;
+                }
+                let focused = crate::focused_page_html(&next_html, &[*id]);
+                let [slice] = focused.as_slice() else {
+                    return Err(Error("Reordering would rewrite surrounding HTML.".into()));
+                };
+                let start = slice.element.as_ptr() as usize - next_html.as_ptr() as usize;
+                let end = start + slice.element.len();
+                extracted.insert(*id, slice.element.to_owned());
+                let mut rm_end = end;
+                if next_html[rm_end..].starts_with("\r\n") {
+                    rm_end += 2;
+                } else if next_html[rm_end..].starts_with('\n') {
+                    rm_end += 1;
+                }
+                next_html.replace_range(start..rm_end, "");
+            }
+            for (pos, id) in dom_after.iter().enumerate() {
+                let Some(fragment) = extracted.get(id) else {
+                    continue;
+                };
+                let next_anchor = dom_after[pos + 1..]
+                    .iter()
+                    .find(|other| !moving.contains(other) || extracted.get(other).is_none())
+                    .copied();
+                let prev_anchor = dom_after[..pos].iter().rev().copied().next();
+                let insert_at = if let Some(anchor) = next_anchor
+                    && let Some(slice) = crate::focused_page_html(&next_html, &[anchor]).into_iter().next()
+                {
+                    slice.element.as_ptr() as usize - next_html.as_ptr() as usize
+                } else if let Some(anchor) = prev_anchor
+                    && let Some(slice) = crate::focused_page_html(&next_html, &[anchor]).into_iter().next()
+                {
+                    let start = slice.element.as_ptr() as usize - next_html.as_ptr() as usize;
+                    start + slice.element.len()
+                } else {
+                    return Err(Error("Reorder only layers that share the same HTML parent.".into()));
+                };
+                let mut chunk = String::with_capacity(fragment.len() + 2);
+                if insert_at > 0 && !next_html[..insert_at].ends_with('\n') {
+                    chunk.push('\n');
+                }
+                chunk.push_str(fragment);
+                if !fragment.ends_with('\n') {
+                    chunk.push('\n');
+                }
+                next_html.insert_str(insert_at, &chunk);
+            }
+            let parsed = crate::LayerIndex::parse(&next_html)?;
+            ensure(
+                parsed.roots() == dom_after.as_slice()
+                    && parsed.document_order().len() == original_count,
+                "Reorder only layers that share the same HTML parent.",
+            )?;
+            let mut next = (*before).clone();
+            next.html = next_html;
+            transaction.replace_document(next);
+        }
+        if !before.logical_groups().is_empty() {
+            let pos: BTreeMap<Uuid, usize> = edit
+                .after
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            let mut groups = before.logical_groups().clone();
+            let mut changed = false;
+            for members in groups.values_mut() {
+                if members.len() > 1 && members.iter().all(|id| pos.contains_key(id)) {
+                    let prev = members.clone();
+                    members.sort_by_key(|id| pos[id]);
+                    changed |= *members != prev;
+                }
+            }
+            if changed {
+                transaction.replace_logical_groups(groups)?;
             }
         }
         self.commit_layout_document(edit.page_id, edit.size_id, &before, transaction)
     }
 
-    /// Prepare a single checked source edit for an artwork transform. The
-    /// matrix is relative to the existing computed transform and CSS pivot.
-    /// Keep the authored transform list (including variables) instead of
-    /// replacing it with the editor's projected layer style.
     pub fn plan_document_artwork_transform(
         &self, page: Uuid, size: Uuid, transforms: &[(Uuid, crate::ArtworkTransform)],
     ) -> Result<crate::LayoutCodeDraft> {
@@ -3537,11 +5118,38 @@ impl Project {
         let destination = parent.map(|id| index.get(id)
             .ok_or_else(|| Error("This group no longer exists.".into()))).transpose()?;
         let targets = destination.map_or(index.roots(), |node| node.children.as_slice());
-        ensure(expected == targets && sibling.is_none_or(|id| targets.contains(&id) && !rects.contains_key(&id)),
-            "The destination changed before the drop.")?;
-        let moved: Vec<_> = index.document_order().iter().copied().filter(|id| rects.contains_key(id)).collect();
-        ensure(!moved.is_empty() && moved.len() == rects.len(),
-            "Choose layers in this layout before dropping them.")?;
+        let physical_targets: Vec<Uuid> = targets
+            .iter()
+            .copied()
+            .filter(|id| index.get(*id).is_some_and(|entry| !entry.virtual_group))
+            .collect();
+        ensure(
+            (expected == targets || expected == physical_targets)
+                && sibling.is_none_or(|id| targets.contains(&id) && !rects.contains_key(&id)),
+            "The destination changed before the drop.",
+        )?;
+        let physical_sibling = match sibling {
+            Some(id) if index.get(id).is_some_and(|entry| entry.virtual_group) => {
+                let members = index.editor_subtree(&[id])?;
+                physical_targets
+                    .iter()
+                    .copied()
+                    .find(|child| members.contains(child) && !rects.contains_key(child))
+            }
+            other => other,
+        };
+        let moved: Vec<_> = index
+            .document_order()
+            .iter()
+            .copied()
+            .filter(|id| rects.contains_key(id))
+            .collect();
+        ensure(
+            !moved.is_empty()
+                && moved.len() == rects.len()
+                && moved.iter().all(|id| index.get(*id).is_some_and(|entry| !entry.virtual_group)),
+            "Choose layers in this layout before dropping them.",
+        )?;
         for rect in rects.values() { validate_element_rect(rect)?; }
         let subtree = document_subtree_ids(&index, &moved)?;
         let components = crate::DocumentComponentIndex::from_code(self, &before)?;
@@ -3558,44 +5166,81 @@ impl Project {
         if let Some(id) = parent {
             let css = |id, name| crate::resolve_element_css_property_from_shared_code_for_width(&before, id, name, width);
             let display = css(id, "display");
-            in_stack = display.as_ref().is_some_and(|value| matches!(value.trim(), "flex" | "inline-flex"))
-                && destination.is_some_and(|entry| matches!(entry.editor_kind.as_deref(), Some("group" | "stack")));
-            in_grid = display.as_ref().is_some_and(|value| matches!(value.trim(), "grid" | "inline-grid"))
-                && destination.is_some_and(|entry| matches!(entry.editor_kind.as_deref(), Some("group" | "grid")));
-            let free_group = css(id, "position").is_some_and(|value| matches!(value.trim(), "relative" | "absolute" | "fixed"))
-                && display.as_ref().is_none_or(|value| matches!(value.trim(), "block" | "flow-root"));
+            let is_container = destination.is_some_and(|entry| {
+                matches!(
+                    entry.tag.as_str(),
+                    "div"
+                        | "section"
+                        | "article"
+                        | "aside"
+                        | "header"
+                        | "footer"
+                        | "nav"
+                        | "main"
+                        | "form"
+                        | "ul"
+                        | "ol"
+                        | "li"
+                        | "figure"
+                        | "figcaption"
+                        | "fieldset"
+                        | "details"
+                )
+            });
+            in_stack = is_container
+                && display
+                    .as_ref()
+                    .is_some_and(|value| matches!(value.trim(), "flex" | "inline-flex"));
+            in_grid = is_container
+                && display
+                    .as_ref()
+                    .is_some_and(|value| matches!(value.trim(), "grid" | "inline-grid"));
+            let free_group = is_container
+                && display
+                    .as_ref()
+                    .is_none_or(|value| matches!(value.trim(), "block" | "flow-root"));
             ensure(!subtree.contains(&id) && !index.locked_by_ancestry(id)
                 && components.binding(id).is_none() && (in_stack || in_grid || free_group),
                 "Drop into an unlocked Group, Stack or Grid outside the moving layers.")?;
             if in_stack || in_grid {
-                ensure(targets.iter().filter(|id| !subtree.contains(id)).all(|id|
+                ensure(physical_targets.iter().filter(|id| !subtree.contains(id)).all(|id|
                     css(*id, "order").is_none_or(|value| value.trim() == "0")),
                     "This container has a custom CSS order. Reorder its layers in Code.")?;
             }
             if in_grid {
                 ensure(css(id, "grid-auto-flow").is_none_or(|value| value.trim() == "row")
-                    && targets.iter().filter(|id| !subtree.contains(id)).all(|id|
+                    && physical_targets.iter().filter(|id| !subtree.contains(id)).all(|id|
                         GRID_PLACEMENT.iter().all(|key|
                             css(*id, key).is_none_or(|value| value.trim() == "auto"))),
                     "This Grid has custom cell placement. Reorder its layers in Code.")?;
             }
         }
-        // Align with the same lexical and cascade preservation used by Group and Ungroup.
-        let original_count = index.document_order().len();
+        let original_count = crate::LayerIndex::parse(&before.html)?.document_order().len();
+        let physical_order: BTreeSet<Uuid> = index
+            .document_order()
+            .iter()
+            .copied()
+            .filter(|id| index.get(*id).is_some_and(|entry| !entry.virtual_group))
+            .collect();
+        let physical_subtree: BTreeSet<Uuid> = subtree
+            .iter()
+            .copied()
+            .filter(|id| index.get(*id).is_some_and(|entry| !entry.virtual_group))
+            .collect();
         let (cascade, stationary) = AuthoredCascadeSnapshot::capture(
-            &before, width, index.document_order().iter().copied().collect(),
-        ).partition(&subtree);
+            &before, width, physical_order,
+        ).partition(&physical_subtree);
         let mut next = (*before).clone();
         for id in &moved {
-            next.html = crate::code_index::reparent_authored_element(&next.html, *id, parent, sibling)?
+            next.html = crate::code_index::reparent_authored_element(&next.html, *id, parent, physical_sibling)?
                 .ok_or_else(|| Error("The destination cannot receive these layers without rewriting their markup.".into()))?;
         }
         let parsed = crate::LayerIndex::parse(&next.html)?;
         let actual = if let Some(id) = parent {
             parsed.get(id).ok_or_else(|| Error("The destination group was lost during the drop.".into()))?.children.as_slice()
         } else { parsed.roots() };
-        let mut order: Vec<_> = expected.into_iter().filter(|id| !rects.contains_key(id)).collect();
-        let position = sibling.and_then(|id| order.iter().position(|child| *child == id)).unwrap_or(order.len());
+        let mut order: Vec<_> = physical_targets.iter().copied().filter(|id| !rects.contains_key(id)).collect();
+        let position = physical_sibling.and_then(|id| order.iter().position(|child| *child == id)).unwrap_or(order.len());
         order.splice(position..position, moved.iter().copied());
         ensure(actual == order && parsed.document_order().len() == original_count,
             "The browser would move artwork outside the requested destination.")?;
@@ -3617,11 +5262,33 @@ impl Project {
         ensure(!cascade.gains_unrepresented_styles(&next),
             "Moving into this group would pick up new authored styling.")?;
         cascade.preserve_after_reparent(&mut next);
+        let mut placed_rects: BTreeMap<Uuid, Rect> = BTreeMap::new();
         for &id in &moved {
-            set_document_structure_rect(&mut next, id, rects[&id], in_stack || in_grid);
+            let mut target_rect = rects[&id];
+            if !in_stack && !in_grid {
+                if next.css.contains(&format!("desegnos-position:{id}")) {
+                    next.css = crate::authored_geometry::restore_stack_placement(&next.css, id, None);
+                }
+                let next_shared = crate::SharedPageCode::new(next.clone());
+                let next_lens = crate::CascadeLens::for_project(self, &next_shared, width);
+                let own_translate = next_lens
+                    .get(id, crate::CascadeState::Default, "translate")
+                    .map(|d| d.resolved_value);
+                let own_transform = next_lens
+                    .get(id, crate::CascadeState::Default, "transform")
+                    .map(|d| d.resolved_value);
+                let (tx, ty) = parse_own_resting_translation(
+                    own_translate.as_deref(),
+                    own_transform.as_deref(),
+                    target_rect.width,
+                    target_rect.height,
+                );
+                target_rect.x -= tx;
+                target_rect.y -= ty;
+            }
+            placed_rects.insert(id, target_rect);
+            set_document_structure_rect(&mut next, id, target_rect, in_stack || in_grid);
             if in_stack || in_grid {
-                // Use the requested normal-flow order, never the previous
-                // container's order or explicit grid cells.
                 let mut flow = BTreeMap::from([("order".into(), Some("0".into()))]);
                 if in_stack {
                     flow.insert("flex".into(), Some("0 0 auto".into()));
@@ -3638,14 +5305,14 @@ impl Project {
             "This drop would change another layer through an authored selector.")?;
         stationary.preserve_after_reparent(&mut next);
         let declarations = crate::authored_geometry::declarations_by_id_for_width(&next.html, &next.css, width);
-        for id in moved {
+        for &id in &moved {
             let matching = declarations.get(&id).is_some_and(|styles| {
                 let value = |key| styles.get(key).map(|s| crate::css_ast::strip_css_important(s).trim());
                 let near = |key, expected: f64| value(key)
                     .and_then(|s| s.strip_suffix("px")).and_then(|s| s.parse::<f64>().ok())
                     .is_some_and(|px| (px - expected).abs() < 0.001)
                     || (expected.abs() < 0.001 && value(key) == Some("0"));
-                let rect = rects[&id];
+                let rect = placed_rects[&id];
                 let placed = if in_stack || in_grid {
                     value("position") == Some("static")
                         && value("left") == Some("auto") && value("top") == Some("auto")
@@ -3664,6 +5331,30 @@ impl Project {
         }
         let mut transaction = crate::DocTransaction::begin(&before);
         transaction.replace_document(next);
+        if !before.logical_groups().is_empty() {
+            let moved_roots: BTreeSet<Uuid> = moved.iter().copied().collect();
+            let mut intact_groups = BTreeSet::new();
+            for &gid in before.logical_groups().keys() {
+                let leaves: Vec<Uuid> = index
+                    .logical_paint_roots(gid)
+                    .into_iter()
+                    .filter(|id| index.get(*id).is_some_and(|e| !e.virtual_group))
+                    .collect();
+                if !leaves.is_empty() && leaves.iter().all(|id| moved_roots.contains(id)) {
+                    intact_groups.insert(gid);
+                }
+            }
+            let removed: BTreeSet<Uuid> = moved_roots
+                .iter()
+                .copied()
+                .chain(intact_groups.iter().copied())
+                .collect();
+            let mut groups = before.logical_groups().clone();
+            let mut metadata = before.private_layer_metadata().clone();
+            if prune_logical_groups_preserving(&mut groups, &mut metadata, &removed, &intact_groups) {
+                transaction.replace_logical_groups_and_metadata(groups, metadata)?;
+            }
+        }
         self.commit_layout_document(page, size, &before, transaction)
     }
 
@@ -3674,6 +5365,68 @@ impl Project {
         let edit = match edit {
             DocumentStructure::Reparent { parent, before, next, rects } =>
                 return self.reparent_document_layers(page, size, parent, before, next, rects),
+            DocumentStructure::DetachLogicalMembers { members } => {
+                let layout = self.page(page)?.size(size)
+                    .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+                let before = layout.document_source().cloned()
+                    .ok_or_else(|| Error("Use document grouping only on standalone layout artwork.".into()))?;
+                let index = before.layer_index()?;
+                let moving: BTreeSet<Uuid> = members.into_iter().collect();
+                ensure(!moving.is_empty(), "Choose layers to move out of the group.")?;
+                for &id in &moving {
+                    ensure(!index.locked_by_ancestry(id), "Unlock these layers before moving them.")?;
+                }
+                let mut groups = before.logical_groups().clone();
+                let mut metadata = before.private_layer_metadata().clone();
+                prune_logical_groups(&mut groups, &mut metadata, &moving, None);
+                let mut transaction = crate::DocTransaction::begin(&before);
+                transaction.replace_logical_groups_and_metadata(groups, metadata)?;
+                return self.commit_layout_document(page, size, &before, transaction);
+            }
+            DocumentStructure::AttachLogicalMembers { group_id, members, index: insert_at } => {
+                let layout = self.page(page)?.size(size)
+                    .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+                let before = layout.document_source().cloned()
+                    .ok_or_else(|| Error("Use document grouping only on standalone layout artwork.".into()))?;
+                let idx = before.layer_index()?;
+                ensure(before.logical_groups().contains_key(&group_id), "This logical group no longer exists.")?;
+                ensure(!idx.locked_by_ancestry(group_id), "Unlock this group before adding layers to it.")?;
+                let mut unique_members = Vec::new();
+                for id in members {
+                    if !unique_members.contains(&id) {
+                        unique_members.push(id);
+                    }
+                }
+                ensure(!unique_members.is_empty(), "Choose layers to add to the group.")?;
+                let target_dom_parent = idx.get(group_id).and_then(|e| e.dom_parent);
+                let mut ancestors = BTreeSet::from([group_id]);
+                let mut cursor = idx.editor_parent(group_id);
+                while let Some(parent_id) = cursor {
+                    ancestors.insert(parent_id);
+                    cursor = idx.editor_parent(parent_id);
+                }
+                for &id in &unique_members {
+                    ensure(!ancestors.contains(&id), "Cannot move a group inside itself.")?;
+                    ensure(!idx.locked_by_ancestry(id), "Unlock these layers before moving them.")?;
+                    let entry = idx.get(id).ok_or_else(|| Error("A chosen layer no longer exists.".into()))?;
+                    ensure(
+                        entry.dom_parent == target_dom_parent,
+                        "Move layers into the group's container before adding them to the group.",
+                    )?;
+                }
+                let moving_set: BTreeSet<Uuid> = unique_members.iter().copied().collect();
+                let mut groups = before.logical_groups().clone();
+                let mut metadata = before.private_layer_metadata().clone();
+                prune_logical_groups(&mut groups, &mut metadata, &moving_set, Some(group_id));
+                if let Some(target_members) = groups.get_mut(&group_id) {
+                    target_members.retain(|id| !moving_set.contains(id));
+                    let at = insert_at.map_or(target_members.len(), |i| i.min(target_members.len()));
+                    target_members.splice(at..at, unique_members);
+                }
+                let mut transaction = crate::DocTransaction::begin(&before);
+                transaction.replace_logical_groups_and_metadata(groups, metadata)?;
+                return self.commit_layout_document(page, size, &before, transaction);
+            }
             other => other,
         };
         let layout = self.page(page)?.size(size)
@@ -3690,9 +5443,7 @@ impl Project {
             ensure(parts.into_iter().all(|id| !index.locked_by_ancestry(id)
                 && components.binding(id).is_none_or(|binding| binding.instance == id)),
                 "Unlock the entire group and edit shared components in their own definition.")?;
-            // The layers are already siblings: release editor membership only.
-            // The anchor may paint, have a listener, or affect CSS sibling
-            // selectors even when boxless. It must stay in the actual DOM.
+            let is_virtual = index.get(*group_id).is_some_and(|e| e.virtual_group);
             let mut groups = before.logical_groups().clone();
             groups.remove(group_id);
             if let Some(parent) = index.editor_parent(*group_id)
@@ -3702,7 +5453,169 @@ impl Project {
                 siblings.splice(offset..=offset, members.iter().copied());
             }
             let mut transaction = crate::DocTransaction::begin(&before);
+            if is_virtual {
+                let mut metadata = before.private_layer_metadata().clone();
+                metadata.remove(group_id);
+                transaction.replace_logical_groups_and_metadata(groups, metadata)?;
+                return self.commit_layout_document(page, size, &before, transaction);
+            }
+            let actual_dom = dom_query::Document::from(before.html.as_str());
+            let editor_created = actual_dom
+                .select(&format!(r#"[data-d="{group_id}"]"#))
+                .nodes()
+                .first()
+                .is_some_and(|node| node.attr("data-d-group").as_deref() == Some("group"));
+            if editor_created {
+                let deleted = BTreeSet::from([*group_id]);
+                let retained = index
+                    .document_order()
+                    .iter()
+                    .copied()
+                    .filter(|id| !deleted.contains(id) && !index.get(*id).is_some_and(|e| e.virtual_group))
+                    .collect();
+                let removed_html =
+                    crate::code_index::remove_authored_elements(&before.html, &deleted, &retained)?
+                        .ok_or_else(|| Error("This group no longer exists.".into()))?;
+                let mut cleaned = crate::code_index::clean_removed_code(
+                    &before,
+                    Some(removed_html.clone()),
+                    &deleted,
+                )
+                .unwrap_or_else(|| crate::PageCode {
+                    html: removed_html,
+                    ..(*before).clone()
+                });
+                let compared: BTreeSet<Uuid> = index
+                    .document_order()
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != *group_id && !index.get(*id).is_some_and(|e| e.virtual_group))
+                    .collect();
+                let snapshot = AuthoredCascadeSnapshot::capture(&before, width, compared);
+                ensure_untagged_selector_matches(&before, &actual_dom, &cleaned.html)?;
+                ensure(
+                    !snapshot.gains_unrepresented_styles(&cleaned),
+                    "Ungrouping would change another layer through an authored selector.",
+                )?;
+                snapshot.preserve_after_reparent(&mut cleaned);
+                transaction.replace_document(cleaned);
+            }
             transaction.replace_logical_groups(groups)?;
+            return self.commit_layout_document(page, size, &before, transaction);
+        }
+        if let DocumentStructure::Group {
+            group_id,
+            rects,
+            stack: false,
+        } = &edit
+        {
+            ensure(
+                !group_id.is_nil() && rects.len() > 1 && !rects.contains_key(group_id),
+                "Choose two or more layers and a new group ID.",
+            )?;
+            ensure(
+                index.get(*group_id).is_none() && !before.has_dormant_hook(*group_id),
+                "Choose two or more layers and a new group ID.",
+            )?;
+            let mut ids = Vec::new();
+            for &id in index.document_order() {
+                if let Some(rect) = rects.get(&id) {
+                    validate_element_rect(rect)?;
+                    ids.push(id);
+                }
+            }
+            ensure(
+                ids.len() == rects.len(),
+                "A selected layer no longer exists in this layout.",
+            )?;
+            let common_editor_parent = index.editor_parent(ids[0]);
+            let common_dom_parent = index.get(ids[0]).and_then(|layer| layer.parent);
+            ensure(
+                ids.iter().all(|&id| {
+                    index.editor_parent(id) == common_editor_parent
+                        && index.get(id).and_then(|n| n.parent) == common_dom_parent
+                }),
+                "Group only layers inside the same parent.",
+            )?;
+            let actual_dom = dom_query::Document::from(before.html.as_str());
+            let mut real_parents = BTreeSet::new();
+            for &id in &ids {
+                for physical_id in index
+                    .logical_paint_roots(id)
+                    .into_iter()
+                    .filter(|pid| !index.get(*pid).is_some_and(|e| e.virtual_group))
+                {
+                    let matched = actual_dom.select(&format!(
+                        r#"[data-d="{physical_id}"],[data-desegnos-id="{physical_id}"]"#
+                    ));
+                    let [node] = matched.nodes() else {
+                        return Err(Error(
+                            "A selected layer has an ambiguous document hook.".into(),
+                        ));
+                    };
+                    let parent = node
+                        .parent()
+                        .ok_or_else(|| Error("This layer has no document parent.".into()))?;
+                    real_parents.insert(parent.id);
+                }
+            }
+            ensure(
+                real_parents.len() == 1,
+                "Group only layers that are siblings in the actual document.",
+            )?;
+            let subtree = index.editor_subtree(&ids)?;
+            ensure(
+                subtree
+                    .iter()
+                    .copied()
+                    .chain([*group_id])
+                    .all(|id| !index.locked_by_ancestry(id)),
+                "Unlock the selected artwork before grouping or ungrouping it.",
+            )?;
+            let components = crate::DocumentComponentIndex::from_code(self, &before)?;
+            ensure(
+                ids.iter()
+                    .all(|&id| components.binding(id).is_none_or(|b| b.instance == id)),
+                "Group whole linked components rather than their internal slots.",
+            )?;
+            let mut groups = before.logical_groups().clone();
+            let members = if let Some(outer) = common_editor_parent
+                && let Some(siblings) = groups.get_mut(&outer)
+            {
+                let id_set: BTreeSet<Uuid> = ids.iter().copied().collect();
+                let ordered: Vec<Uuid> = siblings
+                    .iter()
+                    .copied()
+                    .filter(|id| id_set.contains(id))
+                    .collect();
+                let last_pos = siblings
+                    .iter()
+                    .rposition(|id| id_set.contains(id))
+                    .unwrap_or(siblings.len());
+                let removed_before = siblings[..last_pos]
+                    .iter()
+                    .filter(|id| id_set.contains(id))
+                    .count();
+                siblings.retain(|id| !id_set.contains(id));
+                let insert_pos = last_pos.saturating_sub(removed_before).min(siblings.len());
+                siblings.insert(insert_pos, *group_id);
+                ordered
+            } else {
+                ids
+            };
+            groups.insert(*group_id, members);
+            let mut metadata = before.private_layer_metadata().clone();
+            metadata.insert(
+                *group_id,
+                crate::PrivateLayerProperties {
+                    kind: Some("group".into()),
+                    visible: Some(true),
+                    logical_hidden: Some(false),
+                    ..Default::default()
+                },
+            );
+            let mut transaction = crate::DocTransaction::begin(&before);
+            transaction.replace_logical_groups_and_metadata(groups, metadata)?;
             return self.commit_layout_document(page, size, &before, transaction);
         }
         let committed_before=before.clone();
@@ -3717,7 +5630,11 @@ impl Project {
             DocumentStructure::Group { group_id, rects, stack } => (group_id, rects, stack, false,None),
             DocumentStructure::Mask { group_id, mask_id, bounds, rects, path } => (group_id,rects,false,false,Some((mask_id,bounds,path))),
             DocumentStructure::Ungroup { group_id, rects } => (group_id, rects, false,true,None),
-            DocumentStructure::Reparent { .. } => unreachable!("handled as a separate transaction"),
+            DocumentStructure::Reparent { .. }
+            | DocumentStructure::DetachLogicalMembers { .. }
+            | DocumentStructure::AttachLogicalMembers { .. } => {
+                unreachable!("handled as a separate transaction")
+            }
         };
         ensure(!group_id.is_nil() && !rects.is_empty() && !rects.contains_key(&group_id),
             "Choose document layers with measured bounds.")?;
@@ -3732,6 +5649,7 @@ impl Project {
         let original_parent = index.get(ids[0]).and_then(|layer| layer.parent);
         let actual_dom = dom_query::Document::from(before.html.as_str());
         let mut real_parents = BTreeSet::new();
+        let mut real_parent_node = None;
         for &id in &ids {
             let matched = actual_dom.select(&format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#));
             let [node] = matched.nodes() else {
@@ -3739,16 +5657,13 @@ impl Project {
             };
             let parent = node.parent().ok_or_else(|| Error("This layer has no document parent.".into()))?;
             real_parents.insert(parent.id);
+            real_parent_node = Some(parent);
         }
         ensure(real_parents.len() == 1,
             "Group only layers that are siblings in the actual document.")?;
         let mask = document_subtree_ids(&index, &ids)?;
         ensure(mask.iter().copied().chain([group_id]).all(|id| !index.locked_by_ancestry(id)),
             "Unlock the selected artwork before grouping or ungrouping it.")?;
-        // Structural selectors can affect any tagged layer, not just the
-        // branches we wrap. :has() can even change a distant sibling of the
-        // parent. Take one snapshot; evaluate changed and untouched layers
-        // separately without recompiling their shared author stylesheet.
         let compared = index.document_order().iter().copied()
             .filter(|id| *id != group_id).collect();
         let (cascade, stationary) =
@@ -3759,12 +5674,26 @@ impl Project {
             let group = index.get(group_id)
                 .ok_or_else(|| Error("This group no longer exists.".into()))?;
             let group_node = actual_dom.select(&format!(r#"[data-d="{group_id}"]"#));
-            ensure(group_node.nodes().first().is_some_and(|node| {
-                node.attr("data-d-group").is_some()
-            }), "Only a group created in the editor can be ungrouped.")?;
+            let group_kind_attr = group_node
+                .nodes()
+                .first()
+                .and_then(|node| node.attr("data-d-group"))
+                .map(|v| v.to_string());
+            ensure(group_kind_attr.is_some(), "Only a group created in the editor can be ungrouped.")?;
             ensure(group.children == ids && original_parent == Some(group_id),
                 "Measure every child before ungrouping this layer.")?;
             destination_parent = group.parent;
+            let before_lens = crate::CascadeLens::for_project(self, &before, width);
+            let group_is_in_flow_stack = group_kind_attr.as_deref() == Some("stack")
+                && !before.css.contains(&format!("desegnos-position:{group_id}"))
+                && !before_lens
+                    .get(group_id, crate::CascadeState::Default, "position")
+                    .is_some_and(|d| {
+                        matches!(
+                            d.resolved_value.trim().to_ascii_lowercase().as_str(),
+                            "absolute" | "fixed"
+                        )
+                    });
             ensure(crate::code_index::unwrap_authored_group_in_code(&mut next.html, group_id),
                 "This group cannot be unwrapped without rewriting its authored document.")?;
             if let Some(cleaned) = crate::code_index::clean_removed_code(
@@ -3772,13 +5701,28 @@ impl Project {
             ) {
                 next = cleaned;
             }
-            cascade.preserve_after_reparent(&mut next);
-            for &id in &ids {
-                set_document_structure_rect(&mut next, id, rects[&id], false);
+            let stripped_reset = strip_stack_child_reset_block(&mut next.css, group_id);
+            if group_is_in_flow_stack {
+                if !stripped_reset {
+                    for &id in &ids {
+                        next.css = crate::authored_geometry::restore_stack_placement(&next.css, id, None);
+                    }
+                }
+            } else {
+                cascade.preserve_after_reparent(&mut next);
+                for &id in &ids {
+                    set_document_structure_rect(&mut next, id, rects[&id], false);
+                }
             }
         } else {
-            ensure(ids.len() > 1 && index.get(group_id).is_none(),
-                "Choose two or more layers and a new group ID.")?;
+            ensure(
+                (stack || ids.len() > 1) && index.get(group_id).is_none(),
+                if stack {
+                    "Choose one or more layers and a new Stack ID."
+                } else {
+                    "Choose two or more layers and a new group ID."
+                },
+            )?;
             ensure(ids.iter().all(|id| index.get(*id).is_some_and(|n| n.parent == original_parent)),
                 "Group only layers inside the same parent.")?;
             destination_parent = Some(group_id);
@@ -3809,26 +5753,1149 @@ impl Project {
             ensure(crate::code_index::wrap_authored_elements_in_code(
                 &mut next.html, group_id, &ids, None, stack,
             )?, "These authored layers cannot be grouped without rewriting their markup.")?;
-            // Mark only the generated wrapper; never infer a whole group from an authored div.
             let marker = format!(r#"<div data-d="{group_id}""#);
             next.html = next.html.replacen(&marker, &format!(r#"{marker} data-d-group="{}""#,
                 if stack { "stack" } else { "group" }), 1);
             cascade.preserve_after_reparent(&mut next);
-            set_document_structure_rect(&mut next, group_id, bounds, false);
+            let before_lens = crate::CascadeLens::for_project(self, &before, width);
+            let parent_display = original_parent
+                .and_then(|pid| {
+                    before_lens
+                        .get(pid, crate::CascadeState::Default, "display")
+                        .map(|d| d.resolved_value.trim().to_ascii_lowercase())
+                })
+                .or_else(|| {
+                    let parent = real_parent_node?;
+                    if let Some(st) = parent.attr("style")
+                        && let Some((_, val)) = crate::page_code::parse_declarations(&st)
+                            .into_iter()
+                            .rev()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("display"))
+                    {
+                        return Some(crate::css_ast::strip_css_important(&val).trim().to_ascii_lowercase());
+                    }
+                    let ast = before.css_ast();
+                    let mut best: Option<((bool, (u32, u32, u32), usize), String)> = None;
+                    for (ridx, rule) in ast.rules.iter().enumerate() {
+                        if !rule.media_applies(width) {
+                            continue;
+                        }
+                        let Some(decl) = rule
+                            .declarations
+                            .iter()
+                            .rev()
+                            .find(|d| d.property.eq_ignore_ascii_case("display"))
+                        else {
+                            continue;
+                        };
+                        for arm in &rule.selectors {
+                            if !arm.states.is_empty() || arm.has_non_base_pseudo || arm.has_negated_dynamic {
+                                continue;
+                            }
+                            let base = arm.base_selector.trim();
+                            if !base.is_empty()
+                                && let Ok(matcher) = dom_query::Matcher::new(base)
+                                && actual_dom
+                                    .select_matcher(&matcher)
+                                    .nodes()
+                                    .iter()
+                                    .any(|n| n.id == parent.id)
+                            {
+                                let key = (decl.important, arm.specificity, ridx);
+                                if best.as_ref().is_none_or(|(prev, _)| key >= *prev) {
+                                    best = Some((
+                                        key,
+                                        crate::css_ast::strip_css_important(&decl.value)
+                                            .trim()
+                                            .to_ascii_lowercase(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, v)| v)
+                })
+                .unwrap_or_default();
+            let all_in_flow = ids.iter().all(|&id| {
+                !before.css.contains(&format!("desegnos-position:{id}"))
+                    && !before_lens
+                        .get(id, crate::CascadeState::Default, "position")
+                        .is_some_and(|d| {
+                            matches!(
+                                d.resolved_value.trim().to_ascii_lowercase().as_str(),
+                                "absolute" | "fixed"
+                            )
+                        })
+            });
+            let parent_is_explicit_flex_or_grid = matches!(
+                parent_display.as_str(),
+                "flex" | "inline-flex" | "grid" | "inline-grid"
+            );
+            let selected_contiguous_in_parent = if ids.len() <= 1 {
+                true
+            } else if let Some(pnode) = real_parent_node {
+                let child_elem_ids: Vec<dom_query::NodeId> = pnode
+                    .children_it(false)
+                    .filter(|n| n.is_element())
+                    .map(|n| n.id)
+                    .collect();
+                let mut selected_indices = Vec::with_capacity(ids.len());
+                for &id in &ids {
+                    if let Some(node) = actual_dom
+                        .select(&format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#))
+                        .nodes()
+                        .first()
+                        && let Some(pos) = child_elem_ids.iter().position(|cid| *cid == node.id)
+                    {
+                        selected_indices.push(pos);
+                    }
+                }
+                selected_indices.sort_unstable();
+                selected_indices.len() == ids.len()
+                    && selected_indices.windows(2).all(|w| w[1] == w[0] + 1)
+            } else {
+                false
+            };
+            let all_block_flow = ids.len() > 1
+                && ids.iter().all(|&cid| {
+                    let disp = before_lens
+                        .get(cid, crate::CascadeState::Default, "display")
+                        .map(|d| crate::css_ast::strip_css_important(&d.resolved_value).trim().to_ascii_lowercase());
+                    let flt = before_lens
+                        .get(cid, crate::CascadeState::Default, "float")
+                        .map(|d| crate::css_ast::strip_css_important(&d.resolved_value).trim().to_ascii_lowercase());
+                    let is_block_display = match disp.as_deref() {
+                        Some(d) => matches!(d, "block" | "flow-root" | "flex" | "grid" | "table" | "list-item"),
+                        None => actual_dom
+                            .select(&format!(r#"[data-d="{cid}"],[data-desegnos-id="{cid}"]"#))
+                            .nodes()
+                            .first()
+                            .and_then(|n| n.node_name())
+                            .is_some_and(|tag| {
+                                matches!(
+                                    tag.to_ascii_lowercase().as_str(),
+                                    "div"
+                                        | "section"
+                                        | "article"
+                                        | "aside"
+                                        | "header"
+                                        | "footer"
+                                        | "main"
+                                        | "nav"
+                                        | "p"
+                                        | "h1"
+                                        | "h2"
+                                        | "h3"
+                                        | "h4"
+                                        | "h5"
+                                        | "h6"
+                                        | "ul"
+                                        | "ol"
+                                        | "li"
+                                        | "dl"
+                                        | "dt"
+                                        | "dd"
+                                        | "figure"
+                                        | "figcaption"
+                                        | "blockquote"
+                                        | "pre"
+                                        | "form"
+                                        | "fieldset"
+                                        | "table"
+                                        | "details"
+                                        | "summary"
+                                        | "address"
+                                        | "hr"
+                                        | "hgroup"
+                                        | "search"
+                                )
+                            }),
+                    };
+                    is_block_display && !flt.as_deref().is_some_and(|f| !f.is_empty() && f != "none")
+                });
+            let multi_block_in_flow = stack
+                && all_in_flow
+                && !parent_is_explicit_flex_or_grid
+                && all_block_flow
+                && {
+                    ensure(
+                        selected_contiguous_in_parent,
+                        "Select contiguous in-flow siblings to wrap in a Stack without moving other layers, or edit in Code.",
+                    )?;
+                    true
+                };
+            let wrapper_in_flow = stack
+                && all_in_flow
+                && (parent_is_explicit_flex_or_grid || ids.len() == 1 || multi_block_in_flow);
+            if !wrapper_in_flow {
+                set_document_structure_rect(&mut next, group_id, bounds, false);
+            }
             if stack {
-                crate::page_code::patch_inspector_css(&mut next.css, group_id, BTreeMap::from([
+                let mut stack_css: BTreeMap<String, Option<String>> = BTreeMap::from([
                     ("display".into(), Some("flex".into())),
                     ("flex-direction".into(), Some("column".into())),
                     ("align-items".into(), Some("flex-start".into())),
                     ("width".into(), Some("max-content".into())),
                     ("height".into(), Some("max-content".into())),
-                ]));
-            }
-            for &id in &ids {
-                let rect = rects[&id];
-                set_document_structure_rect(&mut next, id, Rect {
-                    x: rect.x - bounds.x, y: rect.y - bounds.y, ..rect
-                }, stack);
+                ]);
+                let mut child_resets: BTreeMap<String, Option<String>> = BTreeMap::new();
+                let mut child_reset_important: BTreeSet<String> = BTreeSet::new();
+                if wrapper_in_flow {
+                    let parent_is_flex = matches!(parent_display.as_str(), "flex" | "inline-flex");
+                    let parent_is_grid = matches!(parent_display.as_str(), "grid" | "inline-grid");
+                    if ids.len() == 1 {
+                        let child_id = ids[0];
+                        let read_prop = |prop: &str| -> Option<String> {
+                            before_lens
+                                .get(child_id, crate::CascadeState::Default, prop)
+                                .map(|d| crate::css_ast::strip_css_important(&d.raw_value).trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                        };
+                        let read_resolved = |prop: &str| -> Option<String> {
+                            before_lens
+                                .get(child_id, crate::CascadeState::Default, prop)
+                                .map(|d| crate::css_ast::strip_css_important(&d.resolved_value).trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                        };
+                        let needs_important_reset = |prop: &str| -> bool {
+                            before_lens
+                                .get(child_id, crate::CascadeState::Default, prop)
+                                .is_some_and(|d| {
+                                    matches!(
+                                        d.origin,
+                                        crate::RuleOrigin::InlineStyle { .. }
+                                            | crate::RuleOrigin::AuthorRule { important: true, .. }
+                                    )
+                                })
+                        };
+                        let child_dom_node = actual_dom
+                            .select(&format!(r#"[data-d="{child_id}"],[data-desegnos-id="{child_id}"]"#))
+                            .nodes()
+                            .first()
+                            .copied();
+                        let child_tag = child_dom_node
+                            .and_then(|n| n.node_name())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let child_display = read_resolved("display").map(|s| s.to_ascii_lowercase());
+                        let is_html_inline_tag = matches!(
+                            child_tag.as_str(),
+                            "span"
+                                | "a"
+                                | "em"
+                                | "strong"
+                                | "b"
+                                | "i"
+                                | "u"
+                                | "small"
+                                | "mark"
+                                | "code"
+                                | "label"
+                                | "abbr"
+                                | "cite"
+                                | "q"
+                                | "sub"
+                                | "sup"
+                                | "time"
+                                | "s"
+                                | "del"
+                                | "ins"
+                                | "kbd"
+                                | "samp"
+                                | "var"
+                                | "bdi"
+                                | "bdo"
+                        );
+                        let is_non_replaced_inline = !parent_is_flex
+                            && !parent_is_grid
+                            && (child_display.as_deref() == Some("inline")
+                                || (child_display.is_none() && is_html_inline_tag));
+                        ensure(
+                            !is_non_replaced_inline,
+                            "Convert this inline element to block or inline-block before wrapping it in a Stack, or edit it in Code.",
+                        )?;
+
+                        let is_inline_child = !parent_is_flex
+                            && !parent_is_grid
+                            && child_display
+                                .as_deref()
+                                .is_some_and(|cd| matches!(cd, "inline-block" | "inline-flex" | "inline-grid"));
+                        let child_has_non_visible_overflow = ["overflow", "overflow-x", "overflow-y"]
+                            .iter()
+                            .any(|p| {
+                                read_resolved(p).is_some_and(|v| {
+                                    let l = v.to_ascii_lowercase();
+                                    !l.is_empty() && l != "visible"
+                                })
+                            });
+                        if is_inline_child {
+                            let va = read_prop("vertical-align");
+                            let uses_default_baseline = va
+                                .as_deref()
+                                .is_none_or(|v| v.eq_ignore_ascii_case("baseline"));
+                            ensure(
+                                !(child_display.as_deref() == Some("inline-block")
+                                    && uses_default_baseline
+                                    && child_has_non_visible_overflow),
+                                "Set vertical-align or overflow: visible before wrapping this inline-block element in a Stack, or edit it in Code.",
+                            )?;
+                            stack_css.insert("display".into(), Some("inline-flex".into()));
+                            if child_display.as_deref() == Some("inline-block") {
+                                stack_css.insert("baseline-source".into(), Some("last".into()));
+                            }
+                            if let Some(va) = va {
+                                stack_css.insert("vertical-align".into(), Some(va));
+                            }
+                        }
+
+                        stack_css.insert("align-items".into(), Some("stretch".into()));
+                        stack_css.insert("box-sizing".into(), Some("border-box".into()));
+                        stack_css.insert("width".into(), Some("auto".into()));
+                        stack_css.insert("height".into(), Some("auto".into()));
+
+                        let is_border_box = read_resolved("box-sizing")
+                            .is_some_and(|bs| bs.eq_ignore_ascii_case("border-box"));
+                        let pad_sh = read_prop("padding");
+                        let pad_4 = pad_sh
+                            .as_deref()
+                            .and_then(crate::authored_geometry::expand_box_four_values);
+                        let side_pad = |idx: usize, longhand: &str| -> Option<String> {
+                            read_prop(longhand)
+                                .or_else(|| pad_4.map(|p| p[idx].to_owned()))
+                                .filter(|v| !is_css_zero_len(v))
+                        };
+                        let border_width_from_shorthand = |raw: &str| -> Option<String> {
+                            crate::authored_geometry::split_css_tokens(raw)
+                                .into_iter()
+                                .find(|tok| {
+                                    tok.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'.')
+                                        || matches!(tok.to_ascii_lowercase().as_str(), "thin" | "medium" | "thick")
+                                })
+                                .map(str::to_owned)
+                        };
+                        let border_sh_w = read_prop("border-width")
+                            .and_then(|v| {
+                                crate::authored_geometry::expand_box_four_values(&v)
+                                    .map(|arr| [arr[0].to_owned(), arr[1].to_owned(), arr[2].to_owned(), arr[3].to_owned()])
+                            })
+                            .or_else(|| {
+                                read_prop("border")
+                                    .and_then(|v| border_width_from_shorthand(&v))
+                                    .map(|w| [w.clone(), w.clone(), w.clone(), w])
+                            });
+                        let has_inline_important = |prop: &str| -> bool {
+                            child_dom_node
+                                .and_then(|n| n.attr("style"))
+                                .is_some_and(|st| {
+                                    crate::css_ast::parse_inline_style_declarations(&st)
+                                        .into_iter()
+                                        .any(|d| d.important && crate::css_ast::css_properties_overlap(&d.property, prop))
+                                })
+                        };
+                        let border_style_visible = |raw: &str| -> bool {
+                            let l = raw.trim().to_ascii_lowercase();
+                            !l.is_empty() && l != "none" && l != "hidden"
+                        };
+                        let border_sh_style_visible = |raw: &str| -> bool {
+                            crate::authored_geometry::split_css_tokens(raw)
+                                .into_iter()
+                                .any(|tok| {
+                                    matches!(
+                                        tok.to_ascii_lowercase().as_str(),
+                                        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
+                                    )
+                                })
+                        };
+                        let border_sh_s = read_prop("border-style")
+                            .and_then(|v| {
+                                crate::authored_geometry::expand_box_four_values(&v)
+                                    .map(|arr| [arr[0].to_owned(), arr[1].to_owned(), arr[2].to_owned(), arr[3].to_owned()])
+                            })
+                            .or_else(|| {
+                                read_prop("border")
+                                    .filter(|v| border_sh_style_visible(v))
+                                    .map(|_| ["solid".into(), "solid".into(), "solid".into(), "solid".into()])
+                            });
+                        let side_border_visible = |idx: usize, side: &str| -> bool {
+                            if let Some(s) = read_prop(&format!("border-{side}-style")) {
+                                return border_style_visible(&s);
+                            }
+                            if let Some(sh) = read_prop(&format!("border-{side}")) {
+                                return border_sh_style_visible(&sh);
+                            }
+                            border_sh_s
+                                .as_ref()
+                                .is_some_and(|arr| border_style_visible(&arr[idx]))
+                        };
+                        let side_border = |idx: usize, side: &str| -> Option<String> {
+                            if !side_border_visible(idx, side) {
+                                return None;
+                            }
+                            read_prop(&format!("border-{side}-width"))
+                                .or_else(|| {
+                                    read_prop(&format!("border-{side}"))
+                                        .and_then(|v| border_width_from_shorthand(&v))
+                                })
+                                .or_else(|| border_sh_w.as_ref().map(|arr| arr[idx].clone()))
+                                .filter(|v| !is_css_zero_len(v))
+                        };
+                        let outer_dim = |val: &str, axis_h: bool| -> String {
+                            if is_border_box {
+                                return val.to_owned();
+                            }
+                            let extras: Vec<String> = if axis_h {
+                                [
+                                    side_pad(3, "padding-left"),
+                                    side_pad(1, "padding-right"),
+                                    side_border(3, "left"),
+                                    side_border(1, "right"),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect()
+                            } else {
+                                [
+                                    side_pad(0, "padding-top"),
+                                    side_pad(2, "padding-bottom"),
+                                    side_border(0, "top"),
+                                    side_border(2, "bottom"),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect()
+                            };
+                            if extras.is_empty() {
+                                val.to_owned()
+                            } else {
+                                format!("calc({val} + {})", extras.join(" + "))
+                            }
+                        };
+
+                        let explicit_width = read_prop("width")
+                            .filter(|w| !w.eq_ignore_ascii_case("auto"));
+                        let explicit_min_w = read_prop("min-width");
+                        let explicit_max_w = read_prop("max-width");
+                        if let Some(w) = explicit_width {
+                            ensure(
+                                !has_inline_important("width"),
+                                "Remove inline !important width before wrapping this layer in a Stack, or edit it in Code.",
+                            )?;
+                            stack_css.insert("width".into(), Some(outer_dim(&w, true)));
+                            child_resets.insert("width".into(), Some("auto".into()));
+                            child_resets.insert("box-sizing".into(), Some("border-box".into()));
+                            if explicit_min_w.is_none() {
+                                child_resets.insert("min-width".into(), Some("0".into()));
+                            }
+                            if needs_important_reset("width") {
+                                child_reset_important.insert("width".into());
+                                child_reset_important.insert("box-sizing".into());
+                                if explicit_min_w.is_none() {
+                                    child_reset_important.insert("min-width".into());
+                                }
+                            }
+                        }
+                        if let Some(mw) = explicit_min_w {
+                            stack_css.insert("min-width".into(), Some(outer_dim(&mw, true)));
+                            child_resets.insert("min-width".into(), Some("0".into()));
+                            if needs_important_reset("min-width") {
+                                child_reset_important.insert("min-width".into());
+                            }
+                        } else if parent_is_flex && child_has_non_visible_overflow {
+                            stack_css.insert("min-width".into(), Some("0".into()));
+                        }
+                        if let Some(mw) = explicit_max_w {
+                            stack_css.insert("max-width".into(), Some(outer_dim(&mw, true)));
+                            child_resets.insert("max-width".into(), Some("none".into()));
+                            if needs_important_reset("max-width") {
+                                child_reset_important.insert("max-width".into());
+                            }
+                        }
+
+                        let explicit_height = read_prop("height")
+                            .filter(|h| !h.eq_ignore_ascii_case("auto"));
+                        let explicit_min_h = read_prop("min-height");
+                        let explicit_max_h = read_prop("max-height");
+                        let transfers_vertical = explicit_height.is_some()
+                            || explicit_min_h.is_some()
+                            || explicit_max_h.is_some();
+                        if let Some(h) = explicit_height {
+                            ensure(
+                                !has_inline_important("height"),
+                                "Remove inline !important height before wrapping this layer in a Stack, or edit it in Code.",
+                            )?;
+                            stack_css.insert("height".into(), Some(outer_dim(&h, false)));
+                            child_resets.insert("height".into(), Some("auto".into()));
+                            child_resets.insert("box-sizing".into(), Some("border-box".into()));
+                            if explicit_min_h.is_none() {
+                                child_resets.insert("min-height".into(), Some("0".into()));
+                            }
+                            if needs_important_reset("height") {
+                                child_reset_important.insert("height".into());
+                                child_reset_important.insert("box-sizing".into());
+                                if explicit_min_h.is_none() {
+                                    child_reset_important.insert("min-height".into());
+                                }
+                            }
+                        }
+                        if let Some(mh) = explicit_min_h {
+                            stack_css.insert("min-height".into(), Some(outer_dim(&mh, false)));
+                            child_resets.insert("min-height".into(), Some("0".into()));
+                            if needs_important_reset("min-height") {
+                                child_reset_important.insert("min-height".into());
+                            }
+                        } else if parent_is_flex && child_has_non_visible_overflow {
+                            stack_css.insert("min-height".into(), Some("0".into()));
+                        }
+                        if let Some(mh) = explicit_max_h {
+                            stack_css.insert("max-height".into(), Some(outer_dim(&mh, false)));
+                            child_resets.insert("max-height".into(), Some("none".into()));
+                            if needs_important_reset("max-height") {
+                                child_reset_important.insert("max-height".into());
+                            }
+                        }
+
+                        for mprop in [
+                            "margin",
+                            "margin-inline",
+                            "margin-block",
+                            "margin-inline-start",
+                            "margin-inline-end",
+                            "margin-block-start",
+                            "margin-block-end",
+                            "margin-top",
+                            "margin-right",
+                            "margin-bottom",
+                            "margin-left",
+                        ] {
+                            if let Some(val) = read_prop(mprop)
+                                && !is_css_zero_len(&val)
+                            {
+                                stack_css.insert(mprop.into(), Some(val));
+                                if needs_important_reset(mprop) {
+                                    child_reset_important.insert("margin".into());
+                                }
+                            }
+                        }
+                        child_resets.insert("margin".into(), Some("0".into()));
+
+                        if let Some(ord) = read_prop("order")
+                            && ord != "0"
+                        {
+                            stack_css.insert("order".into(), Some(ord));
+                            child_resets.insert("order".into(), Some("0".into()));
+                            if needs_important_reset("order") {
+                                child_reset_important.insert("order".into());
+                            }
+                        }
+                        for aprop in ["place-self", "align-self", "justify-self"] {
+                            if let Some(val) = read_prop(aprop)
+                                && !val.eq_ignore_ascii_case("auto")
+                            {
+                                stack_css.insert(aprop.into(), Some(val));
+                                child_resets.insert(aprop.into(), Some("auto".into()));
+                                if needs_important_reset(aprop) {
+                                    child_reset_important.insert(aprop.into());
+                                }
+                            }
+                        }
+                        for gprop in [
+                            "grid-area",
+                            "grid-column",
+                            "grid-row",
+                            "grid-column-start",
+                            "grid-column-end",
+                            "grid-row-start",
+                            "grid-row-end",
+                        ] {
+                            if let Some(val) = read_prop(gprop)
+                                && !val.eq_ignore_ascii_case("auto")
+                            {
+                                stack_css.insert(gprop.into(), Some(val));
+                                child_resets.insert(gprop.into(), Some("auto".into()));
+                                if needs_important_reset(gprop) {
+                                    child_reset_important.insert(gprop.into());
+                                }
+                            }
+                        }
+                        if read_resolved("position").is_some_and(|p| p.eq_ignore_ascii_case("relative")) {
+                            stack_css.insert("position".into(), Some("relative".into()));
+                            child_resets.insert("position".into(), Some("static".into()));
+                            if needs_important_reset("position") {
+                                child_reset_important.insert("position".into());
+                            }
+                            for oprop in [
+                                "inset",
+                                "inset-inline",
+                                "inset-block",
+                                "inset-inline-start",
+                                "inset-inline-end",
+                                "inset-block-start",
+                                "inset-block-end",
+                                "top",
+                                "right",
+                                "bottom",
+                                "left",
+                            ] {
+                                if let Some(val) = read_prop(oprop)
+                                    && !val.eq_ignore_ascii_case("auto")
+                                {
+                                    stack_css.insert(oprop.into(), Some(val));
+                                    child_resets.insert(oprop.into(), Some("auto".into()));
+                                    if needs_important_reset(oprop) {
+                                        child_reset_important.insert(oprop.into());
+                                    }
+                                }
+                            }
+                            if let Some(val) = read_prop("z-index")
+                                && !val.eq_ignore_ascii_case("auto")
+                            {
+                                stack_css.insert("z-index".into(), Some(val));
+                            }
+                        }
+                        if parent_is_flex {
+                            let fg = read_prop("flex-grow");
+                            let fs = read_prop("flex-shrink");
+                            let fb = read_prop("flex-basis");
+                            let flex_sh = read_prop("flex");
+                            if let Some(fval) = flex_sh {
+                                stack_css.insert("flex".into(), Some(fval));
+                            } else if fg.is_some() || fs.is_some() || fb.is_some() {
+                                stack_css.insert("flex-grow".into(), Some(fg.unwrap_or_else(|| "0".into())));
+                                stack_css.insert("flex-shrink".into(), Some(fs.unwrap_or_else(|| "1".into())));
+                                stack_css.insert("flex-basis".into(), Some(fb.unwrap_or_else(|| "auto".into())));
+                            } else {
+                                stack_css.insert("flex".into(), Some("0 1 auto".into()));
+                            }
+                            if needs_important_reset("flex")
+                                || needs_important_reset("flex-grow")
+                                || needs_important_reset("flex-shrink")
+                                || needs_important_reset("flex-basis")
+                            {
+                                child_reset_important.insert("flex".into());
+                            }
+                        }
+                        if parent_is_flex || parent_is_grid || transfers_vertical {
+                            child_resets.insert("flex".into(), Some("1 1 auto".into()));
+                        }
+                        for prop in child_resets.keys() {
+                            ensure(
+                                !has_inline_important(prop),
+                                "Remove inline !important layout styles before wrapping this layer in a Stack, or edit it in Code.",
+                            )?;
+                        }
+                        let mut needed_vars: BTreeSet<String> = BTreeSet::new();
+                        let collect_var_names = |val: &str, dest: &mut BTreeSet<String>| {
+                            let bytes = val.as_bytes();
+                            let mut idx = 0usize;
+                            while idx + 2 < bytes.len() {
+                                if &bytes[idx..idx + 2] == b"--" {
+                                    let s = idx;
+                                    idx += 2;
+                                    while idx < bytes.len()
+                                        && (bytes[idx].is_ascii_alphanumeric()
+                                            || matches!(bytes[idx], b'-' | b'_'))
+                                    {
+                                        idx += 1;
+                                    }
+                                    if idx > s + 2 {
+                                        dest.insert(val[s..idx].to_owned());
+                                    }
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                        };
+                        for val in stack_css.values().flatten() {
+                            collect_var_names(val, &mut needed_vars);
+                        }
+                        let mut child_state_vars: BTreeSet<String> = BTreeSet::new();
+                        let mut child_own_decls: BTreeMap<String, String> = BTreeMap::new();
+                        if !needed_vars.is_empty() {
+                            let child_decls = before_lens.declarations(child_id, crate::CascadeState::Default);
+                            loop {
+                                let prev = needed_vars.len();
+                                let cur_vars: Vec<String> = needed_vars.iter().cloned().collect();
+                                for v in cur_vars {
+                                    if let Some(d) = child_decls.get(&v) {
+                                        collect_var_names(&d.raw_value, &mut needed_vars);
+                                    }
+                                }
+                                if needed_vars.len() == prev {
+                                    break;
+                                }
+                            }
+                            if let Some(cnode) = child_dom_node {
+                                let ast = before.combined_css_ast();
+                                let mut best_rest: BTreeMap<
+                                    String,
+                                    (crate::authored_geometry::CascadePriority, String),
+                                > = BTreeMap::new();
+                                for (ridx, rule) in ast.rules.iter().enumerate() {
+                                    if !rule.media_applies(width) {
+                                        continue;
+                                    }
+                                    let mut best_rest_spec: Option<(u32, u32, u32)> = None;
+                                    let mut matches_state_arm = false;
+                                    for arm in &rule.selectors {
+                                        let base = arm.base_selector.trim();
+                                        if base.is_empty() {
+                                            continue;
+                                        }
+                                        let hits_child = dom_query::Matcher::new(base).is_ok_and(|m| {
+                                            actual_dom
+                                                .select_matcher(&m)
+                                                .nodes()
+                                                .iter()
+                                                .any(|n| n.id == cnode.id)
+                                        });
+                                        if !hits_child {
+                                            continue;
+                                        }
+                                        if !arm.states.is_empty() || arm.has_non_base_pseudo {
+                                            matches_state_arm = true;
+                                        } else if best_rest_spec.is_none_or(|s| arm.specificity > s) {
+                                            best_rest_spec = Some(arm.specificity);
+                                        }
+                                    }
+                                    if matches_state_arm {
+                                        for d in &rule.declarations {
+                                            if needed_vars.contains(&d.property) {
+                                                child_state_vars.insert(d.property.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(spec) = best_rest_spec {
+                                        for (didx, d) in rule.declarations.iter().enumerate() {
+                                            if needed_vars.contains(&d.property) {
+                                                let layer_prio = match (d.important, rule.layer_rank) {
+                                                    (false, None) => i64::MAX,
+                                                    (false, Some(rank)) => rank as i64,
+                                                    (true, None) => i64::MIN,
+                                                    (true, Some(rank)) => -(rank as i64),
+                                                };
+                                                let prio: crate::authored_geometry::CascadePriority = (
+                                                    d.important,
+                                                    false,
+                                                    layer_prio,
+                                                    spec,
+                                                    0usize,
+                                                    (ridx, didx),
+                                                );
+                                                let val = crate::css_ast::strip_css_important(&d.value)
+                                                    .trim()
+                                                    .to_owned();
+                                                match best_rest.get(&d.property) {
+                                                    Some((existing, _)) if *existing > prio => {}
+                                                    _ => {
+                                                        best_rest.insert(d.property.clone(), (prio, val));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(st) = cnode.attr("style") {
+                                    let inline_order = ast.rules.len();
+                                    for (didx, d) in crate::css_ast::parse_inline_style_declarations(&st)
+                                        .into_iter()
+                                        .enumerate()
+                                    {
+                                        if needed_vars.contains(&d.property) {
+                                            let layer_prio = if d.important { i64::MIN } else { i64::MAX };
+                                            let prio: crate::authored_geometry::CascadePriority = (
+                                                d.important,
+                                                true,
+                                                layer_prio,
+                                                (0, 0, 0),
+                                                0usize,
+                                                (inline_order, didx),
+                                            );
+                                            let val = crate::css_ast::strip_css_important(&d.value)
+                                                .trim()
+                                                .to_owned();
+                                            match best_rest.get(&d.property) {
+                                                Some((existing, _)) if *existing > prio => {}
+                                                _ => {
+                                                    best_rest.insert(d.property, (prio, val));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for (k, (_, v)) in best_rest {
+                                    child_own_decls.insert(k, v);
+                                }
+                            }
+                            if !child_state_vars.is_empty() {
+                                let mut state_props: Vec<String> = Vec::new();
+                                for (k, v) in &stack_css {
+                                    if let Some(val) = v {
+                                        let mut refs = BTreeSet::new();
+                                        collect_var_names(val, &mut refs);
+                                        if refs.iter().any(|r| child_state_vars.contains(r)) {
+                                            state_props.push(k.clone());
+                                        }
+                                    }
+                                }
+                                let can_keep_on_child = !parent_is_flex
+                                    && !parent_is_grid
+                                    && state_props.iter().all(|p| {
+                                        matches!(p.as_str(), "width" | "height")
+                                            && read_resolved(p).is_some_and(|rv| {
+                                                let l = rv.to_ascii_lowercase();
+                                                !l.contains('%') && l != "auto"
+                                            })
+                                    });
+                                ensure(
+                                    can_keep_on_child,
+                                    "This layer's layout depends on interactive state CSS variables and cannot be wrapped in a Stack without changing its behaviour. Edit it in Code.",
+                                )?;
+                                for p in &state_props {
+                                    if p == "width" {
+                                        stack_css.insert("width".into(), Some("max-content".into()));
+                                        child_resets.remove("width");
+                                        child_resets.remove("min-width");
+                                        child_reset_important.remove("width");
+                                        child_reset_important.remove("min-width");
+                                    } else if p == "height" {
+                                        stack_css.insert("height".into(), Some("max-content".into()));
+                                        child_resets.remove("height");
+                                        child_resets.remove("min-height");
+                                        child_reset_important.remove("height");
+                                        child_reset_important.remove("min-height");
+                                    }
+                                }
+                                let mut remaining_vars = BTreeSet::new();
+                                for val in stack_css.values().flatten() {
+                                    collect_var_names(val, &mut remaining_vars);
+                                }
+                                child_own_decls.retain(|k, _| remaining_vars.contains(k));
+                            }
+                            for (vname, vval) in child_own_decls {
+                                stack_css.entry(vname).or_insert(Some(vval));
+                            }
+                        }
+                    } else if multi_block_in_flow {
+                        for &cid in &ids {
+                            let has_vertical_margin = [
+                                "margin",
+                                "margin-top",
+                                "margin-bottom",
+                                "margin-block",
+                                "margin-block-start",
+                                "margin-block-end",
+                            ]
+                            .iter()
+                            .any(|p| {
+                                before_lens
+                                    .get(cid, crate::CascadeState::Default, p)
+                                    .is_some_and(|d| {
+                                        let v = crate::css_ast::strip_css_important(&d.resolved_value)
+                                            .trim();
+                                        !v.is_empty()
+                                            && !v.split_whitespace().all(|tok| {
+                                                let t = tok.trim();
+                                                t == "0"
+                                                    || t.strip_suffix("px")
+                                                        .and_then(|n| n.parse::<f64>().ok())
+                                                        .is_some_and(|n| n.abs() <= 1e-6)
+                                                    || t.strip_suffix("rem")
+                                                        .and_then(|n| n.parse::<f64>().ok())
+                                                        .is_some_and(|n| n.abs() <= 1e-6)
+                                                    || t.strip_suffix("em")
+                                                        .and_then(|n| n.parse::<f64>().ok())
+                                                        .is_some_and(|n| n.abs() <= 1e-6)
+                                                    || t.strip_suffix('%')
+                                                        .and_then(|n| n.parse::<f64>().ok())
+                                                        .is_some_and(|n| n.abs() <= 1e-6)
+                                            })
+                                    })
+                            });
+                            let has_pct_height = ["height", "min-height", "max-height"]
+                                .iter()
+                                .any(|p| {
+                                    before_lens
+                                        .get(cid, crate::CascadeState::Default, p)
+                                        .is_some_and(|d| d.resolved_value.contains('%'))
+                                });
+                            ensure(
+                                !has_vertical_margin && !has_pct_height,
+                                "These block siblings use vertical margins or percentage heights that depend on normal block flow; wrapping them in a Stack would shift nearby layers. Edit them in Code.",
+                            )?;
+                        }
+                        stack_css.insert("align-items".into(), Some("stretch".into()));
+                        stack_css.insert("box-sizing".into(), Some("border-box".into()));
+                        stack_css.insert("width".into(), Some("auto".into()));
+                        stack_css.insert("height".into(), Some("auto".into()));
+                    } else {
+                        ensure(
+                            selected_contiguous_in_parent,
+                            "Select contiguous siblings to wrap in a Stack without moving other layers, or edit in Code.",
+                        )?;
+                        ensure(
+                            !parent_is_grid,
+                            "Wrapping multiple grid items in one Stack changes grid track placement for other siblings. Wrap one item at a time or edit in Code.",
+                        )?;
+                        let read_parent_prop = |prop: &str| -> Option<String> {
+                            if let Some(pid) = original_parent
+                                && let Some(d) =
+                                    before_lens.get(pid, crate::CascadeState::Default, prop)
+                            {
+                                let clean = crate::css_ast::strip_css_important(&d.resolved_value)
+                                    .trim()
+                                    .to_owned();
+                                if !clean.is_empty() {
+                                    return Some(clean);
+                                }
+                            }
+                            let pnode = real_parent_node?;
+                            if let Some(st) = pnode.attr("style")
+                                && let Some(d) = crate::css_ast::parse_inline_style_declarations(&st)
+                                    .into_iter()
+                                    .rev()
+                                    .find(|d| d.property.eq_ignore_ascii_case(prop))
+                            {
+                                let clean = crate::css_ast::strip_css_important(&d.value)
+                                    .trim()
+                                    .to_owned();
+                                if !clean.is_empty() {
+                                    return Some(clean);
+                                }
+                            }
+                            let ast = before.combined_css_ast();
+                            let mut best: Option<(crate::authored_geometry::CascadePriority, String)> =
+                                None;
+                            for (ridx, rule) in ast.rules.iter().enumerate() {
+                                if !rule.media_applies(width) {
+                                    continue;
+                                }
+                                let mut best_spec: Option<(u32, u32, u32)> = None;
+                                for arm in &rule.selectors {
+                                    if !arm.states.is_empty() || arm.has_non_base_pseudo {
+                                        continue;
+                                    }
+                                    let base = arm.base_selector.trim();
+                                    if !base.is_empty()
+                                        && dom_query::Matcher::new(base).is_ok_and(|m| {
+                                            actual_dom
+                                                .select_matcher(&m)
+                                                .nodes()
+                                                .iter()
+                                                .any(|n| n.id == pnode.id)
+                                        })
+                                        && best_spec.is_none_or(|s| arm.specificity > s)
+                                    {
+                                        best_spec = Some(arm.specificity);
+                                    }
+                                }
+                                if let Some(spec) = best_spec {
+                                    for (didx, d) in rule.declarations.iter().enumerate() {
+                                        if d.property.eq_ignore_ascii_case(prop) {
+                                            let layer_prio = match (d.important, rule.layer_rank) {
+                                                (false, None) => i64::MAX,
+                                                (false, Some(rank)) => rank as i64,
+                                                (true, None) => i64::MIN,
+                                                (true, Some(rank)) => -(rank as i64),
+                                            };
+                                            let prio: crate::authored_geometry::CascadePriority = (
+                                                d.important,
+                                                false,
+                                                layer_prio,
+                                                spec,
+                                                0usize,
+                                                (ridx, didx),
+                                            );
+                                            let val = crate::css_ast::strip_css_important(&d.value)
+                                                .trim()
+                                                .to_owned();
+                                            if best.as_ref().is_none_or(|(prev, _)| prio >= *prev) {
+                                                best = Some((prio, val));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            best.map(|(_, v)| v)
+                        };
+                        let parent_wrap = read_parent_prop("flex-wrap")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let parent_justify = read_parent_prop("justify-content")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let parent_dir = read_parent_prop("flex-direction")
+                            .map(|s| s.to_ascii_lowercase())
+                            .filter(|s| {
+                                matches!(
+                                    s.as_str(),
+                                    "row" | "row-reverse" | "column" | "column-reverse"
+                                )
+                            })
+                            .unwrap_or_else(|| "row".into());
+                        let is_row = parent_dir.starts_with("row");
+                        let parent_align = read_parent_prop("align-items")
+                            .unwrap_or_else(|| "stretch".into());
+                        ensure(
+                            !matches!(parent_wrap.as_str(), "wrap" | "wrap-reverse")
+                                && !parent_justify.contains("space-between")
+                                && !parent_justify.contains("space-around")
+                                && !parent_justify.contains("space-evenly")
+                                && !parent_align.to_ascii_lowercase().contains("baseline"),
+                            "Wrapping multiple items inside a wrapping, baseline, or space-distributed flex container moves other siblings. Wrap one item at a time or edit in Code.",
+                        )?;
+                        for &cid in &ids {
+                            let non_default_order = before_lens
+                                .get(cid, crate::CascadeState::Default, "order")
+                                .is_some_and(|d| d.resolved_value.trim() != "0");
+                            let has_flex_grow = before_lens
+                                .get(cid, crate::CascadeState::Default, "flex-grow")
+                                .is_some_and(|d| {
+                                    d.resolved_value
+                                        .trim()
+                                        .parse::<f64>()
+                                        .is_ok_and(|n| n > 0.0)
+                                })
+                                || before_lens
+                                    .get(cid, crate::CascadeState::Default, "flex")
+                                    .is_some_and(|d| {
+                                        let first = d
+                                            .resolved_value
+                                            .split_whitespace()
+                                            .next()
+                                            .unwrap_or_default();
+                                        first.parse::<f64>().is_ok_and(|n| n > 0.0)
+                                    });
+                            let has_auto_margin = [
+                                "margin",
+                                "margin-left",
+                                "margin-right",
+                                "margin-top",
+                                "margin-bottom",
+                                "margin-inline",
+                                "margin-inline-start",
+                                "margin-inline-end",
+                                "margin-block",
+                                "margin-block-start",
+                                "margin-block-end",
+                            ]
+                            .iter()
+                            .any(|p| {
+                                before_lens
+                                    .get(cid, crate::CascadeState::Default, p)
+                                    .is_some_and(|d| {
+                                        d.resolved_value
+                                            .to_ascii_lowercase()
+                                            .split_whitespace()
+                                            .any(|t| t == "auto")
+                                    })
+                            });
+                            let has_pct_size = [
+                                "width",
+                                "height",
+                                "min-width",
+                                "max-width",
+                                "min-height",
+                                "max-height",
+                                "flex-basis",
+                                "flex",
+                            ]
+                            .iter()
+                            .any(|p| {
+                                before_lens
+                                    .get(cid, crate::CascadeState::Default, p)
+                                    .is_some_and(|d| d.resolved_value.contains('%'))
+                            });
+                            let has_baseline_self = before_lens
+                                .get(cid, crate::CascadeState::Default, "align-self")
+                                .is_some_and(|d| d.resolved_value.to_ascii_lowercase().contains("baseline"));
+                            let main_prop = if is_row { "width" } else { "height" };
+                            let measured_main = if is_row { rects[&cid].width } else { rects[&cid].height };
+                            let authored_main_px = before_lens
+                                .get(cid, crate::CascadeState::Default, "flex-basis")
+                                .or_else(|| before_lens.get(cid, crate::CascadeState::Default, main_prop))
+                                .and_then(|d| {
+                                    let clean = crate::css_ast::strip_css_important(&d.resolved_value).trim();
+                                    clean.strip_suffix("px").and_then(|n| n.trim().parse::<f64>().ok())
+                                });
+                            let shrunk_below_authored = authored_main_px
+                                .is_some_and(|px| px.is_finite() && px > measured_main + 0.5);
+                            ensure(
+                                !non_default_order
+                                    && !has_flex_grow
+                                    && !has_auto_margin
+                                    && !has_pct_size
+                                    && !has_baseline_self
+                                    && !shrunk_below_authored,
+                                "These flex items shrink, use percentage sizes, or have individual order/margins that cannot share one Stack wrapper without resizing or moving siblings. Edit them in Code.",
+                            )?;
+                        }
+                        stack_css.insert("flex-direction".into(), Some(parent_dir));
+                        stack_css.insert("align-items".into(), Some(parent_align));
+                        stack_css.insert("align-self".into(), Some("stretch".into()));
+                        let main_gap = if is_row {
+                            read_parent_prop("column-gap").or_else(|| read_parent_prop("gap"))
+                        } else {
+                            read_parent_prop("row-gap").or_else(|| read_parent_prop("gap"))
+                        };
+                        if let Some(g) = main_gap {
+                            stack_css.insert("gap".into(), Some(g));
+                        }
+                        if is_row {
+                            stack_css.insert("width".into(), Some("max-content".into()));
+                            stack_css.insert("height".into(), Some("auto".into()));
+                        } else {
+                            stack_css.insert("width".into(), Some("auto".into()));
+                            stack_css.insert("height".into(), Some("max-content".into()));
+                        }
+                        stack_css.insert("flex".into(), Some("0 1 auto".into()));
+                    }
+                }
+                crate::page_code::patch_inspector_css(&mut next.css, group_id, stack_css);
+                for &id in &ids {
+                    if wrapper_in_flow && ids.len() == 1 {
+                        next.css = crate::authored_geometry::restore_stack_placement(&next.css, id, None);
+                        if !child_resets.is_empty() {
+                            write_stack_child_reset_block(
+                                &mut next.css,
+                                group_id,
+                                id,
+                                &child_resets,
+                                &child_reset_important,
+                            );
+                        }
+                    } else if wrapper_in_flow {
+                        next.css = crate::authored_geometry::restore_stack_placement(&next.css, id, None);
+                    } else {
+                        let rect = rects[&id];
+                        set_document_structure_rect(
+                            &mut next,
+                            id,
+                            Rect {
+                                x: rect.x - bounds.x,
+                                y: rect.y - bounds.y,
+                                ..rect
+                            },
+                            stack,
+                        );
+                        if !child_resets.is_empty() && ids.len() == 1 {
+                            crate::page_code::patch_inspector_css(&mut next.css, id, child_resets.clone());
+                        }
+                    }
+                }
+            } else {
+                for &id in &ids {
+                    let rect = rects[&id];
+                    set_document_structure_rect(
+                        &mut next,
+                        id,
+                        Rect {
+                            x: rect.x - bounds.x,
+                            y: rect.y - bounds.y,
+                            ..rect
+                        },
+                        false,
+                    );
+                }
             }
         }
         let result = crate::LayerIndex::parse(&next.html)?;
@@ -4224,7 +7291,369 @@ fn document_subtree_ids(index: &crate::LayerIndex, roots: &[Uuid]) -> Result<BTr
     Ok(seen)
 }
 
+fn prune_logical_groups(
+    groups: &mut crate::LogicalGroups,
+    metadata: &mut crate::PrivateLayerMetadata,
+    removed: &BTreeSet<Uuid>,
+    keep_group: Option<Uuid>,
+) -> bool {
+    let preserved: BTreeSet<Uuid> = keep_group.into_iter().collect();
+    prune_logical_groups_preserving(groups, metadata, removed, &preserved)
+}
+
+fn prune_logical_groups_preserving(
+    groups: &mut crate::LogicalGroups,
+    metadata: &mut crate::PrivateLayerMetadata,
+    removed: &BTreeSet<Uuid>,
+    preserved: &BTreeSet<Uuid>,
+) -> bool {
+    let mut changed = false;
+    for (&gid, members) in groups.iter_mut() {
+        if preserved.contains(&gid) {
+            continue;
+        }
+        let len_before = members.len();
+        members.retain(|id| !removed.contains(id));
+        if members.len() != len_before {
+            changed = true;
+        }
+    }
+    loop {
+        let Some((gid, survivor)) = groups
+            .iter()
+            .find(|&(&gid, members)| !preserved.contains(&gid) && members.len() <= 1)
+            .map(|(&gid, members)| (gid, members.first().copied()))
+        else {
+            break;
+        };
+        groups.remove(&gid);
+        metadata.remove(&gid);
+        changed = true;
+        for members in groups.values_mut() {
+            if let Some(pos) = members.iter().position(|&id| id == gid) {
+                if let Some(s) = survivor {
+                    if members.contains(&s) {
+                        members.remove(pos);
+                    } else {
+                        members[pos] = s;
+                    }
+                } else {
+                    members.remove(pos);
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn is_css_zero_len(val: &str) -> bool {
+    let t = val.trim();
+    t == "0"
+        || t.strip_suffix("px")
+            .or_else(|| t.strip_suffix("em"))
+            .or_else(|| t.strip_suffix("rem"))
+            .or_else(|| t.strip_suffix('%'))
+            .is_some_and(|n| n.trim().parse::<f64>().is_ok_and(|x| x == 0.0))
+}
+
+fn write_stack_child_reset_block(
+    css: &mut String,
+    group_id: Uuid,
+    child_id: Uuid,
+    resets: &BTreeMap<String, Option<String>>,
+    important: &BTreeSet<String>,
+) {
+    strip_stack_child_reset_block(css, group_id);
+    let mut decls = Vec::new();
+    for (prop, val) in resets {
+        let Some(val) = val else {
+            continue;
+        };
+        if important.contains(prop) {
+            decls.push(format!("{prop}: {val} !important;"));
+        } else {
+            decls.push(format!("{prop}: {val};"));
+        }
+    }
+    if decls.is_empty() {
+        return;
+    }
+    if !css.is_empty() && !css.ends_with('\n') {
+        css.push('\n');
+    }
+    let sel = if important.is_empty() {
+        format!(r#"[data-d="{child_id}"]"#)
+    } else {
+        format!(
+            r#"[data-d="{child_id}"]{}"#,
+            crate::css_ast::HIGH_SPECIFICITY_SELECTOR_SUFFIX
+        )
+    };
+    css.push_str(&format!(
+        "/* desegnos-stack-child-reset:{group_id} */\n{sel} {{ {} }}\n/* end desegnos-stack-child-reset:{group_id} */\n",
+        decls.join(" ")
+    ));
+}
+
+fn strip_stack_child_reset_block(css: &mut String, group_id: Uuid) -> bool {
+    let start_marker = format!("/* desegnos-stack-child-reset:{group_id} */");
+    let end_marker = format!("/* end desegnos-stack-child-reset:{group_id} */");
+    let Some(start) = css.find(&start_marker) else {
+        return false;
+    };
+    let Some(end_rel) = css[start..].find(&end_marker) else {
+        return false;
+    };
+    let mut end = start + end_rel + end_marker.len();
+    if css[end..].starts_with('\n') {
+        end += 1;
+    }
+    let start = if start > 0 && css.as_bytes()[start - 1] == b'\n' && end == css.len() {
+        start - 1
+    } else {
+        start
+    };
+    css.replace_range(start..end, "");
+    true
+}
+
+fn parse_transform_functions(raw: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b'(' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name = raw[name_start..i].trim().to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        let arg_start = i + 1;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let args = raw[arg_start..i - 1].trim().to_owned();
+        let full = raw[name_start..i].trim().to_owned();
+        if !name.is_empty() {
+            out.push((name, args, full));
+        }
+    }
+    out
+}
+
+fn rewrite_rest_transform_rotation(
+    raw_transform: &str,
+    resolved_transform: &str,
+    target_deg: f64,
+    keep_in_transform: bool,
+) -> Result<Option<String>> {
+    let resolved = crate::css_ast::strip_css_important(resolved_transform).trim();
+    if resolved.is_empty() || resolved.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let raw = crate::css_ast::strip_css_important(raw_transform).trim();
+    let source = if raw.to_ascii_lowercase().starts_with("var(") && parse_transform_functions(raw).len() == 1 {
+        resolved
+    } else {
+        raw
+    };
+    let funcs = parse_transform_functions(source);
+    if funcs.is_empty() {
+        return Ok(None);
+    }
+    let has_rot_fn = funcs
+        .iter()
+        .any(|(name, _, _)| matches!(name.as_str(), "rotate" | "rotatez"));
+    if has_rot_fn {
+        let mut out = Vec::new();
+        let mut replaced = false;
+        for (name, _, full) in funcs {
+            if matches!(name.as_str(), "rotate" | "rotatez") {
+                if !replaced {
+                    replaced = true;
+                    if target_deg.abs() > 1e-6 {
+                        out.push(format!("rotate({target_deg}deg)"));
+                    }
+                }
+            } else {
+                out.push(full);
+            }
+        }
+        return Ok(Some(if out.is_empty() {
+            "none".into()
+        } else {
+            out.join(" ")
+        }));
+    }
+    if funcs.iter().any(|(name, _, _)| {
+        matches!(
+            name.as_str(),
+            "rotate3d" | "rotatex" | "rotatey" | "matrix3d" | "perspective"
+        )
+    }) {
+        return Err(Error(
+            "This layer uses a 3D CSS transform. Edit its rotation in Code.".into(),
+        ));
+    }
+    if let Some((_, args, _)) = funcs.iter().find(|(name, _, _)| name == "matrix") {
+        let nums: Vec<f64> = args
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f64>().ok())
+            .collect();
+        if nums.len() == 6 && nums.iter().all(|v| v.is_finite()) {
+            let [a, b, c, d, tx, ty] = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]];
+            if (a * c + b * d).abs() > 1e-3 {
+                return Err(Error(
+                    "This layer uses a skewed CSS matrix transform. Edit its rotation in Code."
+                        .into(),
+                ));
+            }
+            let sx = a.hypot(b);
+            let det = a * d - b * c;
+            let sy = if sx > 1e-6 { det / sx } else { d.hypot(c) };
+            let mut parts = Vec::new();
+            if tx.abs() > 1e-4 || ty.abs() > 1e-4 {
+                parts.push(format!("translate({tx}px, {ty}px)"));
+            }
+            if target_deg.abs() > 1e-6 {
+                parts.push(format!("rotate({target_deg}deg)"));
+            }
+            if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+                parts.push(format!("scale({sx}, {sy})"));
+            }
+            return Ok(Some(if parts.is_empty() {
+                "none".into()
+            } else {
+                parts.join(" ")
+            }));
+        }
+    }
+    if keep_in_transform {
+        let mut out: Vec<String> = funcs.into_iter().map(|(_, _, full)| full).collect();
+        if target_deg.abs() > 1e-6 {
+            out.push(format!("rotate({target_deg}deg)"));
+        }
+        return Ok(Some(if out.is_empty() {
+            "none".into()
+        } else {
+            out.join(" ")
+        }));
+    }
+    Ok(None)
+}
+
+fn parse_css_tx_len(tok: &str, basis_px: f64) -> Option<f64> {
+    let t = tok.trim();
+    if t == "0" {
+        return Some(0.0);
+    }
+    if let Some(p) = t.strip_suffix("px") {
+        return p.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    if let Some(p) = t.strip_suffix('%') {
+        return p
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * basis_px / 100.0);
+    }
+    if let Some(p) = t.strip_suffix("rem").or_else(|| t.strip_suffix("em")) {
+        return p
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * 16.0);
+    }
+    None
+}
+
+fn parse_own_resting_translation(
+    translate_prop: Option<&str>,
+    transform_prop: Option<&str>,
+    width_px: f64,
+    height_px: f64,
+) -> (f64, f64) {
+    let mut tx = 0.0_f64;
+    let mut ty = 0.0_f64;
+    if let Some(raw) = translate_prop {
+        let clean = crate::css_ast::strip_css_important(raw).trim();
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+            let parts: Vec<&str> = clean.split_whitespace().collect();
+            if let Some(x) = parts.first().and_then(|t| parse_css_tx_len(t, width_px)) {
+                tx += x;
+            }
+            if let Some(y) = parts.get(1).and_then(|t| parse_css_tx_len(t, height_px)) {
+                ty += y;
+            }
+        }
+    }
+    if let Some(raw) = transform_prop {
+        let clean = crate::css_ast::strip_css_important(raw).trim();
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+            for (name, args, _) in parse_transform_functions(clean) {
+                match name.as_str() {
+                    "translate" | "translate3d" => {
+                        let parts: Vec<&str> = args.split(',').collect();
+                        if let Some(x) = parts.first().and_then(|t| parse_css_tx_len(t, width_px)) {
+                            tx += x;
+                        }
+                        if let Some(y) = parts.get(1).and_then(|t| parse_css_tx_len(t, height_px)) {
+                            ty += y;
+                        }
+                    }
+                    "translatex" => {
+                        if let Some(x) = parse_css_tx_len(&args, width_px) {
+                            tx += x;
+                        }
+                    }
+                    "translatey" => {
+                        if let Some(y) = parse_css_tx_len(&args, height_px) {
+                            ty += y;
+                        }
+                    }
+                    "matrix" => {
+                        let nums: Vec<f64> = args
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<f64>().ok())
+                            .collect();
+                        if nums.len() == 6 && nums.iter().all(|v| v.is_finite()) {
+                            tx += nums[4];
+                            ty += nums[5];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (tx, ty)
+}
+
 fn set_document_structure_rect(code: &mut crate::PageCode, id: Uuid, rect: Rect, flow: bool) {
+    if flow {
+        code.css = crate::authored_geometry::restore_stack_placement(&code.css, id, None);
+    }
     let position = if flow { "static" } else { "absolute" };
     let coordinate = |value| if flow { "auto".to_owned() } else { format!("{value}px") };
     crate::page_code::patch_inspector_css(&mut code.css, id, BTreeMap::from([
@@ -4259,9 +7688,6 @@ fn authored_state_name(state: crate::css_ast::InteractionState) -> &'static str 
     }
 }
 
-// Untagged author markup cannot receive a scoped editor override. If a
-// structural selector gains or loses one of those elements, leave the
-// document untouched instead of silently repainting the authored content.
 fn ensure_untagged_selector_matches(
     source: &crate::SharedPageCode,
     before: &dom_query::Document,
@@ -4301,7 +7727,6 @@ fn ensure_untagged_selector_matches(
     Ok(())
 }
 
-/// Snapshot the scoped layer paint without rewriting shared authored rules.
 struct AuthoredCascadeSnapshot {
     width: f64,
     base: BTreeMap<Uuid, CssDeclarations>,
@@ -4377,7 +7802,6 @@ impl AuthoredCascadeSnapshot {
         for (id, declarations) in self.base {
             let changes: BTreeMap<_, _> = changed(declarations, after_base.get(&id))
                 .map(|(prop, value)| {
-                    // The inspector writer supplies its own !important suffix.
                     (prop, Some(crate::css_ast::strip_css_important(&value).trim().to_owned()))
                 })
                 .collect();
@@ -4400,9 +7824,6 @@ impl AuthoredCascadeSnapshot {
                     priorities.iter().all(|(base, rank)| !overlaps(base) || state_rank >= *rank)
                 });
                 if forced && visible_before {
-                    // Restoring resting declarations uses inspector !important
-                    // rules. A regular restored pseudo rule would then look
-                    // correct in the resolver but never paint in Chromium.
                     escalated.insert(property, Some(format!("{value}!important")));
                 } else if after_states.get(&(id, state)).and_then(|after| after.get(&property)) != Some(&value)
                 {
@@ -4487,6 +7908,176 @@ fn inspector_changes(old: BTreeMap<String, String>, new: BTreeMap<String, String
         .map(|name| (name.clone(), new.get(name).cloned())).collect()
 }
 
+fn inspector_style_diff(before: &Element, after: &Element) -> BTreeMap<String, Option<String>> {
+    let raw = inspector_changes(
+        crate::web_codegen::sidebar_style(before),
+        crate::web_codegen::sidebar_style(after),
+    );
+    let bs = &before.style;
+    let as_ = &after.style;
+    let mut allowed: BTreeSet<&'static str> = BTreeSet::new();
+
+    let fill_changed = bs.fill != as_.fill || bs.references.fill != as_.references.fill;
+    let text_color_changed = bs.text_style.color != as_.text_style.color
+        || bs.references.text_colour != as_.references.text_colour;
+    if fill_changed {
+        allowed.extend(["background-color", "background-image"]);
+    }
+    if text_color_changed {
+        allowed.extend([
+            "color",
+            "-webkit-text-fill-color",
+            "background-clip",
+            "-webkit-background-clip",
+        ]);
+    }
+    if bs.references.text != as_.references.text {
+        allowed.extend([
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-style",
+            "line-height",
+            "letter-spacing",
+        ]);
+    }
+    if bs.text_style.font_family != as_.text_style.font_family {
+        allowed.insert("font-family");
+    }
+    if bs.text_style.size != as_.text_style.size {
+        allowed.insert("font-size");
+    }
+    if bs.text_style.weight != as_.text_style.weight {
+        allowed.insert("font-weight");
+    }
+    if bs.text_style.italic != as_.text_style.italic {
+        allowed.insert("font-style");
+    }
+    if bs.text_style.line_height != as_.text_style.line_height {
+        allowed.insert("line-height");
+    }
+    if bs.text_style.letter_spacing != as_.text_style.letter_spacing {
+        allowed.insert("letter-spacing");
+    }
+    if bs.text_style.align != as_.text_style.align {
+        allowed.insert("text-align");
+    }
+    if bs.text_style.decoration != as_.text_style.decoration {
+        allowed.insert("text-decoration");
+    }
+    if bs.opacity != as_.opacity {
+        allowed.insert("opacity");
+    }
+    if bs.blend_mode != as_.blend_mode {
+        allowed.insert("mix-blend-mode");
+    }
+    if bs.overflow != as_.overflow {
+        allowed.insert("overflow");
+    }
+    if bs.radius != as_.radius || bs.corner_radii != as_.corner_radii {
+        allowed.insert("border-radius");
+    }
+    if bs.stroke != as_.stroke || bs.references.stroke != as_.references.stroke {
+        allowed.extend([
+            "border",
+            "border-top",
+            "border-right",
+            "border-bottom",
+            "border-left",
+            "border-color",
+        ]);
+    }
+    if bs.shadow != as_.shadow || bs.shadows != as_.shadows {
+        allowed.insert("box-shadow");
+    }
+    if bs.layer_blur != as_.layer_blur
+        || bs.color_filter != as_.color_filter
+        || bs.references.tint != as_.references.tint
+    {
+        allowed.insert("filter");
+    }
+    if bs.backdrop_blur != as_.backdrop_blur {
+        allowed.extend(["backdrop-filter", "-webkit-backdrop-filter"]);
+    }
+    if bs.padding != as_.padding {
+        allowed.extend([
+            "padding",
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]);
+    }
+    if bs.sizing.min_width != as_.sizing.min_width {
+        allowed.insert("min-width");
+    }
+    if bs.sizing.min_height != as_.sizing.min_height {
+        allowed.insert("min-height");
+    }
+    if bs.sizing.max_width != as_.sizing.max_width {
+        allowed.insert("max-width");
+    }
+    if bs.sizing.max_height != as_.sizing.max_height {
+        allowed.insert("max-height");
+    }
+    if before.layout != after.layout
+        || bs.sizing.width != as_.sizing.width
+        || bs.sizing.height != as_.sizing.height
+    {
+        allowed.extend([
+            "display",
+            "gap",
+            "flex-direction",
+            "align-items",
+            "justify-content",
+            "flex-wrap",
+            "grid-template-columns",
+            "padding",
+        ]);
+    }
+    if before.visible != after.visible {
+        allowed.extend(["visibility", "display", "--desegnos-initial-display"]);
+    }
+
+    let mut out: BTreeMap<String, Option<String>> = raw
+        .iter()
+        .filter(|(k, _)| allowed.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if fill_changed {
+        let before_grad = bs.fill.as_deref().is_some_and(|f| {
+            crate::elements::CssGradient::parse(f).is_some()
+                && !crate::elements::is_css_dot_pattern(f)
+        });
+        let after_grad_val = as_
+            .fill
+            .as_deref()
+            .filter(|f| {
+                as_.references.fill.is_none()
+                    && crate::elements::CssGradient::parse(f).is_some()
+                    && !crate::elements::is_css_dot_pattern(f)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                raw.get("background")
+                    .and_then(Option::as_ref)
+                    .filter(|v| crate::elements::CssGradient::parse(v).is_some())
+                    .cloned()
+            });
+        if let Some(grad) = after_grad_val {
+            out.insert("background-image".into(), Some(grad));
+            out.insert("background-color".into(), Some("transparent".into()));
+        } else if before_grad {
+            out.insert("background-image".into(), Some("none".into()));
+            if as_.fill.is_none() && as_.references.fill.is_none() {
+                out.insert("background-color".into(), None);
+            }
+        }
+    }
+    out
+}
+
 struct AuthoredContent {
     editor_kind: Option<String>,
     text: Option<String>,
@@ -4496,8 +8087,6 @@ struct AuthoredContent {
     select: Option<(Vec<String>, String)>,
 }
 
-/// Refresh existing compatibility entries after a raw authored code edit.
-/// A missing attribute is legacy data, not an instruction to unlock a layer.
 pub(crate) fn project_editor_locks(layout: &mut crate::PageSize) -> Result<()> {
     let Some(code) = layout.code().filter(|code| code.html.contains("data-d-locked"))
     else {
@@ -4571,13 +8160,8 @@ pub struct ElementPatch {
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<Rect>,
-    /// Actual border box at edit time (zero-origin in the element's parent
-    /// axes). Only needed by a model-free document geometry patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_before: Option<Rect>,
-    /// Revision-scoped CEF container geometry used by the document inspector
-    /// to resolve the same resting style that the user actually edited.
-    /// This is an edit input, never stored in the document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_style_containers: Option<crate::BrowserLayerContainers>,
 
@@ -4605,6 +8189,8 @@ pub struct ElementPatch {
     pub visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio_locked: Option<bool>,
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -4653,7 +8239,7 @@ impl ElementPatch {
             element.rotation = rotation;
         }
         if let Some(style) = self.style {
-            style.validate()?;
+            style.validate_changed(&element.style)?;
             element.style = style;
         }
         if let Some(text) = self.text {
@@ -4689,6 +8275,9 @@ impl ElementPatch {
         }
         if let Some(locked) = self.locked {
             element.locked = locked;
+        }
+        if let Some(aspect_ratio_locked) = self.aspect_ratio_locked {
+            element.meta.aspect_ratio_locked = aspect_ratio_locked;
         }
         if let Some(name) = self.name {
             if let Some(name) = &name {
@@ -4956,9 +8545,6 @@ fn remove_selected(elements: &mut Vec<Element>, ids: &BTreeSet<Uuid>) {
     }
 }
 
-/// Derives auto-fit `ElementKind::Group` bounds bottom-up from surviving children
-/// while preserving each child's world position. Fixed-size containers (`Box`, etc.)
-/// are left untouched so their authored dimensions never shrink (DES-273).
 fn refit_auto_groups(elements: &mut [Element]) -> bool {
     let mut changed = false;
     for element in elements.iter_mut() {
@@ -4982,8 +8568,6 @@ fn refit_auto_groups(elements: &mut [Element]) -> bool {
         let nh = union.height.max(1.);
         let old_w = element.rect.width;
         let old_h = element.rect.height;
-        // Preserve every surviving child's world position even when the group is rotated:
-        // shift the group's rotation pivot (its center) by R(rotation) * local_center_delta.
         let local_dcx = dx + (nw - old_w) * 0.5;
         let local_dcy = dy + (nh - old_h) * 0.5;
         let (world_dcx, world_dcy) = if element.rotation.abs() >= 1e-4 {
@@ -5091,6 +8675,8 @@ struct AuthoredCopyItem {
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     rest_priority_values: BTreeMap<Uuid,BTreeMap<String,String>>,
     shared_css: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    inherited_vars: BTreeMap<String, String>,
     #[serde(default)]
     js_listeners: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5110,8 +8696,6 @@ struct AuthoredCopyBundle {
     logical_groups: crate::LogicalGroups,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_parent_anchors:BTreeMap<Uuid,Uuid>,
-    // Ephemeral current browser world-to-containing-block linear basis,
-    // never part of the Cut source-content equality or persisted artwork.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     group_parent_deltas:BTreeMap<Uuid,[f64;4]>,
 }
@@ -5126,8 +8710,6 @@ fn group_clipboard_delta(bases:&BTreeMap<Uuid,[f64;4]>,id:Uuid,world:[f64;2])->R
     Ok(result)
 }
 
-/// Identify each exact DOM parent by the last selected hook inside it.
-/// The receipt contains only layer IDs, not fragile parser node identifiers.
 fn copy_group_parent_anchors(html:&str,roots:&[Uuid])->Result<BTreeMap<Uuid,Uuid>> {
     let doc=dom_query::Document::from(html);
     let mut parents=Vec::with_capacity(roots.len());
@@ -5261,6 +8843,19 @@ fn extract_scoped_css_for_copy(
                 continue;
             }
             if is_nesting_at_rule(header) {
+                let is_self_copy_scope = header.to_ascii_lowercase().starts_with("@scope")
+                    && uuid_strings.iter().any(|u| header.contains(u.as_str()));
+                if is_self_copy_scope {
+                    walk(
+                        &css[block.body_start..block.body_end],
+                        uuid_strings,
+                        html_ids,
+                        classes,
+                        instance_out,
+                        shared_out,
+                    );
+                    continue;
+                }
                 let mut sub_instance = Vec::new();
                 let mut sub_shared = Vec::new();
                 walk(
@@ -5287,7 +8882,7 @@ fn extract_scoped_css_for_copy(
             let mut shared_arms = Vec::new();
             for arm in arms {
                 let arm_trimmed = arm.trim();
-                if arm_trimmed.is_empty() {
+                if arm_trimmed.is_empty() || arm_trimmed.starts_with(":scope:is(") {
                     continue;
                 }
                 let has_uuid = uuid_strings.iter().any(|u| arm_trimmed.contains(u.as_str()));
@@ -5337,7 +8932,6 @@ fn extract_scoped_css_for_copy(
         shared_out,
     );
 
-    // Bring along any @keyframes referenced by the extracted rules.
     let extracted: String = instance_out[before_instance..]
         .iter()
         .chain(shared_out[before_shared..].iter())
@@ -5539,7 +9133,6 @@ fn remap_copied_html(
                         && let Some(id) = attr.value.strip_prefix('#')
                         && let Some(new) = html_id_map.get(id)
                     {
-                        // Preserve the actual namespace (e.g. xlink:href on SVG <use>).
                         attr.value = format!("#{new}").as_str().into();
                     } else if matches!(name, "clip-path" | "mask" | "filter" | "fill" | "stroke"
                         | "marker" | "marker-start" | "marker-mid" | "marker-end" | "style")
@@ -5615,8 +9208,6 @@ fn replace_css_id_token(css: &str, old_id: &str, new_id: &str) -> String {
     out
 }
 
-/// Rewrite only CSS local-fragment URLs; #abc can also be a perfectly valid colour
-/// and CSS strings/comments containing `url(...)` are not references.
 fn remap_css_fragment_urls(css: &str, ids: &BTreeMap<String, String>) -> String {
     let bytes = css.as_bytes();
     let mut out = String::new();
@@ -5683,7 +9274,10 @@ fn remap_copied_css(
     for block in crate::page_code::scan_blocks(css) {
         let source = &css[block.header_start..block.header_end];
         let mut header = source.to_owned();
-        if !source.trim_start().starts_with('@') {
+        let trimmed_source = source.trim_start();
+        if !trimmed_source.starts_with('@')
+            || trimmed_source.to_ascii_lowercase().starts_with("@scope")
+        {
             for (old, new_id) in uuid_map {
                 header = header.replace(&old.to_string(), &new_id.to_string());
                 header = header.replace(&old.simple().to_string(), &new_id.simple().to_string());
@@ -5719,15 +9313,121 @@ fn remap_copied_css(
     out
 }
 
+pub(crate) fn html_node_is_direct_child_of_page_root(html: &str, id: Uuid) -> bool {
+    let doc = dom_query::Document::from(html);
+    let page_root = doc
+        .select("main.desegnos-page")
+        .nodes()
+        .first()
+        .copied()
+        .or_else(|| {
+            let mains = doc.select("main");
+            if mains.length() == 1
+                && let Some(&m) = mains.nodes().first()
+                && crate::layer_index::layer_hook(&m).ok().flatten().is_none()
+            {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .or_else(|| doc.select("body").nodes().first().copied());
+    let selector = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
+    let matched = doc.select(&selector);
+    let [node] = matched.nodes() else {
+        return false;
+    };
+    match page_root {
+        Some(root) => node.parent().is_some_and(|p| p.id == root.id),
+        None => node
+            .parent()
+            .is_none_or(|p| !p.is_element() || matches!(p.node_name().as_deref(), Some("html" | "body"))),
+    }
+}
+
+fn insert_at_end_of_page_root(html: &mut String, snippet: &str) {
+    let doc = dom_query::Document::from(html.as_str());
+    let has_page_main = !doc.select("main.desegnos-page").is_empty() || {
+        let mains = doc.select("main");
+        mains.length() == 1
+            && mains
+                .nodes()
+                .first()
+                .is_some_and(|m| crate::layer_index::layer_hook(m).ok().flatten().is_none())
+    };
+    let lower = html.to_ascii_lowercase();
+    if has_page_main
+        && let Some(at) = lower.rfind("</main>")
+    {
+        html.insert_str(at, snippet);
+        return;
+    }
+    if let Some(body_close) = lower.rfind("</body>") {
+        let mut insert_at = body_close;
+        for marker in ["<svg data-desegnos-tint-defs", "<svg data-d-vector-clip"] {
+            if let Some(pos) = lower[..insert_at].find(marker)
+                && !lower[pos..insert_at].contains("data-d=")
+                && !lower[pos..insert_at].contains("data-desegnos-id=")
+            {
+                insert_at = insert_at.min(pos);
+            }
+        }
+        html.insert_str(insert_at, snippet);
+        return;
+    }
+    if let Some(at) = lower.rfind("</html>") {
+        html.insert_str(at, snippet);
+        return;
+    }
+    html.push_str(snippet);
+}
+
+fn insert_root_document_html(
+    html: &mut String,
+    snippet: &str,
+    siblings: &[Uuid],
+    index: usize,
+) -> Result<()> {
+    if let Some(&sibling) = siblings.get(index) {
+        if html_node_is_direct_child_of_page_root(html, sibling) {
+            let slices = crate::focused_page_html(html, &[sibling]);
+            let [slice] = slices.as_slice() else {
+                return Err(Error("This sibling no longer exists.".into()));
+            };
+            let start = slice.element.as_ptr() as usize - html.as_ptr() as usize;
+            html.insert_str(start, snippet);
+            return Ok(());
+        }
+        if let Some(&direct_after) = siblings[index..]
+            .iter()
+            .find(|&&cand| html_node_is_direct_child_of_page_root(html, cand))
+        {
+            let slices = crate::focused_page_html(html, &[direct_after]);
+            if let [slice] = slices.as_slice() {
+                let start = slice.element.as_ptr() as usize - html.as_ptr() as usize;
+                html.insert_str(start, snippet);
+                return Ok(());
+            }
+        }
+        insert_at_end_of_page_root(html, snippet);
+        return Ok(());
+    }
+    if let Some(&last) = siblings.last()
+        && html_node_is_direct_child_of_page_root(html, last)
+    {
+        insert_pasted_html_snippet(html, snippet, Some(last), None);
+        return Ok(());
+    }
+    insert_at_end_of_page_root(html, snippet);
+    Ok(())
+}
+
 fn insert_pasted_html_snippet(
     html: &mut String,
     snippet: &str,
     after_source_id: Option<Uuid>,
     target_parent_id: Option<Uuid>,
 ) {
-    // Do not leave synthetic whitespace text nodes on either side of a
-    // pasted subtree. Removing the exact subtree must recover the original
-    // surrounding HTML, including white-space-sensitive authored content.
     if let Some(source_id) = after_source_id {
         let focused = crate::code_index::focused_page_html(html, &[source_id]);
         if let Some(slice) = focused.first() {
@@ -5763,8 +9463,148 @@ fn insert_pasted_html_snippet(
     html.push_str(snippet);
 }
 
-/// A bare selector in @scope matches descendants but not the scope root.
-/// Keep the descendant arm and explicitly opt the matching pasted root in.
+fn collect_var_references(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 2 < bytes.len() && bytes[j] == b'-' && bytes[j + 1] == b'-' {
+                let start = j;
+                while j < bytes.len()
+                    && !matches!(bytes[j], b',' | b')' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    j += 1;
+                }
+                if j > start + 2 {
+                    out.push(text[start..j].to_owned());
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn css_declares_custom_property(text: &str, var_name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = var_name.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(var_name) {
+        let abs = offset + pos;
+        let prev_ok = abs == 0
+            || matches!(
+                bytes[abs - 1],
+                b'{' | b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\''
+            );
+        let mut after = abs + needle.len();
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if prev_ok && after < bytes.len() && bytes[after] == b':' {
+            return true;
+        }
+        offset = abs + needle.len();
+    }
+    false
+}
+
+fn collect_inherited_vars_for_copy(
+    code: &crate::SharedPageCode,
+    width: f64,
+    root_id: Uuid,
+    markup: Option<&str>,
+    instance_css: &[String],
+    shared_css: &[String],
+    rest_priority_values: &BTreeMap<Uuid, BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut queue = Vec::new();
+    for src in markup
+        .into_iter()
+        .chain(instance_css.iter().map(String::as_str))
+        .chain(shared_css.iter().map(String::as_str))
+        .chain(
+            rest_priority_values
+                .values()
+                .flat_map(|props| props.values().map(String::as_str)),
+        )
+    {
+        collect_var_references(src, &mut queue);
+    }
+    if queue.is_empty() {
+        return BTreeMap::new();
+    }
+    let (_, _, all_vars) = crate::authored_geometry::layer_base_declarations_priorities_and_vars(code, width);
+    let Some(root_vars) = all_vars.get(&root_id) else {
+        return BTreeMap::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    while let Some(var_name) = queue.pop() {
+        if !seen.insert(var_name.clone())
+            || var_name.starts_with("--colour-")
+            || var_name.starts_with("--desegnos-")
+        {
+            continue;
+        }
+        let declared_locally = markup
+            .into_iter()
+            .chain(instance_css.iter().map(String::as_str))
+            .chain(shared_css.iter().map(String::as_str))
+            .any(|src| css_declares_custom_property(src, &var_name));
+        if declared_locally {
+            continue;
+        }
+        if let Some(raw_val) = root_vars.get(&var_name) {
+            let cleaned = crate::css_ast::strip_css_important(raw_val).trim();
+            if !cleaned.is_empty() {
+                collect_var_references(cleaned, &mut queue);
+                out.insert(var_name, cleaned.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn split_first_compound_selector(arm: &str) -> (&str, &str) {
+    let bytes = arm.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~' if paren == 0 && bracket == 0 => {
+                return (&arm[..i], &arm[i..]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (arm, "")
+}
+
 fn include_scope_root(css: &str) -> String {
     let mut out = String::new();
     let mut cursor = 0;
@@ -5776,14 +9616,18 @@ fn include_scope_root(css: &str) -> String {
         if !source.trim_start().starts_with('@') {
             for arm in split_top_level_selectors(source) {
                 let arm = arm.trim();
-                if arm.is_empty() {
+                if arm.is_empty() || arm.starts_with(":scope") {
                     continue;
                 }
-                // ::before/after etc. cannot go inside :is().
-                let (subject, pseudo) = arm.find("::")
-                    .map(|at| arm.split_at(at))
-                    .unwrap_or((arm, ""));
-                out.push_str(&format!(", :scope:is({subject}){pseudo}"));
+                let (first_compound, rest) = split_first_compound_selector(arm);
+                if rest.is_empty() {
+                    let (subject, pseudo) = arm.find("::")
+                        .map(|at| arm.split_at(at))
+                        .unwrap_or((arm, ""));
+                    out.push_str(&format!(", :scope:is({subject}){pseudo}"));
+                } else if !first_compound.is_empty() {
+                    out.push_str(&format!(", :scope:is({first_compound}){rest}"));
+                }
             }
         }
         out.push_str(&css[rule.header_end..rule.body_start]);
@@ -5836,8 +9680,6 @@ mod tests {
         crate::CascadeWriter::remove_ignore_stack(&mut dest,new_child).unwrap();
         assert_eq!(dest.css,css);
         assert_eq!(crate::stack_modifier_parent(&code.css,child),Some(parent));
-        // Duplicating the child within its original Stack retains the
-        // removable modifier; copying it elsewhere must not target that parent.
         let mut child_only=Vec::new();
         extract_scoped_css_for_copy(&code.css,&[child].into_iter().collect(),&BTreeSet::new(),
             &["card".into()].into_iter().collect(),&mut child_only,&mut Vec::new());
@@ -5933,8 +9775,6 @@ mod tests {
             size_ids: vec![],
             linked_ids: vec![],
         };
-        // The legacy delete primitive must still preserve author source
-        // bytes before the ordinary editor's checked ownership promotion.
         let legacy_deleted = project.apply(project.revision, edit.clone()).unwrap();
         let legacy_code = legacy_deleted.page(page_id).unwrap().base_size().code().unwrap();
         assert_eq!(legacy_code.html, format!("{before_delete}{after_delete}"));
@@ -6299,7 +10139,6 @@ mod tests {
         let page1 = project.pages[0].id;
         let size1 = project.pages[0].sizes[0].id;
 
-        // Add a second breakpoint on page1 and a second page (with no code yet).
         let mut mobile = project.pages[0].sizes[0].clone();
         mobile.id = Uuid::new_v4();
         mobile.width = 390;
@@ -6374,14 +10213,11 @@ mod tests {
             js: String::new(),
         }).into()));
 
-        // 1. Multi-select copy of card (with nested heading + SVG icon button) + nav link
-        //    on a page containing <style>, <script>, <form>, desegnos-properties, and :hover.
         let bundle = project
             .capture_authored_copy(&[(page1, size1, card_id), (page1, size1, nav_link_id)])
             .unwrap()
             .expect("authored copy bundle");
 
-        // 2. Duplicate onto same layout.
         let (cmds, pasted_ids) = project
             .plan_authored_paste(&bundle, page1, size1, None, 16.)
             .unwrap();
@@ -6400,13 +10236,11 @@ mod tests {
         assert!(code1.html.contains(&format!("data-d=\"{new_card_id}\"")));
         assert!(code1.html.contains(&format!("data-d=\"{new_nav_id}\"")));
         assert!(code1.css.contains(&format!("[data-d=\"{new_card_id}\"]")));
-        // Remapped #cta-btn:hover rule should be present with the new ID suffix.
         let suffix = &new_card_id.simple().to_string()[..6];
         assert!(code1.html.contains(&format!("id=\"hero-card-{suffix}\"")));
         assert!(code1.css.contains(&format!("#hero-card-{suffix}")));
         assert!(code1.css.contains(&format!("#cta-btn-{suffix}:hover")));
 
-        // 3. Paste onto another page (page2, which starts with code: None).
         let (cmds2, pasted2) = project
             .plan_authored_paste(&bundle, page2, size2, None, 0.)
             .unwrap();
@@ -6419,13 +10253,11 @@ mod tests {
         assert_eq!(layout2.elements().len(), 2);
         let code2 = layout2.code().unwrap();
         assert!(code2.html.contains(&format!("data-d=\"{}\"", pasted2[0])));
-        // Cross-page paste brings along scoped class rules, inline <style> class rules, @media, and @keyframes.
         assert!(code2.css.contains(".card { border-radius: 12px; }"));
         assert!(code2.css.contains(".inline-accent"));
         assert!(code2.css.contains("@media (max-width: 600px)"));
         assert!(code2.css.contains("@keyframes pulse"));
 
-        // 4. Paste onto another breakpoint (mobile on page1).
         let (cmds3, pasted3) = project
             .plan_authored_paste(&bundle, page1, mobile_id, None, 0.)
             .unwrap();
@@ -6523,7 +10355,6 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Unresized text box grows width and height to fit longer text.
         project = project
             .apply(
                 project.revision,
@@ -6542,7 +10373,6 @@ mod tests {
         assert!(fitted.width > 120., "expected width to grow to fit text, got {}", fitted.width);
         assert!(fitted.height > 30., "expected height to grow for 2 lines, got {}", fitted.height);
 
-        // 2. Manually resize width: subsequent text edit keeps width fixed, still refits height.
         let mut fixed_w_style = project.element(text_id).unwrap().1.style.clone();
         fixed_w_style.sizing.fix_text_dimensions(true, false);
         project = project
@@ -6578,7 +10408,6 @@ mod tests {
         assert_eq!(after_fixed_w.width, 180., "manually resized width must stay fixed");
         assert!(after_fixed_w.height < fitted.height, "unresized height must shrink to fit 1 line");
 
-        // 3. Manually resize both width and height: text edit leaves both unchanged.
         let mut fixed_both = project.element(text_id).unwrap().1.style.clone();
         fixed_both.sizing.fix_text_dimensions(true, true);
         project = project
@@ -6691,7 +10520,6 @@ mod tests {
             Rect { x: 100., y: 100., width: 400., height: 280. }
         );
 
-        // 1. Deleting the outermost child shrinks the auto-fit group to [a, b].
         let rev = session.project().revision;
         session
             .execute(
@@ -6708,7 +10536,6 @@ mod tests {
             Rect { x: 100., y: 100., width: 100., height: 70. }
         );
 
-        // 2. Moving/resizing a surviving child expands the auto-fit group to match.
         let rev = session.project().revision;
         session
             .execute(
@@ -6730,7 +10557,6 @@ mod tests {
             Rect { x: 100., y: 100., width: 250., height: 200. }
         );
 
-        // 3. Undo restores each step cleanly.
         session.undo().unwrap();
         assert_eq!(
             session.project().element(group_id).unwrap().1.rect,
@@ -6742,7 +10568,6 @@ mod tests {
             initial_group
         );
 
-        // 4. Fixed-size Box container does NOT shrink when its child is deleted.
         let rev = session.project().revision;
         session
             .execute(
@@ -6839,7 +10664,6 @@ mod tests {
         let before1 = child_world_center(session.project(), id1);
         let before2 = child_world_center(session.project(), id2);
 
-        // Delete outermost right child c3.
         let rev = session.project().revision;
         session
             .execute(
@@ -6857,5 +10681,491 @@ mod tests {
         let after2 = child_world_center(session.project(), id2);
         assert!((after1.0 - before1.0).abs() < 1e-6 && (after1.1 - before1.1).abs() < 1e-6);
         assert!((after2.0 - before2.0).abs() < 1e-6 && (after2.1 - before2.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn des394_link_physical_document_header_with_hidden_mobile_drawer_and_rotated_chevron() {
+        let mut project = Project::new(
+            "HeaderComponent".into(),
+            crate::Viewport { width: 1440, height: 900 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        let header_id = Uuid::from_u128(0x3940_0001);
+        let brand_id = Uuid::from_u128(0x3940_0002);
+        let chevron_id = Uuid::from_u128(0x3940_0003);
+        let hidden_drawer_id = Uuid::from_u128(0x3940_0004);
+
+        project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><header data-d="{header_id}"><a data-d="{brand_id}" href="/">Acme</a><svg data-d="{chevron_id}" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg><div data-d="{hidden_drawer_id}" class="mobile-drawer">Menu</div></header></main>"#
+                ),
+                css: ".mobile-drawer { display: none; } svg { transform: rotate(90deg); }".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        // Only header_id and brand_id have measured identity quads; chevron_id is rotated and hidden_drawer_id is display:none (missing from rects)
+        let mut rects = BTreeMap::new();
+        rects.insert(
+            header_id,
+            Rect { x: 0.0, y: 0.0, width: 1440.0, height: 72.0 },
+        );
+        rects.insert(
+            brand_id,
+            Rect { x: 24.0, y: 20.0, width: 80.0, height: 32.0 },
+        );
+
+        project
+            .link_document_layer(page_id, size_id, header_id, &rects)
+            .expect("physical <header> with hidden drawer and rotated chevron must link cleanly");
+        assert_eq!(project.linked.len(), 1);
+        let code = project.pages[0].sizes[0].document_source().unwrap();
+        assert!(code.html.contains(crate::DOCUMENT_COMPONENT_ATTR));
+        assert!(code.html.contains(&format!(r#"{}="{hidden_drawer_id}""#, crate::DOCUMENT_COMPONENT_SLOT_ATTR)));
+    }
+
+    #[test]
+    fn des401_multi_section_webpage_root_insert_and_cross_section_alt_drag_copy_and_duplicate_placement() {
+        let mut project = Project::new(
+            "DesegnosWebsite".into(),
+            crate::Viewport { width: 1440, height: 5400 },
+            crate::Appearance::Dark,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        let rect1_id = Uuid::from_u128(0x4010_0001);
+        let bells_title_id = Uuid::from_u128(0x4010_0002);
+
+        let html = format!(
+            concat!(
+                "<!doctype html><html><body><div class=\"desegnos-viewport\">",
+                "<main class=\"desegnos-page\" data-desegnos-id=\"{page_id}\">",
+                "<section id=\"section-manual\" class=\"story-page-manual\">",
+                "<div class=\"sidebar-group\">",
+                "<div class=\"rectangle-1-2\" data-d=\"{rect1_id}\" data-desegnos-layer=\"\" data-d-kind=\"box\" data-d-name=\"Rectangle 1\"></div>",
+                "</div>",
+                "</section>",
+                "<section id=\"section-infinite\" class=\"story-page-infinite\">",
+                "<div class=\"scene-hero-echo-mini\" aria-hidden=\"true\"><img class=\"echo-logo\" src=\"assets/logo.svg\" alt=\"\"><div class=\"echo-tagline\">CREATIVITY UNBOUND</div></div>",
+                "<div class=\"canvas-zoom-frame\" aria-hidden=\"true\"></div>",
+                "</section>",
+                "<section id=\"section-bells\" class=\"story-page-bells\">",
+                "<div class=\"scene-hero-echo\" aria-hidden=\"true\"><img class=\"echo-logo\" src=\"assets/logo.svg\" alt=\"\"></div>",
+                "<div class=\"callout-bells\"><div class=\"callout-bells-title\" data-d=\"{bells_title_id}\" data-d-kind=\"text\">And other bells and whistles</div></div>",
+                "</section>",
+                "</main></div>",
+                "<svg data-desegnos-tint-defs=\"\" aria-hidden=\"true\" width=\"0\" height=\"0\"></svg>",
+                "<svg data-d-vector-clip=\"abc\" aria-hidden=\"true\" width=\"0\" height=\"0\"></svg>",
+                "</body></html>"
+            ),
+            page_id = page_id,
+            rect1_id = rect1_id,
+            bells_title_id = bells_title_id,
+        );
+        // Include duplicate marked desegnos-position blocks for rect1_id matching live desegnos-website.desegnos
+        let css = format!(
+            concat!(
+                ".desegnos-page {{ position: relative; width: 1440px; min-height: 5400px; display: flex; flex-direction: column; --desegnos-unit: 1px; }}\n",
+                ".story-page-manual, .story-page-infinite, .story-page-bells {{ position: relative; width: 1440px; height: 900px; overflow: hidden; isolation: isolate; }}\n",
+                ".sidebar-group {{ position: absolute; left: 0; top: 0; width: 1440px; height: 900px; z-index: 6; }}\n",
+                ".callout-bells {{ position: absolute; left: 572px; top: 704px; }}\n",
+                ".rectangle-1-2 {{ position: absolute; left: calc(1160 * var(--desegnos-unit)); top: calc(85 * var(--desegnos-unit)); width: calc(280 * var(--desegnos-unit)); height: calc(436 * var(--desegnos-unit)); background-color: #2c2c2c; }}\n",
+                "/* desegnos-position:{rect1_id} */\n",
+                "[data-d=\"{rect1_id}\"],[data-desegnos-id=\"{rect1_id}\"]{{translate:0px 491px!important;box-sizing:border-box!important;height:234px!important;min-height:0!important;max-height:none!important;}}\n",
+                "/* end desegnos-position */\n",
+                "/* desegnos-position:{rect1_id} */\n",
+                "[data-d=\"{rect1_id}\"],[data-desegnos-id=\"{rect1_id}\"]{{translate:0px 491px!important;box-sizing:border-box!important;height:234px!important;min-height:0!important;max-height:none!important;}}\n",
+                "/* end desegnos-position */\n"
+            ),
+            rect1_id = rect1_id,
+        );
+        project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: html.clone(),
+                css: css.clone(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let mut session = crate::Session::new(project).unwrap();
+
+        // 1. Root shape insertion (`parent_id: None`) must land directly inside <main class="desegnos-page">,
+        //    never inside `.callout-bells` or `#section-bells` where siblings.last() lives.
+        let new_rect = empty_element(
+            ElementKind::Box,
+            Rect { x: 240.0, y: 3100.0, width: 300.0, height: 180.0 },
+        );
+        let new_rect_id = new_rect.id;
+        let root_count = session
+            .project()
+            .pages[0]
+            .sizes[0]
+            .document_source()
+            .unwrap()
+            .layer_index()
+            .unwrap()
+            .roots()
+            .len();
+        session
+            .execute(
+                session.project().revision,
+                crate::Command::InsertElements {
+                    page_id,
+                    parent_id: None,
+                    index: root_count,
+                    elements: vec![new_rect],
+                    picture_data_uri: None,
+                    size_id: Some(size_id),
+                },
+            )
+            .unwrap();
+        let after_insert = session.project().pages[0].sizes[0].document_source().unwrap();
+        assert!(
+            html_node_is_direct_child_of_page_root(&after_insert.html, new_rect_id),
+            "newly drawn root rectangle must be a direct child of <main class=\"desegnos-page\">, got:\n{}",
+            after_insert.html
+        );
+        session.undo().unwrap();
+        assert_eq!(
+            session.project().pages[0].sizes[0].document_source().unwrap().html,
+            html
+        );
+        session.redo().unwrap();
+        session.undo().unwrap();
+
+        // 2. Cross-section Alt+drag copy to page root with duplicate desegnos-position blocks
+        //    must succeed, re-home copy directly under <main class="desegnos-page">, and consolidate placement.
+        let plan = session
+            .project()
+            .prepare_document_drag_copy_to_page_root(page_id, size_id, None, &[rect1_id])
+            .expect("prepare_document_drag_copy_to_page_root must succeed");
+        let copy_id = plan.roots()[0];
+        let before_rect = Rect { x: 0.0, y: 0.0, width: 280.0, height: 234.0 };
+        // Dragging down +1500px from #section-manual (containing origin y=2700) -> root delta y = 1500 + 2700 = 4200
+        let after_rect = Rect { x: 0.0, y: 4200.0, width: 280.0, height: 234.0 };
+        let dup_cmd = plan
+            .command(
+                session.project(),
+                vec![crate::DocumentPlacement {
+                    id: copy_id,
+                    before: before_rect,
+                    after: after_rect,
+                }],
+            )
+            .expect("duplicate desegnos-position blocks must consolidate instead of refusing")
+            .expect("non-zero movement must emit DuplicateDocumentLayers");
+        session.execute(session.project().revision, dup_cmd).unwrap();
+        let after_dup = session.project().pages[0].sizes[0].document_source().unwrap();
+        assert!(
+            html_node_is_direct_child_of_page_root(&after_dup.html, copy_id),
+            "re-homed Alt+drag copy must escape #section-manual overflow:hidden into <main class=\"desegnos-page\">"
+        );
+        let marker = format!("/* desegnos-position:{copy_id} */");
+        assert_eq!(
+            after_dup.css.matches(&marker).count(),
+            1,
+            "duplicate placement blocks on copy must be consolidated into 1 block"
+        );
+        assert!(
+            after_dup.css.contains("4691px") && after_dup.css.contains("height:234px"),
+            "copy placement must preserve resting 491px + 4200px = 4691px translate and 234px resized height:\n{}",
+            after_dup.css
+        );
+        session.undo().unwrap();
+        assert_eq!(
+            session.project().pages[0].sizes[0].document_source().unwrap().html,
+            html
+        );
+
+        // 3. Unhooked HTML stamping stamps all bottom-section artwork & sections, skips internal 0x0 <svg> defs,
+        //    and resolves body paths accurately.
+        let seed = crate::deterministic_code_draft_hook_seed(session.project().id, page_id, size_id, &html);
+        let stamped = crate::ensure_generated_data_d_hooks(&html, None, seed);
+        assert!(
+            !stamped.assigned_ids.is_empty(),
+            "unhooked bottom-section elements must receive deterministic data-d hooks"
+        );
+        let doc = dom_query::Document::from(stamped.html.as_str());
+        assert!(
+            doc.select("svg[data-desegnos-tint-defs][data-d], svg[data-d-vector-clip][data-d]").is_empty(),
+            "internal 0x0 SVG tint/clip defs must never receive data-d hooks"
+        );
+        // Body path [0 (div.desegnos-viewport), 0 (main.desegnos-page), 2 (section#section-bells), 0 (div.scene-hero-echo), 0 (img.echo-logo)]
+        let resolved_logo = crate::resolve_hooked_id_at_body_path(&stamped.html, &[0, 0, 2, 0, 0])
+            .expect("body path to unhooked bottom-section echo-logo must resolve to a stamped data-d UUID");
+        let logo_node = doc.select(&format!(r#"[data-d="{resolved_logo}"]"#));
+        assert_eq!(logo_node.length(), 1);
+
+        // 4. ensure_project_document_data_d_hooks stamps all unhooked elements (including single-child <section><img></section>)
+        //    and every stamped element appears in editor_layout_elements (Layers tree)!
+        let mut unhooked_proj = session.project().clone();
+        unhooked_proj.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!(
+                    r#"<!doctype html><html><body><div class="desegnos-viewport"><main class="desegnos-page"><section class="single-img-sec"><img class="solo-banner" src="assets/banner.png" alt="Banner"></section>{}</main></div></body></html>"#,
+                    "<section class=\"footer-sec\"><div class=\"echo-wrap\"><div class=\"echo-title\">Unbound</div></div></section>"
+                ),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let hydrated = crate::ensure_project_document_data_d_hooks(&unhooked_proj)
+            .expect("unhooked project layouts must be automatically stamped with data-d");
+        assert!(
+            crate::ensure_project_document_data_d_hooks(&hydrated).is_none(),
+            "already-stamped project must be idempotent (return None)"
+        );
+        let layers = crate::editor_layout_elements(&hydrated, &hydrated.pages[0], size_id);
+        fn count_tree(nodes: &[Element]) -> usize {
+            nodes.iter().map(|n| 1 + count_tree(&n.children)).sum()
+        }
+        // <section.single-img-sec> + <img.solo-banner> + <section.footer-sec> + <div.echo-wrap> + <div.echo-title> = 5 layers!
+        assert_eq!(
+            count_tree(&layers),
+            5,
+            "all 5 elements (including single-child <section><img></section>) must have data-d and appear in Layers: {layers:#?}"
+        );
+    }
+
+    #[test]
+    fn des401_structural_page_roots_exclude_main_hook_across_short_and_canonical_forms_while_preserving_semantic_ancestors_and_locks() {
+        for (label, make_html) in [
+            (
+                "short-form main.desegnos-page",
+                (|pid: Uuid| format!("<main class=\"desegnos-page\" data-desegnos-id=\"{pid}\"></main>"))
+                    as fn(Uuid) -> String,
+            ),
+            (
+                "body > main.desegnos-page",
+                (|pid: Uuid| {
+                    format!("<!doctype html><html><body><main class=\"desegnos-page\" data-desegnos-id=\"{pid}\"></main></body></html>")
+                }) as fn(Uuid) -> String,
+            ),
+            (
+                "canonical viewport > main.desegnos-page",
+                (|pid: Uuid| {
+                    format!("<!doctype html><html><body><div class=\"desegnos-viewport\"><main class=\"desegnos-page\" data-desegnos-id=\"{pid}\"></main></div></body></html>")
+                }) as fn(Uuid) -> String,
+            ),
+        ] {
+            let mut project = Project::new(
+                format!("DES-401 {label}"),
+                crate::Viewport { width: 1400, height: 900 },
+                crate::Appearance::Light,
+            )
+            .unwrap();
+            let page_id = project.home_page_id;
+            let size_id = project.pages[0].base_size_id();
+            project.pages[0].sizes[0].replace_file_code(Some(
+                crate::PageCode {
+                    html: make_html(page_id),
+                    css: ".desegnos-page { position: relative; width: 1400px; min-height: 900px; --desegnos-unit: 1px; }\n".into(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+
+            let code0 = project.pages[0].sizes[0].document_source().unwrap();
+            let idx0 = code0.layer_index().unwrap();
+            assert!(
+                idx0.roots().is_empty() && idx0.document_order().is_empty(),
+                "{label}: structural main.desegnos-page must never be indexed in LayerIndex"
+            );
+            let pindex0 = crate::index_page_code(code0, crate::OutputType::Webpage);
+            assert!(
+                pindex0.roots.is_empty() && pindex0.elements.is_empty(),
+                "{label}: structural main.desegnos-page must never be indexed in PageCodeIndex"
+            );
+
+            // First and subsequent root insertions across heading, box, text, ellipse, button, and parametric shape.
+            let mut heading = empty_element(
+                ElementKind::Text,
+                Rect { x: 40.0, y: 40.0, width: 160.0, height: 80.0 },
+            );
+            heading.text = "Heading".into();
+            heading.meta.html_tag = Some("h1".into());
+            let box_outer = empty_element(
+                ElementKind::Box,
+                Rect { x: 40.0, y: 140.0, width: 320.0, height: 240.0 },
+            );
+            let outer_id = box_outer.id;
+            let mut body_text = empty_element(
+                ElementKind::Text,
+                Rect { x: 40.0, y: 400.0, width: 160.0, height: 80.0 },
+            );
+            body_text.text = "Copy".into();
+            let ellipse = empty_element(
+                ElementKind::Ellipse,
+                Rect { x: 240.0, y: 40.0, width: 160.0, height: 80.0 },
+            );
+            let mut button = empty_element(
+                ElementKind::Button,
+                Rect { x: 440.0, y: 40.0, width: 160.0, height: 80.0 },
+            );
+            button.text = "Launch".into();
+
+            let mut expected_roots = Vec::new();
+            for (idx, elem) in [heading, box_outer, body_text, ellipse, button]
+                .into_iter()
+                .enumerate()
+            {
+                let eid = elem.id;
+                expected_roots.push(eid);
+                project = project
+                    .apply(
+                        project.revision,
+                        crate::Command::InsertElements {
+                            page_id,
+                            parent_id: None,
+                            index: idx,
+                            elements: vec![elem],
+                            picture_data_uri: None,
+                            size_id: Some(size_id),
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: root insert #{idx} failed: {e}"));
+                let after = project.pages[0].sizes[0].document_source().unwrap();
+                let after_idx = after.layer_index().unwrap();
+                assert_eq!(after_idx.get(eid).unwrap().parent, None);
+                assert!(
+                    html_node_is_direct_child_of_page_root(&after.html, eid),
+                    "{label}: root insert #{idx} must land directly inside main.desegnos-page:\n{}",
+                    after.html
+                );
+            }
+
+            // Parametric shape insertion also lands directly inside main.desegnos-page with parent == None.
+            let tri_id = Uuid::new_v4();
+            let cur_code = project.pages[0].sizes[0].document_source().unwrap().as_ref().clone();
+            let with_tri = crate::insert_document_parametric_shape(
+                &cur_code,
+                tri_id,
+                Rect { x: 640.0, y: 40.0, width: 120.0, height: 120.0 },
+                crate::ParametricShape {
+                    kind: crate::ParametricKind::Polygon,
+                    size: [120.0, 120.0],
+                    count: 3,
+                    inner_ratio: 0.5,
+                    rotation: 0.0,
+                    corner_radius: 0.0,
+                },
+                "#38bdf8",
+            )
+            .unwrap();
+            expected_roots.push(tri_id);
+            project = project
+                .apply(
+                    project.revision,
+                    crate::Command::SetLayoutCode {
+                        page_id,
+                        size_id,
+                        code: with_tri,
+                    },
+                )
+                .unwrap();
+            let after_tri = project.pages[0].sizes[0].document_source().unwrap();
+            assert_eq!(after_tri.layer_index().unwrap().roots(), expected_roots.as_slice());
+            assert!(html_node_is_direct_child_of_page_root(&after_tri.html, tri_id));
+
+            // Direct and nested child insertions preserve parent hierarchy and lock ancestry refusal.
+            let inner_box = empty_element(
+                ElementKind::Box,
+                Rect { x: 16.0, y: 16.0, width: 200.0, height: 120.0 },
+            );
+            let inner_id = inner_box.id;
+            project = project
+                .apply(
+                    project.revision,
+                    crate::Command::InsertElements {
+                        page_id,
+                        parent_id: Some(outer_id),
+                        index: 0,
+                        elements: vec![inner_box],
+                        picture_data_uri: None,
+                        size_id: Some(size_id),
+                    },
+                )
+                .expect("direct child insert into outer box must succeed");
+            let nested_leaf = empty_element(
+                ElementKind::Box,
+                Rect { x: 12.0, y: 12.0, width: 80.0, height: 40.0 },
+            );
+            let nested_leaf_id = nested_leaf.id;
+            project = project
+                .apply(
+                    project.revision,
+                    crate::Command::InsertElements {
+                        page_id,
+                        parent_id: Some(inner_id),
+                        index: 0,
+                        elements: vec![nested_leaf],
+                        picture_data_uri: None,
+                        size_id: Some(size_id),
+                    },
+                )
+                .expect("nested child insert into inner box must succeed");
+            let tree_idx = project.pages[0].sizes[0].document_source().unwrap().layer_index().unwrap();
+            assert_eq!(tree_idx.get(inner_id).unwrap().parent, Some(outer_id));
+            assert_eq!(tree_idx.get(nested_leaf_id).unwrap().parent, Some(inner_id));
+
+            // Lock outer_id: inserting into outer_id OR nested inner_id must refuse atomically without mutation.
+            project = project
+                .apply(
+                    project.revision,
+                    crate::Command::UpdateElements {
+                        page_id,
+                        patches: vec![crate::ElementPatch {
+                            id: outer_id,
+                            size_id: Some(size_id),
+                            locked: Some(true),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .unwrap();
+            let rev_locked = project.revision;
+            for blocked_parent in [outer_id, inner_id] {
+                let err = project
+                    .apply(
+                        project.revision,
+                        crate::Command::InsertElements {
+                            page_id,
+                            parent_id: Some(blocked_parent),
+                            index: 0,
+                            elements: vec![empty_element(
+                                ElementKind::Box,
+                                Rect { x: 8.0, y: 8.0, width: 40.0, height: 40.0 },
+                            )],
+                            picture_data_uri: None,
+                            size_id: Some(size_id),
+                        },
+                    )
+                    .expect_err("inserting into locked box or descendant of locked box must fail closed");
+                assert!(
+                    err.to_string().contains("Choose an unlocked box"),
+                    "unexpected error for locked parent {blocked_parent}: {err}"
+                );
+                assert_eq!(project.revision, rev_locked);
+            }
+        }
+
+        // Author-created semantic <main class="content-area" data-d="..."> without .desegnos-page MUST still index as a normal layer.
+        let semantic_main_id = Uuid::new_v4();
+        let child_id = Uuid::new_v4();
+        let semantic_html = format!(
+            "<!doctype html><html><body><div class=\"desegnos-viewport\"><main class=\"desegnos-page\"><main class=\"content-area\" data-d=\"{semantic_main_id}\" data-d-locked=\"true\"><div data-d=\"{child_id}\">Locked inner</div></main></main></div></body></html>"
+        );
+        let sem_idx = crate::layer_index::LayerIndex::parse(&semantic_html).unwrap();
+        assert_eq!(sem_idx.roots(), &[semantic_main_id]);
+        assert_eq!(sem_idx.get(child_id).unwrap().parent, Some(semantic_main_id));
+        assert!(sem_idx.locked_by_ancestry(child_id));
     }
 }

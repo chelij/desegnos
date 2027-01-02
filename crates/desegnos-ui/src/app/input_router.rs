@@ -1,13 +1,10 @@
 use super::*;
 
-/// Pre-gesture snapshot used to restore state cleanly when an active pointer
-/// gesture is cancelled (`Escape`, window deactivation, or project tab switch).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GestureBaseline {
     pub(super) camera: [f64; 3],
 }
 
-/// Active image-crop modal session (non-drag mode state).
 #[derive(Clone, Debug)]
 pub(super) struct ImageCropSession {
     pub(super) page: Uuid,
@@ -30,7 +27,6 @@ pub(super) struct SelectRotateOrigin {
     pub(super) next_rotation: f64,
     pub(super) flip_x: bool,
     pub(super) flip_y: bool,
-    pub(super) artwork_matrix: Option<String>,
     pub(super) document_quad: Option<super::scene_quad::SceneQuad>,
 }
 
@@ -114,7 +110,6 @@ pub(super) struct VectorDrawHandleDrag {
     pub(super) was_closing: bool,
 }
 
-/// Exclusive discriminated union of every pointer gesture in the editor.
 pub(super) enum GestureKind {
     Canvas(Drag),
     Artwork(super::artwork_transform::ArtworkDrag),
@@ -133,7 +128,6 @@ pub(super) enum GestureKind {
     VectorDrawHandle(VectorDrawHandleDrag),
 }
 
-/// Single exclusive active pointer capture session owned by `InputRouter`.
 pub(super) struct GestureSession {
     pub(super) button: MouseButton,
     pub(super) project_id: Option<Uuid>,
@@ -156,8 +150,6 @@ pub(super) enum CaptureReleaseAction {
     DiscardStale,
 }
 
-/// Pure button-matched and cross-tab decision for window-level `Capture` move events.
-/// Never bails out via synchronous X11 pointer queries while `pressed_button == Some(session_button)`.
 pub(super) fn capture_move_action(
     window_active: bool,
     pressed_button: Option<MouseButton>,
@@ -174,7 +166,6 @@ pub(super) fn capture_move_action(
     }
 }
 
-/// Pure button-matched and cross-tab decision for window-level `Capture` release events.
 pub(super) fn capture_release_action(
     release_button: MouseButton,
     session_button: MouseButton,
@@ -190,7 +181,6 @@ pub(super) fn capture_release_action(
     }
 }
 
-/// Guard for async CEF `pickCanvas` and hover-pick replies across project tab switches.
 pub(super) fn pick_reply_is_current(
     pick_project: Option<Uuid>,
     pick_epoch: u64,
@@ -210,13 +200,6 @@ pub(super) enum FocusScope {
     Canvas,
 }
 
-/// Ordered keyboard focus precedence chain:
-/// 1. ActiveGesture rollback (Stage 1a)
-/// 2. Focused FormFields TextInput (or Code editor / inline text)
-/// 3. Focused EmbeddedCef (PreviewCef)
-/// 4. Top OverlayStack surface (LIFO) or Modal
-/// 5. Active Tool mode
-/// 6. Canvas commands
 pub(super) fn resolve_focus_scope(
     has_active_gesture: bool,
     has_focused_text_input: bool,
@@ -250,6 +233,7 @@ pub(super) enum OverlaySurface {
     ElementRequest(super::requests::ElementDraftKey),
     Palette,
     ModifierMenu(String),
+    CodeCleanupMenu,
 }
 
 impl OverlaySurface {
@@ -264,12 +248,12 @@ impl OverlaySurface {
             (Self::ElementRequest(_), Self::ElementRequest(_)) => true,
             (Self::Palette, Self::Palette) => true,
             (Self::ModifierMenu(a), Self::ModifierMenu(b)) => a == b,
+            (Self::CodeCleanupMenu, Self::CodeCleanupMenu) => true,
             _ => false,
         }
     }
 }
 
-/// LIFO stack of transient popover/menu/picker surfaces owned by `InputRouter`.
 #[derive(Default, Clone, Debug)]
 pub(super) struct OverlayStack {
     surfaces: Vec<OverlaySurface>,
@@ -384,6 +368,20 @@ impl OverlayStack {
 
     pub(super) fn close_tool_menu(&mut self) -> bool {
         self.remove_matching(|s| matches!(s, OverlaySurface::ToolMenu { .. }))
+    }
+
+    pub(super) fn has_code_cleanup_menu(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|s| matches!(s, OverlaySurface::CodeCleanupMenu))
+    }
+
+    pub(super) fn open_code_cleanup_menu(&mut self) {
+        self.push(OverlaySurface::CodeCleanupMenu);
+    }
+
+    pub(super) fn close_code_cleanup_menu(&mut self) -> bool {
+        self.remove_matching(|s| matches!(s, OverlaySurface::CodeCleanupMenu))
     }
 
     pub(super) fn paste_choice(&self) -> Option<super::paste::PasteChoice> {
@@ -690,8 +688,6 @@ impl AppView {
             .start_gesture(button, project_id, baseline, kind);
     }
 
-    /// LIFO Escape dismissal of the topmost transient overlay surface on `OverlayStack`.
-    /// Closes only the top surface without closing surrounding panels or clearing selection.
     pub(super) fn pop_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(surface) = self.input_router.overlays.pop() else {
             return false;
@@ -701,6 +697,7 @@ impl AppView {
                 if self.cache.remove("property-hover-preview").is_some() {
                     self.refresh();
                 }
+                window.focus(&self.focus);
             }
             OverlaySurface::LayerMenu { .. } => {
                 if let Some(handle) = self.layer_menu_return.take() {
@@ -740,15 +737,14 @@ impl AppView {
                 self.cache.remove("property:modifier-menu-index");
                 window.focus(&self.focus);
             }
+            OverlaySurface::CodeCleanupMenu => {
+                window.focus(&self.focus);
+            }
         }
         cx.notify();
         true
     }
 
-    /// Single window-level `DispatchPhase::Capture` hook for all pointer gestures.
-    /// Matches releases strictly against `session.button`, guards cross-tab
-    /// `(project_id, tab_epoch)`, and never bails out via synchronous X11 pointer
-    /// queries while `e.pressed_button == Some(session.button)`.
     pub(super) fn input_router_capture(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let editor = cx.entity().downgrade();
         let floating_cursor = self
@@ -770,6 +766,17 @@ impl AppView {
                     let Some(editor) = on_up.upgrade() else {
                         return;
                     };
+                    if e.button == MouseButton::Left
+                        && cx.has_active_drag()
+                        && editor.read(cx).active_layer_drag.is_some()
+                    {
+                        let handled =
+                            editor.update(cx, |s, cx| s.complete_layer_drag_drop(window, cx));
+                        if handled {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     let handle = {
                         let view = editor.read(cx);
                         view.input_router.has_active_gesture()
@@ -805,9 +812,6 @@ impl AppView {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    // Window exit is not evidence of mouse release: keep active
-                    // GestureSession alive so held drags resume on re-entry and
-                    // Escape/blur/tab switch can still roll back cleanly.
                     if cx.has_active_drag() && !cx.has_active_drag_of::<ExternalPaths>() {
                         cx.stop_active_drag(window);
                     }
@@ -844,9 +848,6 @@ impl AppView {
                 cx.stop_propagation();
             }
             CaptureMoveAction::LostRelease => {
-                // Button was released off-window without delivering MouseUp.
-                // Settle/finish cleanly without using the stale hover coordinate
-                // to corrupt slider/scrub values.
                 match self.input_router.active_gesture().map(|s| &s.kind) {
                     Some(GestureKind::PropertySlider(_) | GestureKind::PropertyScrub(_)) => {
                         self.finish_property_pointer(false, window, cx);
@@ -916,7 +917,6 @@ impl AppView {
                     .is_current_tab(s.project_id, s.tab_epoch, self.active_project_id()),
             )
         }) else {
-            // No active gesture yet; still forward to CEF if a DOM pick is pending.
             self.cef_mouse_up(e, window, cx);
             return;
         };
@@ -1011,19 +1011,16 @@ mod tests {
         stack.push(OverlaySurface::LayersToolbar("search"));
         stack.open_font_picker("property:text-font:fonts".into());
 
-        // Topmost surface is the nested font picker; popping closes ONLY the picker.
         assert!(stack.has_font_picker("property:text-font:fonts"));
         assert!(matches!(stack.pop(), Some(OverlaySurface::FontPicker(_))));
         assert!(!stack.has_font_picker("property:text-font:fonts"));
         assert_eq!(stack.layers_toolbar(), Some("search"));
         assert_eq!(stack.open_element_request(), Some(req_id));
 
-        // Next LIFO pop closes LayersToolbar while keeping ElementRequest.
         assert!(matches!(stack.pop(), Some(OverlaySurface::LayersToolbar("search"))));
         assert_eq!(stack.layers_toolbar(), None);
         assert_eq!(stack.open_element_request(), Some(req_id));
 
-        // Tab switch clears all remaining ephemeral overlays.
         stack.clear();
         assert!(stack.is_empty());
         assert_eq!(stack.open_element_request(), None);
@@ -1042,7 +1039,6 @@ mod tests {
         assert!(router.is_minimap_pan());
         assert_eq!(router.active_gesture().unwrap().button, MouseButton::Left);
 
-        // Starting a Pen node drag replaces the prior gesture exclusively.
         let prev_nodes = vec![PathNode::corner(0.0, 0.0), PathNode::corner(100.0, 0.0)];
         router.start_gesture(
             MouseButton::Left,
@@ -1063,7 +1059,6 @@ mod tests {
         assert!(!router.is_minimap_pan());
         assert!(router.vector_node_drag().is_some());
 
-        // Switching to Tab B bumps tab_epoch so a late release from Tab A is DiscardStale.
         router.bump_tab_epoch();
         let session = router.active_gesture().unwrap();
         let is_current = router.is_current_tab(session.project_id, session.tab_epoch, proj_b);
@@ -1072,7 +1067,6 @@ mod tests {
             CaptureReleaseAction::DiscardStale
         );
 
-        // Taking the session exposes the exact pre-drag baseline for zero-Undo rollback.
         let taken = router.take_gesture().unwrap();
         assert!(!router.has_active_gesture());
         match taken.kind {
@@ -1095,7 +1089,6 @@ mod tests {
             capture_move_action(true, Some(MouseButton::Middle), MouseButton::Middle, true),
             CaptureMoveAction::Continue
         );
-        // Releasing off-window reports None on re-entry -> LostRelease uniformly.
         assert_eq!(
             capture_move_action(true, None, MouseButton::Left, true),
             CaptureMoveAction::LostRelease
@@ -1104,12 +1097,10 @@ mod tests {
             capture_move_action(true, None, MouseButton::Middle, true),
             CaptureMoveAction::LostRelease
         );
-        // Mismatched button pressed -> LostRelease for the initiating button.
         assert_eq!(
             capture_move_action(true, Some(MouseButton::Right), MouseButton::Left, true),
             CaptureMoveAction::LostRelease
         );
-        // Window deactivation or tab switch always cancels (rolls back).
         assert_eq!(
             capture_move_action(false, Some(MouseButton::Left), MouseButton::Left, true),
             CaptureMoveAction::Cancel
@@ -1154,7 +1145,6 @@ mod tests {
         assert!(router.is_current_tab(proj_a, epoch_0, proj_a));
         assert!(!router.is_current_tab(proj_a, epoch_0, proj_b));
 
-        // Switching to Tab B and back to Tab A bumps tab_epoch so stale replies for A are still rejected.
         let epoch_1 = router.bump_tab_epoch();
         assert_ne!(epoch_0, epoch_1);
         assert!(!router.is_current_tab(proj_a, epoch_0, proj_a));
@@ -1170,7 +1160,6 @@ mod tests {
         };
         router.start_gesture(MouseButton::Left, proj, baseline, GestureKind::MinimapPan);
 
-        // Held motion at the window edge or after re-entering still held continues.
         let session = router.active_gesture().unwrap();
         let current = router.is_current_tab(session.project_id, session.tab_epoch, proj);
         assert_eq!(
@@ -1178,14 +1167,11 @@ mod tests {
             CaptureMoveAction::Continue
         );
 
-        // Window deactivation (blur) cancels/rolls back.
         assert_eq!(
             capture_move_action(false, Some(MouseButton::Left), session.button, current),
             CaptureMoveAction::Cancel
         );
 
-        // Real off-window release followed by hover re-entry reports LostRelease once,
-        // and taking the gesture prevents late motion/release from restarting it.
         assert_eq!(
             capture_move_action(true, None, session.button, current),
             CaptureMoveAction::LostRelease

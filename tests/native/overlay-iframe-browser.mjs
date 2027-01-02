@@ -1,5 +1,3 @@
-// Actual native Website export -> physical Chromium keys. No provider,
-// external site, live editor, or mocking the generated overlay runtime.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
@@ -87,32 +85,27 @@ try{
   await clickFrame('child','inside-first');await expect('Escape',['trigger']);assert.equal(await isOpen('modal'),false);
   assert.equal(await evaluate("document.getElementById('isolated').getAttribute('tabindex')"),'3');
   assert.equal(await evaluate("document.getElementById('isolated').inert"),false);
-  // Closed modal must not attach a key handler to an unrelated local frame.
   await evaluate("document.getElementById('outside-frame').contentDocument.addEventListener('keydown',e=>{if(e.key==='Escape')document.body.dataset.outsideEsc='yes'})");
   await clickFrame('outside-frame','inside-first');await key('Escape');assert.equal(await evaluate("document.body.dataset.outsideEsc"),'yes');
   await click('trigger');await click('inner-trigger');assert.deepEqual(await focus(),['nested-first']);
   await expect('Tab',['nested-child','inside-first']);await expect('Tab',['nested-child','inside-last']);await expect('Tab',['nested-last']);await expect('Tab',['nested-first']);
   await expect('Tab',['nested-last'],8);await expect('Tab',['nested-child','inside-last'],8);await expect('Escape',['inner-trigger']);
   assert.equal(await isOpen('modal'),true);assert.equal(await isOpen('nested'),false);
-  // A real dynamic same-origin context, with another browsing context inside.
   await evaluate(`(()=>{const f=document.createElement('iframe');f.id='dynamic';f.srcdoc='<html><body><button id="dynamic-first">Dynamic first</button><iframe id="deep" srcdoc="<input id=deep-input>"></iframe><button id="dynamic-last">Dynamic last</button></body></html>';f.style.height='90px';document.getElementById('modal').insertBefore(f,document.getElementById('last'));})()`);
   await until("!!document.getElementById('dynamic').contentDocument?.getElementById('deep')?.contentDocument?.getElementById('deep-input')");
   await clickFrame('dynamic','dynamic-first');await expect('Tab',['dynamic','deep','deep-input']);await expect('Tab',['dynamic','dynamic-last']);await expect('Tab',['last']);await expect('Tab',['dynamic','dynamic-last'],8);await expect('Tab',['dynamic','deep','deep-input'],8);
-  // Replace a focused child Document, not just an element inside it.
   await evaluate("document.getElementById('dynamic').srcdoc='<html><body><button id=new-first>New child</button><input id=new-last></body></html>'");
   await until("!!document.getElementById('dynamic').contentDocument?.getElementById('new-first')");
   await clickFrame('dynamic','new-first');await expect('Tab',['dynamic','new-last']);await expect('Tab',['last']);await expect('Tab',['dynamic','new-last'],8);
   await evaluate("document.getElementById('dynamic').remove()");await delay(100);assert.deepEqual(await focus(),['first']);await expect('Escape',['trigger']);
   await click('trigger');await clickFrame('child','inside-last');await expect('Escape',['trigger']);assert.equal(await isOpen('modal'),false);
  });
- // Missing close target never disables the built-in backdrop/Escape routes.
  await setCode(html.replace(close,''));const missing=await exportSite('missing-close');
  await browser(missing.entry,async({until,click,clickFrame,expect,isOpen,mouse})=>{
   await until("document.getElementById('modal')?.hasAttribute('popover')");await click('trigger');assert.equal(await isOpen('modal'),true);
   await clickFrame('child','inside-first');await expect('Escape',['trigger']);
   await click('trigger');await mouse(5,500);assert.equal(await isOpen('modal'),false);
  });
- // A deleted frame cannot retarget another layout's matching identifier.
  await setCode(html.replace(modal,''));const broken=await exportSite('deleted-target');
  assert.ok(!broken.files.some(f=>f.endsWith('.desegnos-overlays.js')));
  await browser(broken.entry,async({evaluate,click})=>{

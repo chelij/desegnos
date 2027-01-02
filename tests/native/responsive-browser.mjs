@@ -1,4 +1,3 @@
-// Headless Chromium tests the actual exported CSS on a synthetic loopback site.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -23,7 +22,6 @@ async function localExport(entry, {allowScripts = false} = {}) {
       const content = path === '/__responsive_probe__' ? harness : await readFile(file);
       res.writeHead(200, {
         'Content-Type': extension[extname(file)] ?? (path === '/__responsive_probe__' ? 'text/html' : 'application/octet-stream'),
-        // JavaScript in the exported page cannot participate in width changes.
         'Content-Security-Policy': `default-src 'self'; script-src ${allowScripts ? "'self'" : "'none'"}; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'self'`,
         'Cache-Control': 'no-store',
       }).end(content);
@@ -88,7 +86,7 @@ async function startBrowser(folder) {
   return {call,async stop() {
     if (child.exitCode === null && child.signalCode === null) {
       try { await Promise.race([call('Browser.close'),sleep(700)]); }
-      catch {} // Some Chromium builds close the pipe before sending the reply.
+      catch {}
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     }
     await Promise.race([closed,sleep(1500)]);
@@ -110,7 +108,6 @@ async function waitFor(read, message) {
   assert.fail(message);
 }
 
-// Runs through the DevTools inspector, not through a script in the website.
 function inspect(nested) {
   const containing = nested ? document.querySelector('iframe') : null;
   const doc = nested ? containing?.contentDocument : document;
@@ -171,8 +168,6 @@ export async function verifyResponsiveBreakpoints(folder, entry, layouts) {
       if (nested) {
         await evaluate(`document.querySelector('iframe').style.width='${requested}px'`);
       } else await resize(requested);
-      // Width and style may be one layout update behind, and a newly visible
-      // lazy iframe may load asynchronously. Do not wait away real overlap.
       const actual = await waitFor(async ()=>{
         const row = await evaluate(`(${inspect})(${nested})`);
         const aperture = nested ? row?.outerWidth : row?.width;
@@ -195,7 +190,6 @@ export async function verifyResponsiveBreakpoints(folder, entry, layouts) {
     for (const {width} of sorted) {
       for (const offset of [-1,0,1]) await sample(width+offset,false);
     }
-    // Also resize back across both edges in the same page without reloading.
     for (const {width} of [...sorted].reverse()) await sample(width-1,false);
     await resize(sorted.at(-1).width+100);
     await call('Page.navigate',{url:`${local.url}/__responsive_probe__`});
@@ -236,7 +230,6 @@ export async function readExportedLayerBox(folder, entry, width, id) {
   });
 }
 
-// The canonical route owns URL state, not an individual layout's private file.
 export async function verifyResponsiveNavigation(folder, entry, destination) {
   return withExport(folder, entry, {allowScripts: true}, async ({call, evaluate, local}) => {
     const resize = width => call('Emulation.setDeviceMetricsOverride',{width,height:360,deviceScaleFactor:1,mobile:false});
@@ -258,7 +251,6 @@ export async function verifyResponsiveNavigation(folder, entry, destination) {
     const records = [];
     for (const [width,label] of [[1440,'Desktop'],[390,'Mobile']]) {
       await resize(width);
-      // Use a fresh document even on the second sample at the same canonical URL.
       await call('Page.navigate',{url:'about:blank'});
       await call('Page.navigate',{url:local.url+path+query+'#faq'});
       const row = await read('#faq', label);
@@ -288,8 +280,6 @@ export async function verifyResponsiveNavigation(folder, entry, destination) {
   });
 }
 
-// Read the exported copy, not the live editor DOM. Both authored instances
-// must retain their unique hook, rendered geometry, and original behavior.
 export async function verifyAuthoredEditExport(folder, entry, buttons, moved) {
   return withExport(folder, entry, {allowScripts: true}, async ({call, evaluate, local}) => {
     const check=async(width,label,body)=>{

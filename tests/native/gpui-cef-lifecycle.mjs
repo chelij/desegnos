@@ -1,4 +1,3 @@
-// Run through the real launcher: node tests/native/gpui-editor.mjs --entry --cef-lifecycle [--dark] [--hardware]
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {existsSync, readFileSync, readlinkSync, readdirSync} from 'node:fs';
@@ -11,15 +10,6 @@ const exec = promisify(execFile);
 const sigterm = 15, namespaceSigtermExit = 256-sigterm;
 const first = [224,61,49], edited = [34,148,232], second = [37,209,129], marker = [254,227,43];
 
-// Chromium 156's sandbox syscall broker intentionally exits with code 1
-// when its client's IPC socket closes (EOF/ECONNRESET), not only on error.
-// https://raw.githubusercontent.com/chromium/chromium/156.0.8078.129/sandbox/linux/syscall_broker/broker_process.cc#L81-L89
-// https://raw.githubusercontent.com/chromium/chromium/156.0.8078.129/sandbox/linux/syscall_broker/broker_host.cc#L564-L595
-// Accept only a tracked orphaned broker from the *exact* GPU process that
-// its own outgoing browser intentionally terminated and its zygote reaped
-// during the same closing step (its clean browser reap may be drained later).
-// Do not excuse unrelated broker errors or alter
-// the worker's sandbox, actual process handling, or other exit checks.
 export function expectedGpuBrokerDisconnect(zombie, observed, waits, signals, closing) {
   if (zombie.role!=='broker'||zombie.exitStatus!==(1<<8)||zombie.state!=='Z'||
       zombie.disabledSandbox||zombie.seccomp!==2||zombie.noNewPrivileges!==1||
@@ -41,15 +31,9 @@ export function expectedGpuBrokerDisconnect(zombie, observed, waits, signals, cl
   const stopped=signals.find(row=>sameStage(row)&&row.sender===browser.pid&&
     row.child===gpu.pid&&row.signal===sigterm&&row.offset<=zombie.observedOffset);
   if (!stopped||signals.some(row=>row.child===broker.pid)) return false;
-  // The GPU can handle its requested shutdown and exit 0 instead of dying
-  // from SIGTERM (observed in the real launcher). Both require the exact
-  // successful audited signal from its own browser, never just a clean exit.
   const gpuReap=waits.find(row=>sameStage(row)&&row.process==='subprocess'&&
     row.parent===zygote.pid&&row.child===gpu.pid&&[sigterm,0].includes(row.signal)&&row.code===0&&row.offset>=stopped.offset);
   if (!gpuReap) return false;
-  // A browser wait can be delivered just after the next closing marker.
-  // Require the exact owned clean reap in audited order, not an arbitrary
-  // worker with a clean exit in a completely different workflow phase.
   return waits.some(row=>closing.has(row.stage)&&Number.isSafeInteger(row.offset)&&row.process==='worker'&&
     row.parent===browser.originalParent&&row.child===browser.pid&&row.code===0&&row.signal===0&&row.offset>=gpuReap.offset);
 }
@@ -58,7 +42,7 @@ function processRow(pid) {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const end = stat.lastIndexOf(')');
-    const fields = stat.slice(end+2).split(' '); // Starts at field 3, state.
+    const fields = stat.slice(end+2).split(' ');
     const comm = stat.slice(stat.indexOf('(')+1,end);
     const argv = readFileSync(`/proc/${pid}/cmdline`,'utf8');
     const status = readFileSync(`/proc/${pid}/status`, 'utf8');
@@ -106,7 +90,6 @@ function processTree(pid) {
   return rows;
 }
 
-// Optional diagnosis for the owned editor only: mapping sizes, not mapped data.
 function mappingTotals(pid) {
   const rows = new Map();
   let total;
@@ -167,7 +150,6 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
       const previous = seen.get(row.identity);
       seen.set(row.identity, {...row,role,utility:row.utility ?? previous?.utility,
         disabledSandbox:row.disabledSandbox||!!previous?.disabledSandbox,
-        // Keep the observed ownership and namespace even after a child is reparented.
         originalParent:previous?.originalParent ?? row.ppid, firstStage:previous?.firstStage ?? stages.at(-1)?.name});
       if (row.state === 'Z' && row.exitStatus && !abnormal.has(row.identity))
         abnormal.set(row.identity,{...row,role,stage:stages.at(-1)?.name,observedOffset:stderr().length});
@@ -227,12 +209,6 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
       return allSignals.some(event=>event.signal===sigterm && event.child===pid &&
         closing.has(event.stage) && event.stage===stage && owner(pid)===event.sender);
     };
-    // Chromium POSIX Process::Terminate deliberately sends SIGTERM during browser
-    // teardown. Its PID-namespace init translates signal N to exit code 256-N.
-    // Never forgive a raw signal or synthetic exit code unless this exact child
-    // received SIGTERM from its own outgoing CEF browser in the closing step.
-    // https://raw.githubusercontent.com/chromium/chromium/156.0.8078.129/base/process/process_posix.cc
-    // https://raw.githubusercontent.com/chromium/chromium/156.0.8078.129/sandbox/linux/services/namespace_sandbox.h
     const intentionalWait = wait => {
       if (wait.process!=='subprocess' || !((wait.signal===sigterm && !wait.code) ||
           (wait.code===namespaceSigtermExit && !wait.signal))) return false;
@@ -280,7 +256,6 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
     };
   };
   const sampleMemory = async name => {
-    // Sum launcher/editor/backend and their descendants. Shared pages may be counted twice.
     const samples = [];
     for (let i=0;i<5;i++) { samples.push(rss()); if (i<4) await delay(100); }
     samples.sort((a,b)=>a.total-b.total);
@@ -336,7 +311,7 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
   };
   const selectPage = async (name,word,color) => {
     const row = await ui(name,word,[x+width-262,y+Math.floor(height*.65),x+width-5,y+height-28]);
-    await click(row,2); // The Layers row focuses that artboard and fits its bounds.
+    await click(row,2);
     const paint = await waitColor(color);
     await waitFor(()=>workerRows().filter(row=>row.ppid===editorPid && row.role==='browser').length===1,
       'Only the current page may keep a CEF browser alive');
@@ -376,7 +351,7 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     assert.equal(permissions.mode & 0o777,0o700,'The short fallback must keep worker files private');
     await sampleMemory('openProject');
     mark('Pan and zoom');
-    await key('h'); // Pan tool through its documented shortcut, not a stale toolbar row.
+    await key('h');
     const anchor = await waitColor(marker);
     await input({action:'wheel',point:anchor,direction:'up',count:13,modifiers:['Control']});
     const zoomed = await waitFor(async()=>{
@@ -389,8 +364,6 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
       return paint?.x>zoomed.x+55 && paint?.y>zoomed.y+32;
     },'The hand-tool pan did not move the live CEF marker');
     await key('v');
-    // Edit the authored CSS in the actual Code pane. A different color must
-    // appear in CEF, proving the command really applied instead of typing into canvas.
     mark('Editing CSS');
     const code = await ui('status-code',/^Code$/,[x+70,y+height-27,x+width-95,y+height]);
     await click(code);
@@ -408,7 +381,7 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     await waitFor(async()=> (await input({action:'inspect'})).window.title==='Desegnos','Return Home did not complete');
     await clean('Return Home');
     await sampleMemory('returnedHome');
-    await delay(5000); // Give idle graphics/resource cleanup time to finish.
+    await delay(5000);
     await sampleMemory('settledHome');
     const retired = new Set(seen.keys());
     mark('Reopen fixture');
@@ -418,7 +391,6 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     assert.ok(workerRows().some(row=>row.role==='browser' && !retired.has(row.identity)),
       'Reopening must start a new CEF process');
     mark('Close last project');
-    // Close the actual tab (not the Home command, which intentionally keeps it open).
     await click(await ui('last-project-menu',/^Menu$/,[x,y,x+width,y+50]));
     await delay(260);
     await click(await ui('last-project-close',/^Close$/,[x,y+45,x+width,y+460]));

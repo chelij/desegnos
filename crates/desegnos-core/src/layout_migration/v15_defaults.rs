@@ -1,10 +1,6 @@
-//! Neutral fields emitted by the original schema-v15 writer; never reinterpret as layout data.
 use crate::{Error, Result};
 use serde_json::{Map, Value};
 
-/// A typed Page decode fast path still rejects a removed Page field.
-/// Element flattens ElementKind and ignores an obsolete "overrides" key,
-/// so typed decoding is only safe after ruling out a present (possibly escaped) key.
 pub fn boundary_needs_reserved_field_scan(bytes: &[u8]) -> bool {
     const KEY: &[u8] = b"\"overrides\"";
     if bytes.windows(2).any(|pair| pair == b"\\u") {
@@ -46,7 +42,6 @@ fn normalize_element(element: &mut Value) -> Result<()> {
             }
         }
     }
-    // Leave object shape/types and unrelated values to strict typed decoding.
     Ok(())
 }
 

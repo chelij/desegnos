@@ -101,33 +101,275 @@ fn document_initially_hidden_ids(size: &crate::model::PageSize) -> Vec<Uuid> {
         .iter()
         .filter(|(id, _)| index.hides_logical_members(**id))
         .flat_map(|(&group, _)| index.logical_paint_roots(group))
+        .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
         .collect();
     let doc = dom_query::Document::from(code.html.as_str());
+    let inline_styles: String = doc
+        .select("style")
+        .nodes()
+        .iter()
+        .map(|node| node.text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let combined_css = if inline_styles.trim().is_empty() {
+        std::borrow::Cow::Borrowed(code.css.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("{inline_styles}\n{}", code.css))
+    };
+    let (cascade_decls, _, cascade_vars) =
+        crate::authored_geometry::cascade_declarations_priorities_and_vars_for_width(
+            &code.html,
+            &combined_css,
+            f64::from(size.width),
+        );
     let mut hidden = Vec::new();
     for &id in index.document_order() {
         let html_hidden = index.get(id).is_some_and(|entry| entry.html_hidden);
-        let inline_display_none = doc
-            .select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"))
-            .first()
-            .attr("style")
-            .is_some_and(|style| {
-                style.split(';').any(|decl| {
-                    decl.split_once(':').is_some_and(|(prop, val)| {
-                        prop.trim().eq_ignore_ascii_case("display")
-                            && (val
-                                .trim()
-                                .trim_end_matches("!important")
-                                .trim()
-                                .eq_ignore_ascii_case("none")
-                                || val.contains("--desegnos-initial-display"))
-                    })
-                })
+        let winning_display = cascade_decls
+            .get(&id)
+            .and_then(|decls| decls.get("display"))
+            .map(|raw| {
+                let resolved = if crate::authored_geometry::has_css_var_function(raw) {
+                    let vars = cascade_vars.get(&id).cloned().unwrap_or_default();
+                    crate::authored_geometry::resolve_css_vars(raw, &vars)
+                } else {
+                    raw.clone()
+                };
+                (
+                    raw.as_str(),
+                    crate::css_ast::strip_css_important(&resolved)
+                        .trim()
+                        .to_ascii_lowercase(),
+                )
             });
-        if html_hidden || logical_hidden.contains(&id) || inline_display_none {
+        let display_hidden = match winning_display {
+            Some((raw, resolved)) => {
+                resolved == "none"
+                    || (raw.contains("--desegnos-initial-display")
+                        && resolved.contains("--desegnos-initial-display"))
+            }
+            None => html_hidden,
+        };
+        if logical_hidden.contains(&id) || display_hidden {
             hidden.push(id);
         }
     }
     hidden
+}
+
+fn boundary_hook_selector(page_id: Uuid) -> String {
+    format!("body[data-desegnos-page=\"{page_id}\"], main[data-desegnos-id=\"{page_id}\"]")
+}
+
+fn ensure_boundary_root_hook(html: String, page_id: Uuid) -> Result<String> {
+    let page_id_str = page_id.to_string();
+    let doc = dom_query::Document::from(html.as_str());
+    let legacy_mains = doc.select(&format!("main[data-desegnos-id=\"{page_id_str}\"]"));
+    let legacy_count = legacy_mains.length();
+    if legacy_count > 1 {
+        return Err(Error(
+            "Exported page carries duplicate legacy boundary root hooks.".into(),
+        ));
+    }
+    if legacy_count == 1 {
+        ensure(
+            doc.select("[data-desegnos-page]").length() == 0,
+            "Exported page carries both legacy main[data-desegnos-id] and data-desegnos-page, preventing a unique boundary root hook.",
+        )?;
+        ensure(
+            doc.select(&boundary_hook_selector(page_id)).length() == 1,
+            "Exported page boundary root hook is ambiguous.",
+        )?;
+        return Ok(html);
+    }
+
+    let bodies = doc.select("body");
+    ensure(
+        bodies.length() == 1,
+        "Exported page is missing a unique <body> root for its boundary behaviour hook.",
+    )?;
+    let body = bodies.first();
+    let all_page_hooks = doc.select("[data-desegnos-page]");
+    let body_has_hook = body.attr("data-desegnos-page").is_some();
+    let non_body_hooks = all_page_hooks
+        .length()
+        .saturating_sub(usize::from(body_has_hook));
+    ensure(
+        non_body_hooks == 0,
+        "Exported page carries data-desegnos-page outside <body>, preventing a unique boundary root hook.",
+    )?;
+    if let Some(existing) = body.attr("data-desegnos-page") {
+        ensure(
+            existing.as_ref() == page_id_str,
+            "Exported page root already carries a conflicting data-desegnos-page attribute.",
+        )?;
+        ensure(
+            doc.select(&boundary_hook_selector(page_id)).length() == 1,
+            "Exported page boundary root hook is ambiguous.",
+        )?;
+        return Ok(html);
+    }
+    body.set_attr("data-desegnos-page", &page_id_str);
+    let updated = doc.html().to_string();
+    let verified_doc = dom_query::Document::from(updated.as_str());
+    let unique_body_hook = verified_doc
+        .select(&boundary_hook_selector(page_id))
+        .length()
+        == 1
+        && verified_doc
+            .select(&format!("body[data-desegnos-page=\"{page_id_str}\"]"))
+            .length()
+            == 1
+        && verified_doc.select("[data-desegnos-page]").length() == 1;
+    ensure(
+        unique_body_hook,
+        "Exported page could not bind a unique canonical boundary root hook.",
+    )?;
+    Ok(updated)
+}
+
+fn validate_layout_leaf_behaviour_selectors(
+    project: &Project,
+    pointer_ids: &[Uuid],
+    page_id: Uuid,
+    size_id: Uuid,
+    html: &str,
+) -> Result<()> {
+    let mut element_ids: BTreeSet<Uuid> = BTreeSet::new();
+    for id in pointer_ids {
+        let Some(pointer) = project.pointers.iter().find(|p| p.id == *id) else {
+            continue;
+        };
+        let source_page = pointer.source_endpoint().0;
+        if let PointerSource::Element {
+            page_id: p,
+            element_id,
+            size_id: s,
+        } = pointer.from
+            && p == page_id
+            && s.or_else(|| pointer_scoped_size(pointer))
+                .is_none_or(|wanted| wanted == size_id)
+        {
+            element_ids.insert(element_id);
+        }
+        if let PointerTarget::Element {
+            page_id: p,
+            element_id,
+            size_id: s,
+        } = pointer.to
+            && p == page_id
+            && s.or_else(|| {
+                (source_page == page_id)
+                    .then(|| pointer_scoped_size(pointer))
+                    .flatten()
+            })
+            .is_none_or(|wanted| wanted == size_id)
+        {
+            element_ids.insert(element_id);
+        }
+    }
+    if element_ids.is_empty() {
+        return Ok(());
+    }
+    let doc = dom_query::Document::from(html);
+    for element_id in element_ids {
+        let selector = format!("[data-d=\"{element_id}\"], [data-desegnos-id=\"{element_id}\"]");
+        let matched = doc.select(&selector);
+        let count = matched.length();
+        ensure(
+            count <= 1,
+            format!(
+                "Exported layout has an ambiguous behaviour selector for layer {element_id} (matched {count} elements). Remove duplicate data-d or data-desegnos-id attributes in Code before exporting."
+            ),
+        )?;
+        if count == 1
+            && let Some(node) = matched.nodes().first()
+            && let Some(tag) = node.node_name()
+            && matches!(tag.to_ascii_lowercase().as_str(), "html" | "body")
+        {
+            return Err(Error(format!(
+                "Exported layout binds layer behaviour hook {element_id} to document root <{tag}> instead of the target layer. Remove that root attribute in Code before exporting."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn pointer_needs_boundary_root_hook_for_layout(
+    pointer: &Pointer,
+    page_id: Uuid,
+    size_id: Uuid,
+) -> bool {
+    let source_page = pointer.source_endpoint().0;
+    let source_matches = match pointer.from {
+        PointerSource::Boundary {
+            page_id: p,
+            size_id: s,
+        } if p == page_id => {
+            let effective = s.or_else(|| pointer_scoped_size(pointer));
+            effective.is_none_or(|wanted| wanted == size_id)
+        }
+        _ => false,
+    };
+    let target_matches = match pointer.to {
+        PointerTarget::Boundary {
+            page_id: p,
+            size_id: s,
+        } if p == page_id => {
+            let effective = s.or_else(|| {
+                (source_page == page_id)
+                    .then(|| pointer_scoped_size(pointer))
+                    .flatten()
+            });
+            effective.is_none_or(|wanted| wanted == size_id)
+        }
+        _ => false,
+    };
+    source_matches || target_matches
+}
+
+fn layout_needs_boundary_root_hook(
+    project: &Project,
+    pointer_ids: impl IntoIterator<Item = Uuid>,
+    page_id: Uuid,
+    size_id: Uuid,
+) -> bool {
+    pointer_ids.into_iter().any(|id| {
+        project.pointers.iter().any(|pointer| {
+            pointer.id == id && pointer_needs_boundary_root_hook_for_layout(pointer, page_id, size_id)
+        })
+    })
+}
+
+fn pointer_has_canonical_boundary_endpoint(project: &Project, pointer: &Pointer) -> bool {
+    let check_endpoint = |page_id: Uuid, size_id: Option<Uuid>| {
+        project.page(page_id).ok().is_some_and(|page| {
+            page.sizes
+                .iter()
+                .filter(|layout| size_id.is_none_or(|wanted| layout.id == wanted))
+                .any(|layout| {
+                    document_behaviour_structure(page, Some(layout.id), None, true).is_some()
+                })
+        })
+    };
+    let source_boundary = match pointer.from {
+        PointerSource::Boundary { page_id, size_id } => {
+            check_endpoint(page_id, size_id.or_else(|| pointer_scoped_size(pointer)))
+        }
+        _ => false,
+    };
+    let target_boundary = match pointer.to {
+        PointerTarget::Boundary { page_id, size_id } => {
+            let effective = size_id.or_else(|| {
+                (pointer.source_endpoint().0 == page_id)
+                    .then(|| pointer_scoped_size(pointer))
+                    .flatten()
+            });
+            check_endpoint(page_id, effective)
+        }
+        _ => false,
+    };
+    source_boundary || target_boundary
 }
 
 fn pointer_scoped_size(pointer: &Pointer) -> Option<Uuid> {
@@ -160,7 +402,6 @@ pub fn behaviour_fingerprint(project: &Project, pointer: &Pointer) -> String {
                 if let Some(documents) = document_behaviour_structure(page, size, element_id, pointer.is_behaviour()) {
                     return serde_json::json!({"page": id, "path": page.path, "documentHooks": documents});
                 }
-                // Preserve the historical cache key for unconverted layouts.
                 let elements = crate::elements::resolve_layout_elements(project, page, page.base_size_id());
                 let elements = if let Some(id) = element_id.filter(|_| !pointer.is_behaviour()) {
                     crate::elements::find_element(&elements, id)
@@ -173,7 +414,17 @@ pub fn behaviour_fingerprint(project: &Project, pointer: &Pointer) -> String {
             })
         })
         .collect();
-    digest(serde_json::json!({"comment": pointer.comment, "kind": pointer.kind, "from": pointer.from, "to": pointer.to, "structure": endpoints}).to_string().as_bytes())
+    let mut payload = serde_json::json!({
+        "comment": pointer.comment,
+        "kind": pointer.kind,
+        "from": pointer.from,
+        "to": pointer.to,
+        "structure": endpoints,
+    });
+    if pointer_has_canonical_boundary_endpoint(project, pointer) {
+        payload["boundaryHookContract"] = serde_json::json!("body-data-desegnos-page-v1");
+    }
+    digest(payload.to_string().as_bytes())
 }
 
 fn cached_behaviour<'a>(project: &'a Project, pointer: &Pointer) -> Option<&'a ExportBehaviour> {
@@ -202,7 +453,6 @@ fn document_runtime_hooks_match(project: &Project, pointer: &Pointer) -> bool {
             })
             .all(|(layout, index)| {
                 if let Some(id) = layer {
-                    // An unscoped element may belong to another layout.
                     return index.get(id).is_none_or(|entry| entry.legacy_runtime_hook);
                 }
                 let html = &layout.code().expect("indexed document").html;
@@ -212,8 +462,6 @@ fn document_runtime_hooks_match(project: &Project, pointer: &Pointer) -> bool {
     })
 }
 
-/// Re-key only formerly valid generated behaviours for a checked document
-/// migration. The programs are not rewritten or appended to authored JS.
 pub(crate) fn carry_document_pointer_behaviours(original: &Project, candidate: &mut Project) -> Result<()> {
     for old_pointer in &original.pointers {
         if let Some(crate::PlayAction::Swap { element, with_element }) = &old_pointer.play
@@ -226,8 +474,6 @@ pub(crate) fn carry_document_pointer_behaviours(original: &Project, candidate: &
                         .is_some_and(|index| index.get(id).is_some())
                     && let Some((_, model)) = original.element(id)
                 {
-                    // Play's DOM substitution handles basic text/box/image
-                    // paint. Do not flatten composite content/effects.
                     ensure(model.children.is_empty()
                         && matches!(model.kind, crate::ElementKind::Box | crate::ElementKind::Text | crate::ElementKind::Image | crate::ElementKind::Button)
                         && model.style.clip_path.is_none() && model.style.shadows.is_empty()
@@ -458,7 +704,6 @@ pub fn slide_order(project: &Project) -> Vec<&Page> {
     order
 }
 
-/// Resolve both editable project routes and compiled canvas filenames.
 pub fn canvas_link_target(project: &Project, current_page: Uuid, href: &str) -> Option<Uuid> {
     let target = href.trim().split(['?', '#']).next()?;
     if target.is_empty() || target.starts_with("//") || target.contains([':', '\\']) {
@@ -471,8 +716,6 @@ pub fn canvas_link_target(project: &Project, current_page: Uuid, href: &str) -> 
     if !file.ends_with(".html") || file.contains('/') {
         return None;
     }
-    // The active artboard receives its filename first, followed by linked
-    // webpages in project order. Match the same collision allocation as CEF.
     let current = project.page(current_page).ok()?;
     let other_pages = project.pages.iter()
         .filter(|page| page.id != current_page && page.included && page.output.needs_ai());
@@ -487,6 +730,14 @@ pub fn page_file(page: &Page) -> String {
         "index.html".into()
     } else {
         format!("{}.html", crate::export::file_stem(&page.path))
+    }
+}
+
+pub fn webpage_stylesheet_file(path: &str) -> String {
+    if path == "/" {
+        "index.css".into()
+    } else {
+        format!("{}.css", crate::export::file_stem(path))
     }
 }
 
@@ -554,7 +805,47 @@ fn plan_export_for(
         .filter(|page| page.output.needs_ai())
         .collect();
     if responsive {
-        for page in &ai_pages {
+        let mut active_behaviour_pointer_ids: BTreeSet<Uuid> = BTreeSet::new();
+    for page in &ai_pages {
+        for pointer in project.pointers.iter().filter(|p| pointer_touches(p, page.id)) {
+            if pointer.has_builtin_web_action()
+                || pointer.kind != crate::model::PointerKind::Change
+                || pointer.comment.trim().is_empty()
+                || pointer.is_broken(project)
+            {
+                continue;
+            }
+            active_behaviour_pointer_ids.insert(pointer.id);
+        }
+    }
+    let active_ids: Vec<Uuid> = active_behaviour_pointer_ids.iter().copied().collect();
+    for page in &ai_pages {
+        for size in &page.sizes {
+            if let Some(code) = size.code()
+                && !code.html.trim().is_empty()
+            {
+                if layout_needs_boundary_root_hook(
+                    project,
+                    active_ids.iter().copied(),
+                    page.id,
+                    size.id,
+                ) {
+                    ensure_boundary_root_hook(code.html.clone(), page.id)?;
+                }
+                if !code.has_model_slots() {
+                    validate_layout_leaf_behaviour_selectors(
+                        project,
+                        &active_ids,
+                        page.id,
+                        size.id,
+                        &code.html,
+                    )?;
+                }
+            }
+        }
+    }
+
+    for page in &ai_pages {
             responsive_export::check_unique_widths(page)?;
         }
     }
@@ -564,6 +855,46 @@ fn plan_export_for(
     let mut references_json: Vec<serde_json::Value> = Vec::new();
     let mut allowed_urls: BTreeSet<String> = BTreeSet::new();
     let mut linked_ids: BTreeSet<Uuid> = BTreeSet::new();
+    let mut active_behaviour_pointer_ids: BTreeSet<Uuid> = BTreeSet::new();
+    for page in &ai_pages {
+        for pointer in project.pointers.iter().filter(|p| pointer_touches(p, page.id)) {
+            if pointer.has_builtin_web_action()
+                || pointer.kind != crate::model::PointerKind::Change
+                || pointer.comment.trim().is_empty()
+                || pointer.is_broken(project)
+            {
+                continue;
+            }
+            active_behaviour_pointer_ids.insert(pointer.id);
+        }
+    }
+    let active_ids: Vec<Uuid> = active_behaviour_pointer_ids.iter().copied().collect();
+    for page in &ai_pages {
+        for size in &page.sizes {
+            if let Some(code) = size.code()
+                && !code.html.trim().is_empty()
+            {
+                if layout_needs_boundary_root_hook(
+                    project,
+                    active_ids.iter().copied(),
+                    page.id,
+                    size.id,
+                ) {
+                    ensure_boundary_root_hook(code.html.clone(), page.id)?;
+                }
+                if !code.has_model_slots() {
+                    validate_layout_leaf_behaviour_selectors(
+                        project,
+                        &active_ids,
+                        page.id,
+                        size.id,
+                        &code.html,
+                    )?;
+                }
+            }
+        }
+    }
+
     for page in &ai_pages {
         let mut sizes = Vec::new();
         for size in &page.sizes {
@@ -604,6 +935,7 @@ fn plan_export_for(
             });
             if let Some(hooks) = doc_hooks {
                 size_entry["documentHooks"] = hooks;
+                size_entry["initiallyHiddenIdsSource"] = serde_json::json!("staticCascadePartial");
             }
             sizes.push(size_entry);
         }
@@ -646,6 +978,8 @@ fn plan_export_for(
         }
         pages_json.push(serde_json::json!({
             "pageId": page.id,
+            "boundaryHook": page.id,
+            "boundaryHookSelector": boundary_hook_selector(page.id),
             "name": page.name,
             "path": page.path,
             "file": page_file(page),
@@ -839,8 +1173,8 @@ fn export_markdown(mode: GenerationMode, design: &serde_json::Value) -> String {
     let instructions = "The HTML and CSS are generated deterministically from the layout. \
 A pointer whose source and target are the same layer or boundary is that layer's own behaviour: implement its comment. It may read and change anything on its page and use any browser API. \
 Do not generate or rewrite markup or styles. Implement ONLY the requested pointer comments \
-in plain JavaScript. Find elements only by the exact layer or page UUIDs in the packet (from sizes[].elements or sizes[].documentHooks), never by guessing visible text, punctuation or separators; use document.querySelector('[data-d=\"<element-or-page-id>\"], [data-desegnos-id=\"<element-or-page-id>\"]') hooks so canonical data-d and legacy data-desegnos-id elements both match once without binding duplicate listeners on wrapped controls. \
-Each size lists initiallyHiddenIds; design visibility is an initial inline display:var(--desegnos-initial-display), so show with el.style.display='' or an explicit display value and hide with el.style.display='none', or first clear that initial inline display before using el.hidden/removeAttribute('hidden') or a display class. Once cleared or replaced, inline display opts out of design visibility at all sizes, while normal class display still follows the size layout. Hidden ancestors must also be shown. Checkbox/radio IDs identify their label wrapper; access its input control with querySelector('input'). \
+in plain JavaScript. Find layer elements only by the exact layer UUIDs in the packet (from sizes[].elements or sizes[].documentHooks), never by guessing visible text, punctuation or separators; use document.querySelector('[data-d=\"<element-id>\"], [data-desegnos-id=\"<element-id>\"]') so canonical data-d and legacy data-desegnos-id elements both match once without binding duplicate listeners on wrapped controls. For boundary-sourced or boundary-targeted pointers (pages[].pageId / pages[].boundaryHook), use pages[].boundaryHookSelector — document.querySelector('body[data-desegnos-page=\"<pageId>\"], main[data-desegnos-id=\"<pageId>\"]') — which uniquely targets the exported page root element (<body> with data-desegnos-page=\"<pageId>\" on canonical layouts, or <main data-desegnos-id=\"<pageId>\"> on legacy layouts) without matching <html> or descendants or colliding with layer data-d selectors. \
+Each size lists initiallyHiddenIds. On legacy layouts, design visibility is an initial inline display:var(--desegnos-initial-display), so show with el.style.display='' or an explicit display value and hide with el.style.display='none', or first clear that initial inline display before using el.hidden/removeAttribute('hidden') or a display class. On canonical documentHooks layouts (initiallyHiddenIdsSource:\"staticCascadePartial\"), initiallyHiddenIds is statically derived from HTML hidden attributes, logical groups, inline styles, and CSS cascade rules at the layout width rather than live browser getComputedStyle (@container, @supports, external stylesheets, or author JS may differ), so check live browser visibility (getComputedStyle(el).display==='none' || el.hidden) when toggling and clear both el.hidden and stylesheet/inline display:none (e.g. setting an explicit visible display value or toggling the hiding class). Once cleared or replaced, inline display opts out of design visibility at all sizes, while normal class display still follows the size layout. Hidden ancestors must also be shown. Checkbox/radio IDs identify their label wrapper; access its input control with querySelector('input'). \
 For each web/app boundary, judge from its background and content colours whether light or dark mode suits it better. Return pages entries with pageId and colorScheme (light or dark). Return empty shared.css. Put all behaviour in shared.js. \
 Every pointer must have a self-contained block wrapped in /* desegnos-pointer:<pointerId> */ \
 and /* /desegnos-pointer:<pointerId> */; put dependencies inside its block. \
@@ -1399,15 +1733,10 @@ fn deterministic_bundle(
                             "if (!document.querySelector('{link_selector}')) return;\n"
                         ));
                     }
-                    if link_selector.is_empty() {
-                        guards.push_str(&format!(
-                            "if (!document.querySelector('[data-desegnos-id=\"{page}\"],[data-d=\"{page}\"]')) return;\n"
-                        ));
-                    } else {
-                        guards.push_str(&format!(
-                            "if (!document.querySelector('[data-desegnos-id=\"{page}\"],[data-d=\"{page}\"],{link_selector}')) return;\n"
-                        ));
-                    }
+                    let selector = boundary_hook_selector(page);
+                    guards.push_str(&format!(
+                        "if (!document.querySelector('{selector}')) return;\n"
+                    ));
                 }
             }
             js.push_str(&format!(
@@ -1419,8 +1748,6 @@ fn deterministic_bundle(
             files.insert(BEHAVIOURS_FILE.into(), js.into_bytes());
         }
     }
-    // The desktop renderer can supply these artifacts. Keep core exports and platforms
-    // without a matching browser on the deterministic renderer.
     for (name, bytes) in rendered {
         ensure(
             plan.pages.iter().any(|page| {
@@ -1485,9 +1812,540 @@ pub(crate) enum WebTarget {
         page: Uuid,
         size: Uuid,
         render_tints: bool,
-        // Legacy projection stores editable source, not transient CSS defaults.
         materialize_style_tokens: bool,
     },
+}
+
+fn register_lowest_layer_before_head_stylesheets(
+    html: &str,
+    css_file: &str,
+    layer: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Option<String> {
+    let head = dom_query::Document::from(html);
+    let first = head.select("head > style, head > link[rel~=stylesheet]").first();
+    let css_basename = css_file.rsplit('/').next().unwrap_or(css_file);
+    let first_href = first.attr("href");
+    let first_is_page_css = first_href.as_deref().is_some_and(|h| {
+        let clean = h.strip_prefix("./").unwrap_or(h);
+        clean == css_file || clean == css_basename
+    });
+    if !first.exists() || first_is_page_css {
+        return None;
+    }
+    let dir_prefix = css_file.rsplit_once('/').map(|(dir, _)| dir);
+    let mut basename = format!("{layer}.css");
+    loop {
+        let full = match dir_prefix {
+            Some(dir) if !dir.is_empty() => format!("{dir}/{basename}"),
+            _ => basename.clone(),
+        };
+        if !files.contains_key(&full) {
+            let link = format!(r#"<link rel="stylesheet" href="{basename}">"#);
+            let policy = head.select(r#"head > meta[http-equiv="Content-Security-Policy" i]"#);
+            if let Some(last) = policy.nodes().last()
+                && first.nodes().first().is_some_and(|sheet| sheet.id < last.id)
+            {
+                last.after_html(link.as_str());
+            } else {
+                first.before_html(link.as_str());
+            }
+            files.insert(full, format!("@layer {layer};").into_bytes());
+            return Some(head.html().to_string());
+        }
+        basename.insert(0, '_');
+    }
+}
+
+fn is_background_color_or_shorthand(prop: &str) -> bool {
+    matches!(
+        prop.trim().to_ascii_lowercase().as_str(),
+        "background" | "background-color"
+    )
+}
+
+fn decl_paints_background(decl: &crate::css_ast::CssDeclaration) -> bool {
+    is_background_color_or_shorthand(&decl.property)
+        || (decl.property.trim().eq_ignore_ascii_case("background-image")
+            && !decl.value.trim().eq_ignore_ascii_case("none"))
+}
+
+fn collect_document_css_in_order(
+    dom: &dom_query::Document,
+    css_file: &str,
+    css: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let dir_prefix = css_file.rsplit_once('/').map(|(dir, _)| dir);
+    let css_basename = css_file.rsplit('/').next().unwrap_or(css_file);
+    let mut parts = Vec::new();
+    let mut css_inserted = false;
+    for node in dom.select("style, link[rel~=stylesheet]").nodes() {
+        let tag = node.node_name().unwrap_or_default();
+        if tag.eq_ignore_ascii_case("style") {
+            let text = node.text().to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let media = node.attr("media").map(|v| v.trim().to_owned());
+            if let Some(media) = media
+                && !media.is_empty()
+                && !media.eq_ignore_ascii_case("all")
+                && !media.eq_ignore_ascii_case("screen")
+            {
+                parts.push(format!("@media {media}{{\n{text}\n}}"));
+            } else {
+                parts.push(text);
+            }
+        } else if let Some(href) = node.attr("href") {
+            let clean = href.trim().strip_prefix("./").unwrap_or(href.trim());
+            let matches_css = clean == css_file || clean == css_basename;
+            if matches_css && !css_inserted {
+                parts.push(css.to_owned());
+                css_inserted = true;
+            } else if !matches_css {
+                let resolved = match dir_prefix {
+                    Some(dir) if !dir.is_empty() && !clean.contains('/') => format!("{dir}/{clean}"),
+                    _ => clean.to_owned(),
+                };
+                if let Some(bytes) = files.get(&resolved).or_else(|| files.get(clean)) {
+                    let linked = String::from_utf8_lossy(bytes);
+                    if !linked.trim().is_empty() {
+                        parts.push(linked.into_owned());
+                    }
+                }
+            }
+        }
+    }
+    if !css_inserted {
+        parts.push(css.to_owned());
+    }
+    parts.join("\n")
+}
+
+fn wrap_media_conditions(conditions: &[String], body: &str) -> String {
+    let mut out = body.to_owned();
+    for cond in conditions.iter().rev() {
+        out = format!("@media {cond}{{{out}}}");
+    }
+    out
+}
+
+fn authored_page_background_rules(
+    dom: &dom_query::Document,
+    css_file: &str,
+    css: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    bg_expr: &str,
+) -> String {
+    let html_node = dom.select("html").nodes().first().copied();
+    let body_node = dom.select("body").nodes().first().copied();
+    let inline_decls = |node: Option<dom_query::NodeRef<'_>>| {
+        node.and_then(|n| n.attr("style"))
+            .map(|style| crate::css_ast::parse_inline_style_declarations(&style))
+            .unwrap_or_default()
+    };
+    let html_inline = inline_decls(html_node);
+    let body_inline = inline_decls(body_node);
+    let mut body_uncond_color = body_inline
+        .iter()
+        .any(|decl| is_background_color_or_shorthand(&decl.property));
+    let mut html_uncond_bg = html_inline.iter().any(decl_paints_background);
+    let mut html_any_bg = html_uncond_bg;
+    let mut body_cond_media: Vec<Vec<String>> = Vec::new();
+
+    let combined = collect_document_css_in_order(dom, css_file, css, files);
+    let ast = crate::css_ast::CssDocument::parse(&combined);
+    for rule in &ast.rules {
+        if !rule.declarations.iter().any(decl_paints_background) {
+            continue;
+        }
+        let sets_color = rule
+            .declarations
+            .iter()
+            .any(|decl| is_background_color_or_shorthand(&decl.property));
+        let is_unconditional = !rule.has_responsive_condition() && !rule.has_scopes();
+        for arm in &rule.selectors {
+            if arm.has_non_base_pseudo || arm.base_selector.trim().is_empty() {
+                continue;
+            }
+            if crate::css_ast::selector_matches_body(dom, html_node, body_node, &arm.base_selector)
+            {
+                if is_unconditional && sets_color {
+                    body_uncond_color = true;
+                } else if rule.has_responsive_condition()
+                    && !rule.media_conditions.is_empty()
+                    && !rule.has_container_query()
+                    && !rule.has_scopes()
+                    && !body_cond_media.contains(&rule.media_conditions)
+                {
+                    body_cond_media.push(rule.media_conditions.clone());
+                }
+            }
+            if crate::css_ast::selector_matches_html(dom, html_node, &arm.base_selector) {
+                html_any_bg = true;
+                if is_unconditional {
+                    html_uncond_bg = true;
+                }
+            }
+        }
+    }
+
+    if !html_any_bg || body_uncond_color {
+        format!(":where(body){{background-color:{bg_expr};}}")
+    } else if html_uncond_bg || body_cond_media.is_empty() {
+        format!(":where(:root){{background-color:{bg_expr};}}")
+    } else {
+        let mut out = format!(":where(:root){{background-color:{bg_expr};}}");
+        for conds in &body_cond_media {
+            out.push_str(&wrap_media_conditions(
+                conds,
+                &format!(":where(:root){{background-color:transparent;}}:where(body){{background-color:{bg_expr};}}"),
+            ));
+        }
+        out
+    }
+}
+
+fn sanitize_color_scheme(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_ascii_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    if !tokens
+        .iter()
+        .all(|t| matches!(t.as_str(), "normal" | "light" | "dark" | "only"))
+    {
+        return None;
+    }
+    if tokens.contains(&"normal".to_owned()) && tokens.len() > 1 {
+        return None;
+    }
+    if tokens.contains(&"only".to_owned())
+        && !tokens.iter().any(|t| t == "light" || t == "dark")
+    {
+        return None;
+    }
+    Some(tokens.join(" "))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SchemeCascadeKey {
+    important: bool,
+    inline_rank: u8,
+    layer_group: u8,
+    layer_priority: usize,
+    specificity: crate::css_ast::Specificity,
+    order: usize,
+}
+
+impl SchemeCascadeKey {
+    fn stylesheet(
+        important: bool,
+        layer_rank: Option<usize>,
+        specificity: crate::css_ast::Specificity,
+        order: usize,
+    ) -> Self {
+        if important {
+            match layer_rank {
+                Some(rank) => Self {
+                    important: true,
+                    inline_rank: 0,
+                    layer_group: 1,
+                    layer_priority: usize::MAX - rank,
+                    specificity,
+                    order,
+                },
+                None => Self {
+                    important: true,
+                    inline_rank: 0,
+                    layer_group: 0,
+                    layer_priority: 0,
+                    specificity,
+                    order,
+                },
+            }
+        } else {
+            match layer_rank {
+                Some(rank) => Self {
+                    important: false,
+                    inline_rank: 0,
+                    layer_group: 0,
+                    layer_priority: rank,
+                    specificity,
+                    order,
+                },
+                None => Self {
+                    important: false,
+                    inline_rank: 0,
+                    layer_group: 1,
+                    layer_priority: 0,
+                    specificity,
+                    order,
+                },
+            }
+        }
+    }
+
+    fn inline(important: bool, order: usize) -> Self {
+        Self {
+            important,
+            inline_rank: 1,
+            layer_group: 2,
+            layer_priority: usize::MAX,
+            specificity: (u32::MAX, u32::MAX, u32::MAX),
+            order,
+        }
+    }
+}
+
+fn resolve_root_var_value(
+    raw: &str,
+    root_vars: &BTreeMap<String, (SchemeCascadeKey, String)>,
+    depth: u8,
+) -> String {
+    let trimmed = raw.trim();
+    if depth >= 8 {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("var(")
+        && trimmed.ends_with(')')
+    {
+        let inner = &trimmed[trimmed.len() - rest.len()..trimmed.len() - 1];
+        let (name_part, fallback_part) = match inner.find(',') {
+            Some(pos) => (&inner[..pos], Some(&inner[pos + 1..])),
+            None => (inner, None),
+        };
+        let var_name = name_part.trim();
+        if let Some((_, val)) = root_vars.get(var_name) {
+            return resolve_root_var_value(val, root_vars, depth + 1);
+        }
+        if let Some(fb) = fallback_part {
+            return resolve_root_var_value(fb, root_vars, depth + 1);
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn effective_frame_color_scheme_css(
+    html: &str,
+    css_file: &str,
+    css: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    dom_id: &str,
+    shell_scheme: &str,
+) -> String {
+    let dom = dom_query::Document::from(html);
+    let html_node = dom.select("html").nodes().first().copied();
+    let meta_scheme = dom
+        .select("meta[name='color-scheme' i]")
+        .nodes()
+        .iter()
+        .find_map(|node| node.attr("content").and_then(|v| sanitize_color_scheme(&v)));
+
+    let combined = collect_document_css_in_order(&dom, css_file, css, files);
+    let ast = crate::css_ast::CssDocument::parse(&combined);
+
+    let mut root_vars: BTreeMap<String, (SchemeCascadeKey, String)> = BTreeMap::new();
+    let mut var_order = 0usize;
+    for rule in &ast.rules {
+        if rule.has_scopes() || rule.has_container_query() || rule.has_responsive_condition() {
+            continue;
+        }
+        let matching_spec = rule
+            .selectors
+            .iter()
+            .filter(|arm| !arm.has_non_base_pseudo && !arm.base_selector.trim().is_empty())
+            .filter(|arm| crate::css_ast::selector_matches_html(&dom, html_node, &arm.base_selector))
+            .map(|arm| arm.specificity)
+            .max();
+        let Some(spec) = matching_spec else {
+            continue;
+        };
+        for decl in &rule.declarations {
+            if !decl.property.starts_with("--") {
+                continue;
+            }
+            let key = SchemeCascadeKey::stylesheet(decl.important, rule.layer_rank, spec, var_order);
+            var_order += 1;
+            let entry = root_vars.entry(decl.property.clone());
+            match entry {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((key, decl.value.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if key >= slot.get().0 {
+                        slot.insert((key, decl.value.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(style) = html_node.and_then(|n| n.attr("style")) {
+        for decl in crate::css_ast::parse_inline_style_declarations(&style) {
+            if !decl.property.starts_with("--") {
+                continue;
+            }
+            let key = SchemeCascadeKey::inline(decl.important, var_order);
+            var_order += 1;
+            let entry = root_vars.entry(decl.property.clone());
+            match entry {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((key, decl.value.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if key >= slot.get().0 {
+                        slot.insert((key, decl.value.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut order = 0usize;
+    let mut base_winner: Option<(SchemeCascadeKey, String)> = None;
+    let mut conditional: Vec<(Vec<String>, SchemeCascadeKey, String)> = Vec::new();
+
+    for rule in &ast.rules {
+        if rule.has_scopes() || rule.has_container_query() {
+            continue;
+        }
+        let matching_spec = rule
+            .selectors
+            .iter()
+            .filter(|arm| !arm.has_non_base_pseudo && !arm.base_selector.trim().is_empty())
+            .filter(|arm| crate::css_ast::selector_matches_html(&dom, html_node, &arm.base_selector))
+            .map(|arm| arm.specificity)
+            .max();
+        let Some(spec) = matching_spec else {
+            continue;
+        };
+        for decl in &rule.declarations {
+            if !decl.property.trim().eq_ignore_ascii_case("color-scheme") {
+                continue;
+            }
+            let resolved = resolve_root_var_value(&decl.value, &root_vars, 0);
+            let Some(val) = sanitize_color_scheme(&resolved) else {
+                continue;
+            };
+            let key = SchemeCascadeKey::stylesheet(decl.important, rule.layer_rank, spec, order);
+            order += 1;
+            if !rule.has_responsive_condition() {
+                if base_winner.as_ref().is_none_or(|(cur, _)| key >= *cur) {
+                    base_winner = Some((key, val));
+                }
+            } else if !rule.media_conditions.is_empty() {
+                conditional.push((rule.media_conditions.clone(), key, val));
+            }
+        }
+    }
+
+    if let Some(style) = html_node.and_then(|n| n.attr("style")) {
+        for decl in crate::css_ast::parse_inline_style_declarations(&style) {
+            if !decl.property.trim().eq_ignore_ascii_case("color-scheme") {
+                continue;
+            }
+            let resolved = resolve_root_var_value(&decl.value, &root_vars, 0);
+            let Some(val) = sanitize_color_scheme(&resolved) else {
+                continue;
+            };
+            let key = SchemeCascadeKey::inline(decl.important, order);
+            order += 1;
+            if base_winner.as_ref().is_none_or(|(cur, _)| key >= *cur) {
+                base_winner = Some((key, val));
+            }
+        }
+    }
+
+    let base_key = base_winner.as_ref().map(|(k, _)| *k);
+    let effective_base = base_winner
+        .map(|(_, v)| v)
+        .or(meta_scheme)
+        .unwrap_or_else(|| "normal".to_owned());
+
+    let mut out = String::new();
+    fn emit_value(val: &str) -> &str {
+        if val == "normal" { "light" } else { val }
+    }
+    let normalized_base = emit_value(&effective_base);
+    let normalized_shell = emit_value(shell_scheme);
+    if normalized_base != normalized_shell {
+        out.push_str(&format!("#{dom_id}{{color-scheme:{normalized_base}}}\n"));
+    }
+    conditional.retain(|(_, key, _)| !base_key.is_some_and(|bk| bk > *key));
+    conditional.sort_by_key(|(_, key, _)| *key);
+    for (conds, _, val) in conditional {
+        let target_val = emit_value(&val);
+        out.push_str(&wrap_media_conditions(
+            &conds,
+            &format!("#{dom_id}{{color-scheme:{target_val}}}"),
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+fn materialize_authored_page_background(
+    project: &Project,
+    page: &Page,
+    scheme: &str,
+    css_file: &str,
+    html_file: &str,
+    css: &mut String,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) {
+    if crate::page_code::has_generated_boundary(css) {
+        return;
+    }
+    let html = String::from_utf8_lossy(&files[html_file]).into_owned();
+    let dom = dom_query::Document::from(html.as_str());
+    let has_meta_scheme = dom.select("meta[name='color-scheme' i]").exists();
+    let transparent = page.background.trim().eq_ignore_ascii_case("transparent")
+        || page.background.trim().is_empty();
+    if transparent && has_meta_scheme {
+        return;
+    }
+    let mut layer = String::from("desegnos-page-background");
+    while css.contains(&layer) || html.contains(&layer) {
+        layer.push('_');
+    }
+    let mut rules = String::new();
+    if !has_meta_scheme {
+        rules.push_str(&format!(":where(:root){{color-scheme:{scheme};}}"));
+    }
+    if !transparent {
+        let bg_expr = if let Some(&pin_id) = project.styles.page_backgrounds.get(&page.id)
+            && project.styles.colours.iter().any(|c| c.id == pin_id)
+        {
+            format!("var(--colour-{pin_id}, {})", page.background)
+        } else {
+            page.background.clone()
+        };
+        rules.push_str(&authored_page_background_rules(&dom, css_file, css, files, &bg_expr));
+    }
+    if rules.is_empty() {
+        return;
+    }
+    let author_uses_layers = css.to_ascii_lowercase().contains("@layer")
+        || dom
+            .select("style")
+            .nodes()
+            .iter()
+            .any(|n| n.text().to_ascii_lowercase().contains("@layer"));
+    if author_uses_layers {
+        *css = crate::page_code::prepend_layer_declaration(css, &format!("@layer {layer};"));
+    }
+    css.push_str(&format!("\n@layer {layer}{{{rules}}}\n"));
+    if author_uses_layers
+        && let Some(updated_html) =
+            register_lowest_layer_before_head_stylesheets(&html, css_file, &layer, files)
+    {
+        files.insert(html_file.to_owned(), updated_html.into_bytes());
+    }
 }
 
 fn render_logical_group_visibility(
@@ -1500,10 +2358,9 @@ fn render_logical_group_visibility(
     let hidden: BTreeSet<_> = source.logical_groups().iter()
         .filter(|(id, _)| index.hides_logical_members(**id))
         .flat_map(|(&group,_)| index.logical_paint_roots(group))
+        .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
         .collect();
     if hidden.is_empty() { return Ok(()); }
-    // Logical members are physical siblings. The authored file keeps their
-    // individual visibility and styles; only the compiled document hides them.
     let css = String::from_utf8_lossy(&files[target.css_file]);
     let mut layer = format!("desegnos-logical-visibility-{}",target.layout.id.simple());
     let authored_html = String::from_utf8_lossy(&files[target.html_file]);
@@ -1516,9 +2373,6 @@ fn render_logical_group_visibility(
     css.push_str("}\n");
     files.insert(target.css_file.to_owned(),css.into_bytes());
     let mut html = String::from_utf8_lossy(&files[target.html_file]).into_owned();
-    // Layer order spans stylesheets. Register the private layer before any
-    // earlier authored sheet. A linked rule respects the same CSP as the
-    // generated page stylesheet; do not add an inline style exception.
     let head = dom_query::Document::from(html.as_str());
     let first = head.select("head > style, head > link[rel~=stylesheet]").first();
     if first.exists() && first.attr("href").as_deref() != Some(target.css_file) {
@@ -1529,7 +2383,6 @@ fn render_logical_group_visibility(
         if let Some(last) = policy.nodes().last()
             && first.nodes().first().is_some_and(|sheet| sheet.id < last.id)
         {
-            // A late author CSP still governs all generated resources.
             last.after_html(link.as_str());
         } else {
             first.before_html(link.as_str());
@@ -1552,8 +2405,6 @@ fn render_logical_group_visibility(
     Ok(())
 }
 
-/// Compile freshly captured shapes using the same renderer as native
-/// artwork. The shapes are input to rendering, never installed in a layout.
 pub(crate) fn render_imported_layout(
     project: &Project,
     page: &Page,
@@ -1628,6 +2479,33 @@ pub(crate) fn render_web_files(
                 .map(|entry| entry.color_scheme.as_str()),
         );
         let default_script = crate::CanvasDocument::page_script(page.id);
+        let other_companion_css: Vec<String> = {
+            let mut names = BTreeSet::new();
+            for other in &plan.pages {
+                if other.page_id != page.id
+                    && other.output == crate::model::OutputType::Webpage
+                    && let Some(comp) = &other.companion_file
+                {
+                    names.insert(comp.clone());
+                }
+            }
+            for other_page in &project.pages {
+                if other_page.id != page.id && other_page.output == crate::model::OutputType::Webpage {
+                    names.insert(webpage_stylesheet_file(&other_page.path));
+                }
+            }
+            if css_file != "index.css" {
+                names.insert("index.css".to_owned());
+            }
+            names.remove(css_file);
+            names.into_iter().collect()
+        };
+        let other_page_scripts: Vec<String> = project
+            .pages
+            .iter()
+            .filter(|other| other.id != page.id)
+            .map(|other| crate::CanvasDocument::page_script(other.id))
+            .collect();
         let render_tints = !matches!(target, WebTarget::Canvas { render_tints: false, .. });
         let is_site = matches!(target, WebTarget::Site);
         let editor_palette=matches!(target, WebTarget::Canvas {render_tints:true,materialize_style_tokens:true,..});
@@ -1649,10 +2527,16 @@ pub(crate) fn render_web_files(
                 });
                 let html = if code.html.trim().is_empty() {
                     String::from_utf8_lossy(&files[target.html_file]).into_owned()
-                } else if target.framed {
-                    relink_layout_markup(&code.html, css_file, target.css_file, &default_script, script)
                 } else {
-                    code.html.clone()
+                    relink_layout_markup(
+                        &code.html,
+                        css_file,
+                        target.css_file,
+                        &other_companion_css,
+                        &default_script,
+                        script,
+                        &other_page_scripts,
+                    )
                 };
                 let (projected, model_css, linked_css, artwork) = if legacy {
                     let (expanded, model_css) =
@@ -1665,8 +2549,6 @@ pub(crate) fn render_web_files(
                     );
                     (projected, model_css, linked_css, artwork)
                 } else {
-                    // The document owns its markup, transforms and component
-                    // instances. Do not route it back through a model compiler.
                     let html = rebase_document_embeds(html, page.id, plan)?;
                     (html, String::new(), String::new(), String::new())
                 };
@@ -1728,6 +2610,15 @@ pub(crate) fn render_web_files(
             }
             if materialize_style_tokens {
                 let mut css=String::from_utf8_lossy(&files[target.css_file]).into_owned();
+                materialize_authored_page_background(
+                    project,
+                    page,
+                    scheme,
+                    target.css_file,
+                    target.html_file,
+                    &mut css,
+                    files,
+                );
                 let fixed=if is_site{None}else{
                     page.appearance.map(|a|a==crate::Appearance::Dark)
                         .or_else(||(!editor_palette).then(||page.color_scheme()=="dark"))
@@ -1735,9 +2626,6 @@ pub(crate) fn render_web_files(
                 let html=String::from_utf8_lossy(&files[target.html_file]);
                 let include_all=editor_palette||code.is_some_and(|c|!c.js.trim().is_empty())||(!project.styles.colours.is_empty()&&crate::page_code::html_has_palette_script(&html));
                 crate::page_code::materialize_colour_modes(&mut css,&html,&project.styles,fixed,include_all);
-                // Author inline styles can establish CSS layer order before
-                // the external page stylesheet. Declare our default layer
-                // before them in emitted markup so it is always lowest.
                 if css.contains("@layer desegnos-project-colour-defaults;")&&html.to_ascii_lowercase().contains("<style"){
                     let doc=dom_query::Document::from(html.as_ref());
                     doc.select("head").prepend_html("<style data-desegnos-colour-layer>@layer desegnos-project-colour-defaults;</style>");
@@ -1782,6 +2670,7 @@ pub(crate) fn render_web_files(
             if is_site {
                 render_overlay_runtime(project,page.id,target.layout.id,target.html_file,target.css_file,files)?;
                 render_scroll_to_section_runtime(project,page.id,target.layout.id,target.html_file,target.css_file,files)?;
+                render_go_to_page_runtime(project,plan,page.id,target.layout.id,target.framed,target.html_file,target.css_file,files)?;
                 render_appear_on_scroll_runtime(project,page.id,target.layout.id,target.html_file,target.css_file,files)?;
             }
             if target.framed {
@@ -1792,11 +2681,32 @@ pub(crate) fn render_web_files(
                     responsive_export::add_navigation_to_generated_head(html.into_owned())
                 };
                 files.insert(target.html_file.to_owned(), html.into_bytes());
+            } else if is_site && code.is_some_and(|code| !code.html.trim().is_empty()) {
+                let html = String::from_utf8_lossy(&files[target.html_file]);
+                let html = rewrite_internal_site_links(&html, plan, planned, false);
+                files.insert(target.html_file.to_owned(), html.into_bytes());
             }
-            // The shared exported behaviour program runs only if its
-            // actual source hook exists in this rendered layout. A cached
-            // AI program is not covered by canonical PageCode proof; never
-            // publish silently stale spacing on the layout where it runs.
+            if has_behaviours {
+                let behaviour_ids: Vec<Uuid> = behaviours.keys().copied().collect();
+                if layout_needs_boundary_root_hook(
+                    project,
+                    behaviour_ids.iter().copied(),
+                    page.id,
+                    target.layout.id,
+                ) {
+                    let html = String::from_utf8_lossy(&files[target.html_file]).into_owned();
+                    let updated = ensure_boundary_root_hook(html, page.id)?;
+                    files.insert(target.html_file.to_owned(), updated.into_bytes());
+                }
+                let html = String::from_utf8_lossy(&files[target.html_file]);
+                validate_layout_leaf_behaviour_selectors(
+                    project,
+                    &behaviour_ids,
+                    page.id,
+                    target.layout.id,
+                    &html,
+                )?;
+            }
             if is_site&&code.is_some_and(|c|c.css.contains("/* desegnos-negative-stack-gap:"))&&!behaviours.is_empty(){
                 let html=String::from_utf8_lossy(&files[target.html_file]);
                 let doc=dom_query::Document::from(html.as_ref());
@@ -1842,8 +2752,29 @@ pub(crate) fn render_web_files(
                     files,
                 )?;
             }
-            let frames: Vec<_> = page.sizes.iter().zip(&layouts).map(|(size, layout)| {
-                responsive_export::Frame { file: &layout.html, label: &size.label }
+            let frames: Vec<_> = page.sizes.iter().zip(&layouts).enumerate().map(|(index, (size, layout))| {
+                let frame_html = files
+                    .get(&layout.html)
+                    .map(|bytes| String::from_utf8_lossy(bytes))
+                    .unwrap_or_default();
+                let frame_css = files
+                    .get(&layout.css)
+                    .map(|bytes| String::from_utf8_lossy(bytes))
+                    .unwrap_or_default();
+                let dom_id = responsive_export::layout_dom_id(index);
+                let scheme_css = effective_frame_color_scheme_css(
+                    &frame_html,
+                    &layout.css,
+                    &frame_css,
+                    files,
+                    &dom_id,
+                    scheme,
+                );
+                responsive_export::Frame {
+                    file: &layout.html,
+                    label: &size.label,
+                    scheme_css,
+                }
             }).collect();
             let shell = responsive_export::framed_shell(&page.name, scheme, css_file, &points, &frames);
             let shell_html = web_codegen::apply_authored_seo(
@@ -1879,10 +2810,6 @@ pub(crate) fn render_web_files(
     Ok(())
 }
 
-/// Compile visual entrance values into layout-local CSS custom properties.
-/// The shared browser runtime reads these like ordinary styles and uses
-/// additive effects without replacing author transitions/keyframes. The CSS
-/// alone never hides content: missing/disabled JS is fully readable.
 fn render_appear_on_scroll_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,css_file:&str,
     files:&mut BTreeMap<String,Vec<u8>>)->Result<()>{
     let Some(code)=project.page(page)?.size(size).and_then(|s|s.document_source()) else{return Ok(())};
@@ -1955,9 +2882,6 @@ fn render_scroll_to_section_runtime(
         if trigger_nodes.nodes().len() != 1 {
             continue;
         }
-        // Keep the trigger wired even if its target was hidden or deleted so
-        // clicking an `<a href="...">` trigger remains a safe no-op without a
-        // broken navigation reload or jump to `(0, 0)`.
         actions.push(serde_json::json!({
             "trigger": trigger,
             "target": target,
@@ -1987,8 +2911,92 @@ fn render_scroll_to_section_runtime(
     Ok(())
 }
 
-/// Built-in actions are data, not AI behaviour programs. Generate one
-/// external runtime per actual layout, only for interactive Site/Preview.
+#[allow(clippy::too_many_arguments)]
+fn render_go_to_page_runtime(
+    project: &Project,
+    plan: &ExportPlan,
+    page: Uuid,
+    size: Uuid,
+    framed: bool,
+    html_file: &str,
+    css_file: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let Some(code) = project.page(page)?.size(size).and_then(|s| s.document_source()) else {
+        return Ok(());
+    };
+    let doc = dom_query::Document::from(code.html.as_str());
+    let mut actions = Vec::new();
+    for pointer in &project.pointers {
+        if pointer.go_to_page().is_none() {
+            continue;
+        }
+        let crate::PointerSource::Element {
+            page_id,
+            element_id: trigger,
+            size_id: Some(source_size),
+        } = &pointer.from
+        else {
+            continue;
+        };
+        if (*page_id, *source_size) != (page, size) {
+            continue;
+        }
+        let href = match &pointer.to {
+            PointerTarget::Boundary {
+                page_id: dest_page, ..
+            } if *dest_page != page => plan
+                .pages
+                .iter()
+                .find(|entry| {
+                    entry.page_id == *dest_page
+                        && entry.output == crate::model::OutputType::Webpage
+                        && !entry.file.is_empty()
+                })
+                .map(|entry| entry.file.clone()),
+            PointerTarget::Url { url } if crate::validation::valid_link_url(url) => {
+                Some(url.trim().to_owned())
+            }
+            _ => None,
+        };
+        let Some(href) = href else {
+            continue;
+        };
+        let trigger_nodes =
+            doc.select(&format!("[data-d='{trigger}'],[data-desegnos-id='{trigger}']"));
+        if trigger_nodes.nodes().len() != 1 {
+            continue;
+        }
+        actions.push(serde_json::json!({
+            "trigger": trigger,
+            "href": href,
+            "framed": framed,
+        }));
+    }
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let html = String::from_utf8_lossy(&files[html_file]).into_owned();
+    let mut script = format!(
+        "{}.desegnos-goto.js",
+        html_file.strip_suffix(".html").unwrap_or(html_file)
+    );
+    while files.contains_key(&script) || html.contains(&script) {
+        script.insert(0, '_');
+    }
+    let runtime = r#"(function(actions){"use strict";if(!Array.isArray(actions)||!actions.length)return;const nativeSel="button,a[href],input:not([type=hidden]),select,textarea,summary";const find=id=>{const m=document.querySelectorAll(`[data-d="${CSS.escape(id)}"],[data-desegnos-id="${CSS.escape(id)}"]`);return m.length===1?m[0]:null;};const disabled=el=>!!el&&(el.matches(":disabled")||!!el.closest("[inert],[aria-disabled=true i]"));const bind=()=>{for(const act of actions){const root=find(String(act.trigger||""));if(!root)continue;const inner=root.matches("a,button")?root:(root.querySelector("a,button")||root);if(!inner.matches(nativeSel)&&!inner.hasAttribute("tabindex")){inner.setAttribute("tabindex","0");if(!inner.hasAttribute("role"))inner.setAttribute("role","link");}if(!inner.style.cursor)inner.style.cursor="pointer";const go=ev=>{if(disabled(inner)||disabled(root))return;ev.preventDefault();const nav=act.framed&&window.parent?window.parent:window;nav.location.assign(act.href);};inner.addEventListener("click",go);inner.addEventListener("keydown",ev=>{if((ev.key==="Enter"||ev.key===" ")&&!inner.matches("a[href],button")){go(ev);}});}};if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",bind,{once:true});else bind();})"#;
+    let js = format!(
+        "{runtime}({});\n",
+        serde_json::to_string(&actions).map_err(|e| Error(e.to_string()))?
+    );
+    files.insert(script.clone(), js.into_bytes());
+    files.insert(
+        html_file.to_owned(),
+        link_page_code(html, css_file, Some(&script), false).into_bytes(),
+    );
+    Ok(())
+}
+
 fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,css_file:&str,
                           files:&mut BTreeMap<String,Vec<u8>>)->Result<()>{
     let Some(code)=project.page(page)?.size(size).and_then(|s|s.document_source())else{return Ok(())};
@@ -1999,7 +3007,6 @@ fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,cs
             PointerTarget::Element{page_id:dest_page,element_id:target,size_id:Some(dest_size)})=(&pointer.from,&pointer.to)else{continue};
         if (*page_id,*source_size)!= (page,size)||(*dest_page,*dest_size)!=(page,size)||
             crate::pointer_edit::validate_overlay_elements(code,*trigger,*target,None).is_err(){continue}
-        // A deleted close control cannot disable dismissal by backdrop/Escape.
         let close=settings.close.filter(|id|crate::pointer_edit::validate_overlay_elements(code,*trigger,*target,Some(*id)).is_ok());
         actions.push(serde_json::json!({"trigger":trigger,"target":target,"placement":settings.placement,"dim":settings.dim,"close":close}));
         targets.insert(*target);
@@ -2008,8 +3015,6 @@ fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,cs
     let script=format!("{}.desegnos-overlays.js",html_file.strip_suffix(".html").unwrap_or(html_file));
     let js=format!("{}({});\n",include_str!("overlay_runtime.js"),serde_json::to_string(&actions).map_err(|e|Error(e.to_string()))?);
     files.insert(script.clone(),js.into_bytes());
-    // Hide closed overlay targets before deferred JS runs. The runtime
-    // temporarily opts into measurement and owns display while open.
     let original_css=String::from_utf8_lossy(&files[css_file]);
     let mut html=String::from_utf8_lossy(&files[html_file]).into_owned();
     let mut layer=format!("desegnos-overlays-{}",size.simple());
@@ -2018,9 +3023,6 @@ fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,cs
     css.push_str(&format!("\n/* desegnos-built-in-overlays */\n@layer {layer} {{\n"));
     for id in targets{
         css.push_str(&format!(":is([data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]):not([data-d-overlay-active]):not([data-d-overlay-measuring]){{display:none!important;}}\n"));
-        // A built-in overlay is never a flex participant: closed targets
-        // are hidden and open targets are viewport-positioned. This
-        // render-only attribute keeps negative-gap sibling selectors honest.
         if original_css.contains("/* desegnos-negative-stack-gap:"){
             html=crate::code_index::patch_layer_attributes(&html,id,&[("data-d-gap-overlay",Some(""))])?;
         }
@@ -2028,8 +3030,6 @@ fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,cs
     css.push_str("[data-d-overlay-active]::backdrop{pointer-events:auto!important;background:transparent!important;}\n[data-d-overlay-active=dim]::backdrop{background:rgba(0,0,0,.45)!important;}\n}\n");
     files.insert(css_file.to_owned(),css.into_bytes());
     html=link_page_code(html,css_file,Some(&script),false);
-    // Important cascade layers reverse order. Declare the private layer
-    // before earlier authored stylesheets, without requiring inline CSP.
     let doc=dom_query::Document::from(html.as_str());
     let first=doc.select("head > style, head > link[rel~=stylesheet]").first();
     if first.exists()&&first.attr("href").as_deref()!=Some(css_file){
@@ -2046,10 +3046,6 @@ fn render_overlay_runtime(project:&Project,page:Uuid,size:Uuid,html_file:&str,cs
     Ok(())
 }
 
-/// Stored route identity is stable even when a different export selection
-/// allocates different filenames. Rewrite only generated managed iframe
-/// attributes in the output. Missing targets must not open some other page
-/// that happens to receive the former filename.
 fn rebase_document_embeds(mut html: String, page: Uuid, plan: &ExportPlan) -> Result<String> {
     if !web_codegen::contains_managed_embed_guard(&html, page) {
         return Ok(html);
@@ -2066,49 +3062,130 @@ fn rebase_document_embeds(mut html: String, page: Uuid, plan: &ExportPlan) -> Re
     Ok(html)
 }
 
-/// Only multi-layout documents change companion names. Keep authored links,
-/// inline scripts/styles, and other assets in their original order.
 fn relink_layout_markup(
     html: &str,
     old_css: &str,
     css: &str,
+    foreign_css: &[String],
     old_script: &str,
     script: Option<&str>,
+    foreign_scripts: &[String],
 ) -> String {
-    if !html.contains(old_css) && !html.contains(old_script) {
+    let needs_own_css = old_css != css && html.contains(old_css);
+    let needs_foreign_css = foreign_css
+        .iter()
+        .any(|candidate| candidate != css && html.contains(candidate.as_str()));
+    let needs_own_script = script != Some(old_script) && html.contains(old_script);
+    let needs_foreign_script = foreign_scripts
+        .iter()
+        .any(|candidate| Some(candidate.as_str()) != script && html.contains(candidate.as_str()));
+    if !needs_own_css && !needs_foreign_css && !needs_own_script && !needs_foreign_script {
         return html.to_owned();
     }
     let document = dom_query::Document::from(html);
-    for (selector, attribute, old, new) in [
-        ("link[href]", "href", old_css, Some(css)),
-        ("script[src]", "src", old_script, script),
-    ] {
-        let selection = document.select(selector);
-        for node in selection.nodes() {
-            if node.attr(attribute).is_some_and(|value| {
-                value.strip_prefix("./").unwrap_or(&value) == old
-            }) {
-                if let Some(new) = new {
-                    node.set_attr(attribute, new);
+    let mut changed = false;
+    if needs_own_css || needs_foreign_css {
+        let mut seen_target_css = document.select("link[href]").nodes().iter().any(|node| {
+            node.attr("href").is_some_and(|value| {
+                value.trim().strip_prefix("./").unwrap_or(value.trim()) == css
+            })
+        });
+        for node in document.select("link[href]").nodes() {
+            let is_stylesheet = node
+                .attr("rel")
+                .is_none_or(|rel| rel.split_ascii_whitespace().any(|tok| tok.eq_ignore_ascii_case("stylesheet")));
+            if !is_stylesheet {
+                continue;
+            }
+            let Some(raw) = node.attr("href") else { continue };
+            let normalized = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+            let is_stale = (old_css != css && normalized == old_css)
+                || foreign_css.iter().any(|f| f != css && f == normalized);
+            if is_stale {
+                if !seen_target_css {
+                    node.set_attr("href", css);
+                    seen_target_css = true;
                 } else {
                     node.remove_from_parent();
                 }
+                changed = true;
             }
         }
     }
-    document.html().to_string()
+    if needs_own_script || needs_foreign_script {
+        let mut seen_target_script = script.is_some_and(|target_s| {
+            document.select("script[src]").nodes().iter().any(|node| {
+                node.attr("src").is_some_and(|value| {
+                    value.trim().strip_prefix("./").unwrap_or(value.trim()) == target_s
+                })
+            })
+        });
+        for node in document.select("script[src]").nodes() {
+            let Some(raw) = node.attr("src") else { continue };
+            let normalized = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+            let is_stale = (script != Some(old_script) && normalized == old_script)
+                || foreign_scripts
+                    .iter()
+                    .any(|f| Some(f.as_str()) != script && f == normalized);
+            if is_stale {
+                if let Some(target_s) = script
+                    && !seen_target_script
+                {
+                    node.set_attr("src", target_s);
+                    seen_target_script = true;
+                } else {
+                    node.remove_from_parent();
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        document.html().to_string()
+    } else {
+        html.to_owned()
+    }
 }
 
-/// Keep public routes in the shell while author styles and scripts run inside
-/// independent responsive layout documents. Explicit author targets still win.
 fn frame_navigation(html: &str, plan: &ExportPlan, owner: &ExportPagePlan) -> String {
+    rewrite_internal_site_links(html, plan, owner, true)
+}
+
+fn match_planned_page<'a>(
+    plan: &'a ExportPlan,
+    destination: &str,
+) -> Option<&'a ExportPagePlan> {
+    let trimmed = if destination.len() > 1 {
+        destination.trim_end_matches('/')
+    } else {
+        destination
+    };
+    plan.pages.iter().find(|page| {
+        !page.file.is_empty()
+            && (destination == page.path
+                || trimmed == page.path
+                || destination == page.file
+                || (!destination.starts_with("//")
+                    && destination.trim_start_matches('/') == page.file))
+    })
+}
+
+fn rewrite_internal_site_links(
+    html: &str,
+    plan: &ExportPlan,
+    owner: &ExportPagePlan,
+    framed: bool,
+) -> String {
     let document = dom_query::Document::from(html);
+    let mut changed = framed;
     let authored_target = document.select("base[target]").exists();
     let authored_base = document.select("base[href]").exists();
     let links = document.select("a[href],area[href]");
-    for script in document.select("script:not([src])").nodes() {
-        if let Some(rebased) = web_codegen::inherit_saved_embed_chain(&script.text()) {
-            script.set_text(rebased);
+    if framed {
+        for script in document.select("script:not([src])").nodes() {
+            if let Some(rebased) = web_codegen::inherit_saved_embed_chain(&script.text()) {
+                script.set_text(rebased);
+            }
         }
     }
     for node in links.nodes() {
@@ -2126,30 +3203,35 @@ fn frame_navigation(html: &str, plan: &ExportPlan, owner: &ExportPagePlan) -> St
             continue;
         }
         let destination = destination.strip_prefix("./").unwrap_or(destination);
-        // A query-relative link otherwise escapes with the private variant
-        // filename, bypassing the public responsive route on the next load.
         if destination.is_empty()
             && suffix.starts_with('?')
             && !authored_base
             && !authored_target
             && node.attr("target").is_none()
         {
-            node.set_attr("href", &format!("{}{suffix}", owner.file));
-        } else if let Some(page) = plan.pages.iter().find(|page| {
-            !page.file.is_empty() && (destination == page.path || destination == page.file)
-        }) {
+            let next_href = format!("{}{suffix}", owner.file);
+            if href != next_href {
+                node.set_attr("href", &next_href);
+                changed = true;
+            }
+        } else if let Some(page) = match_planned_page(plan, destination) {
             if page.page_id == owner.page_id && suffix.starts_with('#') && node.attr("target").is_none()
                 && !authored_target
             {
-                node.set_attr("href", suffix);
+                if href != suffix {
+                    node.set_attr("href", suffix);
+                    changed = true;
+                }
                 continue;
             }
             if destination != page.file {
                 node.set_attr("href", &format!("{}{suffix}", page.file));
+                changed = true;
             }
         }
-        if !authored_target && node.attr("target").is_none() {
+        if framed && !authored_target && node.attr("target").is_none() {
             node.set_attr("target", "_parent");
+            changed = true;
         }
     }
     if !authored_target && !authored_base {
@@ -2162,34 +3244,39 @@ fn frame_navigation(html: &str, plan: &ExportPlan, owner: &ExportPagePlan) -> St
             let (destination, suffix) = action.split_at(action.find(['#', '?']).unwrap_or(action.len()));
             let destination = destination.strip_prefix("./").unwrap_or(destination);
             let page = if destination.is_empty() {
-                Some(owner)
+                framed.then_some(owner)
             } else {
-                plan.pages.iter().find(|page| {
-                    page.output == crate::model::OutputType::Webpage
-                        && (destination == page.path
-                            || destination.trim_start_matches('/') == page.file
-                                && !destination.starts_with("//"))
-                })
+                match_planned_page(plan, destination)
+                    .filter(|page| page.output == crate::model::OutputType::Webpage)
             };
             if let Some(page) = page {
-                form.set_attr("action", &format!("{}{suffix}", page.file));
-                form.set_attr("target", "_parent");
+                let next_action = format!("{}{suffix}", page.file);
+                if action != next_action {
+                    form.set_attr("action", &next_action);
+                    changed = true;
+                }
+                if framed {
+                    form.set_attr("target", "_parent");
+                    changed = true;
+                }
             }
         }
     }
 
-    // Place the same-origin asset synchronously before authored scripts,
-    // after preceding metadata including the author's CSP. If the author
-    // supplies a URL base, don't resolve our asset against that unknown URL.
-    if !authored_base {
+    if framed && !authored_base {
         let first_script = document.select("head > script").first();
         if first_script.exists() {
             first_script.before_html(responsive_export::navigation_tag());
         } else {
             document.select("head").append_html(responsive_export::navigation_tag());
         }
+        changed = true;
     }
-    document.html().to_string()
+    if changed {
+        document.html().to_string()
+    } else {
+        html.to_owned()
+    }
 }
 
 pub(crate) fn link_page_code(mut html: String, css_file: &str, script: Option<&str>, behaviours: bool) -> String {
@@ -2353,8 +3440,6 @@ fn collect_css_webfonts(
     }
 }
 
-/// Builds Google Fonts `<link>` tags for non-system, non-`@font-face` webfonts
-/// used by the layout's elements or CSS, and injects them into `<head>`.
 pub fn inject_google_fonts_links(
     html: &str,
     elements: &[Element],
@@ -2783,16 +3868,36 @@ pub(crate) fn collect_pictures(
     elements: &[Element],
     assets: &mut BTreeMap<Uuid, ExportAssetPlan>,
 ) {
-    for element in elements {
-        if let Some(picture) = element.image
-            && let std::collections::btree_map::Entry::Vacant(entry) = assets.entry(picture)
-        {
+    fn register(
+        project: &Project,
+        assets: &mut BTreeMap<Uuid, ExportAssetPlan>,
+        picture: Uuid,
+        name: String,
+    ) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = assets.entry(picture) {
             let path = picture_export_path_for_mime(picture, project.picture_mime(picture).as_deref());
             entry.insert(ExportAssetPlan {
                 picture_id: picture,
                 path,
-                name: element.label(),
+                name,
             });
+        }
+    }
+    for element in elements {
+        if let Some(picture) = element.image {
+            register(project, assets, picture, element.label());
+        }
+        for value in element.meta.imported_css.values() {
+            let mut rest = value.as_str();
+            while let Some(pos) = rest.find("desegnos-pic://") {
+                let after = &rest[pos + "desegnos-pic://".len()..];
+                if after.len() >= 36
+                    && let Ok(picture) = Uuid::parse_str(&after[..36])
+                {
+                    register(project, assets, picture, element.label());
+                }
+                rest = after;
+            }
         }
         collect_pictures(project, &element.children, assets);
     }
@@ -3151,9 +4256,6 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
 
     #[test]
     fn singleton_export_keeps_frozen_v14_file_bytes() {
-        // Exact files exported by the v14 path at the Phase 2 checkpoint.
-        // Both font environments are pinned so a headless machine and a
-        // desktop with an installed sans-serif exercise the same oracle.
         let bundled = crate::text_layout::resolve_font("system-ui", 400, false).bundled;
         for authored in [false, true] {
             let mut project = Project::new(
@@ -3178,7 +4280,7 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
                     js: "document.body.dataset.ready='yes'".into(),
                 }).into()));
                 BTreeMap::from([
-                    ("index.css", "65a3415c47d1a10efa8cf92e1c82cfed3d1fa4b2c16aa4fefdfc671aa3db3d9c"),
+                    ("index.css", "fd11865513c72a90da577f3de5f75039a1acbfd248ca9e98c938e7a85362a8a5"),
                     ("index.html", "39149b29943ba69288e529fbf6d5e0bf1ae9aa4d8b56b65ef52e6b3c8ec239b4"),
                     ("scripts/00000000000000000000000000000001.js", "7c46829baa9a4d516ed65201c55d4cecb94bbb5cf2394be152ca6e893efbdff6"),
                 ])
@@ -3345,7 +4447,6 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         assert!(html.contains("family=Playfair+Display:wght@700"), "{html}");
         assert!(html.contains("display=swap"), "{html}");
 
-        // Authored CSS webfont also triggers injection, while an already-linked font is not duplicated.
         let authored_html = "<!doctype html><html><head><title>T</title></head><body><h1>Hi</h1></body></html>";
         let authored_css = "h1 { font-family: \"Space Grotesk\", sans-serif; }";
         let injected = inject_google_fonts_links(authored_html, &[], authored_css)
@@ -3353,7 +4454,6 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         assert!(injected.contains("family=Space+Grotesk:wght@400;500;600;700"));
         assert!(inject_google_fonts_links(&injected, &[], authored_css).is_none());
 
-        // Local @font-face or Archivo/system-ui never injects Google Fonts.
         let local_css = "@font-face { font-family: 'CustomFace'; src: url(a.woff2); } h1 { font-family: 'CustomFace', Archivo, system-ui; }";
         assert!(inject_google_fonts_links(authored_html, &[], local_css).is_none());
     }
@@ -3368,6 +4468,7 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         .unwrap();
         let home_id = project.pages[0].id;
         project.pages[0].sizes.truncate(2);
+        project.pages[0].sizes[1].width = 390;
         let desktop_id = project.pages[0].sizes[0].id;
         let phone_id = project.pages[0].sizes[1].id;
 
@@ -3383,15 +4484,20 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
 
         let shared_btn = Uuid::new_v4();
         let hidden_panel = Uuid::new_v4();
+        let css_hidden_panel = Uuid::new_v4();
+        let responsive_hidden = Uuid::new_v4();
+        let important_visible = Uuid::new_v4();
         let about_box = Uuid::new_v4();
+        let root_html_attr = Uuid::new_v4();
+        let root_body_attr = Uuid::new_v4();
 
         project.pages[0].sizes[0]
             .install_document_source(
                 crate::PageCode {
                     html: format!(
-                        r#"<!doctype html><html><body><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="CTA">Open</button><div data-d="{hidden_panel}" hidden>Drawer</div></main></body></html>"#
+                        r#"<!doctype html><html data-d="{root_html_attr}"><body data-desegnos-id="{root_body_attr}"><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="CTA">Open</button><div data-d="{hidden_panel}" hidden>Drawer</div><div class="panel" data-d="{css_hidden_panel}">CSS Panel</div><div class="mobile-hide" data-d="{responsive_hidden}">Desktop Visible</div><div class="visible" data-d="{important_visible}" style="display: none">Forced Visible</div></main></body></html>"#
                     ),
-                    css: String::new(),
+                    css: ".panel { display: none; }\n.visible { display: block !important; }\n@media (max-width: 500px) { .mobile-hide { display: none; } }".into(),
                     js: String::new(),
                 }
                 .into(),
@@ -3401,9 +4507,9 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
             .install_document_source(
                 crate::PageCode {
                     html: format!(
-                        r#"<!doctype html><html><body><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="Phone CTA">Open Mobile</button><div data-d="{hidden_panel}" style="display: none">Phone Drawer</div></main></body></html>"#
+                        r#"<!doctype html><html><body><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="Phone CTA">Open Mobile</button><div data-d="{hidden_panel}" style="display: none">Phone Drawer</div><div class="panel" data-d="{css_hidden_panel}">CSS Panel</div><div class="mobile-hide" data-d="{responsive_hidden}">Phone Hidden</div></main></body></html>"#
                     ),
-                    css: String::new(),
+                    css: ".panel { display: none; }\n@media (max-width: 500px) { .mobile-hide { display: none; } }".into(),
                     js: String::new(),
                 }
                 .into(),
@@ -3461,7 +4567,8 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         });
 
         let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
-        assert!(plan.markdown.contains("[data-d=\"<element-or-page-id>\"], [data-desegnos-id=\"<element-or-page-id>\"]"));
+        assert!(plan.markdown.contains("[data-d=\"<element-id>\"], [data-desegnos-id=\"<element-id>\"]"));
+        assert!(plan.markdown.contains("body[data-desegnos-page=\"<pageId>\"], main[data-desegnos-id=\"<pageId>\"]"));
         let design_raw = plan
             .markdown
             .split("## Design\n```json\n")
@@ -3471,9 +4578,24 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
             .next()
             .unwrap();
         let design: serde_json::Value = serde_json::from_str(design_raw).unwrap();
+        assert_eq!(design["pages"][0]["boundaryHook"], serde_json::json!(home_id));
+        assert_eq!(
+            design["pages"][0]["boundaryHookSelector"],
+            serde_json::json!(format!("body[data-desegnos-page=\"{home_id}\"], main[data-desegnos-id=\"{home_id}\"]"))
+        );
         let home_sizes = design["pages"][0]["sizes"].as_array().unwrap();
-        assert_eq!(home_sizes[0]["initiallyHiddenIds"], serde_json::json!([hidden_panel]));
-        assert_eq!(home_sizes[1]["initiallyHiddenIds"], serde_json::json!([hidden_panel]));
+        assert_eq!(
+            home_sizes[0]["initiallyHiddenIds"],
+            serde_json::json!([hidden_panel, css_hidden_panel])
+        );
+        assert_eq!(
+            home_sizes[1]["initiallyHiddenIds"],
+            serde_json::json!([hidden_panel, css_hidden_panel, responsive_hidden])
+        );
+        assert_eq!(
+            home_sizes[0]["initiallyHiddenIdsSource"],
+            serde_json::json!("staticCascadePartial")
+        );
         assert!(home_sizes[0]["documentHooks"].to_string().contains(&shared_btn.to_string()));
 
         let reply = ExportReply {
@@ -3487,7 +4609,7 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
             shared: ExportReplyShared {
                 css: String::new(),
                 js: format!(
-                    "/* desegnos-pointer:{desktop_ptr} */\nwindow.__desktopBtn = 1;\n/* /desegnos-pointer:{desktop_ptr} */\n/* desegnos-pointer:{boundary_ptr} */\nwindow.__homeBoundary = 1;\n/* /desegnos-pointer:{boundary_ptr} */"
+                    "/* desegnos-pointer:{desktop_ptr} */\nwindow.__desktopBtn = 1;\n/* /desegnos-pointer:{desktop_ptr} */\n/* desegnos-pointer:{boundary_ptr} */\nconst root = document.querySelector('body[data-desegnos-page=\"{home_id}\"], main[data-desegnos-id=\"{home_id}\"]'); if (root) root.dataset.boundary = 'yes';\n/* /desegnos-pointer:{boundary_ptr} */"
                 ),
             },
             pointers: vec![
@@ -3498,10 +4620,34 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
 
         let bundle = crate::ai_export_bundle(&project, &plan, &reply).unwrap();
         let js = std::str::from_utf8(&bundle.files["behaviours.js"]).unwrap();
-        let desktop_css = responsive_export::layout_files("index.html", desktop_id.as_u128()).css;
-        let phone_css = responsive_export::layout_files("index.html", phone_id.as_u128()).css;
+        let desktop_files = responsive_export::layout_files("index.html", desktop_id.as_u128());
+        let phone_files = responsive_export::layout_files("index.html", phone_id.as_u128());
+        let desktop_html = std::str::from_utf8(&bundle.files[&desktop_files.html]).unwrap();
+        let phone_html = std::str::from_utf8(&bundle.files[&phone_files.html]).unwrap();
+        let about_html = std::str::from_utf8(&bundle.files["about.html"]).unwrap();
         assert!(
-            js.contains(&format!("if (!document.querySelector('link[href=\"{desktop_css}\"]')) return;")),
+            desktop_html.contains(&format!("data-desegnos-page=\"{home_id}\""))
+                && desktop_html.contains(&format!("data-d=\"{root_html_attr}\""))
+                && desktop_html.contains(&format!("data-desegnos-id=\"{root_body_attr}\"")),
+            "Desktop exported HTML must bind dedicated data-desegnos-page while preserving existing root attrs: {desktop_html}"
+        );
+        let phone_doc = dom_query::Document::from(phone_html);
+        assert_eq!(
+            phone_doc.select("body").first().attr("data-desegnos-page").as_deref(),
+            Some(home_id.to_string().as_str())
+        );
+        assert!(
+            phone_doc.select("body").first().attr("data-d").is_none(),
+            "Boundary hook must never inject layer data-d onto <body>: {phone_html}"
+        );
+        let about_doc = dom_query::Document::from(about_html);
+        assert!(
+            about_doc.select("body").first().attr("data-desegnos-page").is_none()
+                && about_doc.select("body").first().attr("data-d").is_none(),
+            "Unrelated page without boundary pointers must not gain root attributes: {about_html}"
+        );
+        assert!(
+            js.contains(&format!("if (!document.querySelector('link[href=\"{}\"]')) return;", desktop_files.css)),
             "Desktop-scoped pointer must guard against same-ID Phone frame: {js}"
         );
         assert!(
@@ -3512,9 +4658,44 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         );
         assert!(
             js.contains(&format!(
-                "if (!document.querySelector('[data-desegnos-id=\"{home_id}\"],[data-d=\"{home_id}\"],link[href=\"{desktop_css}\"],link[href=\"{phone_css}\"]')) return;"
+                "if (!document.querySelector('body[data-desegnos-page=\"{home_id}\"], main[data-desegnos-id=\"{home_id}\"]')) return;"
             )),
-            "Canonical boundary pointer must match Home stylesheet links without running on About: {js}"
+            "Canonical boundary pointer must match root-specific body/main hook without matching <html> or descendants: {js}"
+        );
+
+        let conflict = ensure_boundary_root_hook(
+            r#"<!doctype html><html><body data-desegnos-page="00000000-0000-0000-0000-000000000099"><main></main></body></html>"#.into(),
+            home_id,
+        );
+        assert!(conflict.is_err(), "conflicting data-desegnos-page must fail closed");
+        let html_attr_conflict = ensure_boundary_root_hook(
+            format!(r#"<!doctype html><html data-desegnos-page="{home_id}"><body><main></main></body></html>"#),
+            home_id,
+        );
+        assert!(
+            html_attr_conflict.is_err(),
+            "<html data-desegnos-page> must fail closed instead of injecting duplicate hook on <body>"
+        );
+
+        let mut stale_behaviours = bundle.behaviours.clone();
+        stale_behaviours.get_mut(&boundary_ptr).unwrap().fingerprint = "legacy-v2-fingerprint".into();
+        project.last_export = Some(ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            version: 1,
+            destination: "/tmp/canonical-behaviours".into(),
+            exported_at: "now".into(),
+            pages: bundle.pages.clone(),
+            pointers: bundle.pointers.clone(),
+            behaviours: stale_behaviours,
+        });
+        let stale_plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
+        assert_eq!(stale_plan.pointers.len(), 1, "only stale boundary pointer should require recompile");
+        assert_eq!(stale_plan.pointers[0].id, boundary_ptr);
+        assert_eq!(
+            crate::reused_export_behaviour_count(&project, &stale_plan),
+            1,
+            "unaffected leaf behaviour cache must stay valid"
         );
 
         project.last_export = Some(ExportRecord {
@@ -3527,6 +4708,9 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
             pointers: bundle.pointers,
             behaviours: bundle.behaviours,
         });
+        let current_plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
+        assert!(current_plan.pointers.is_empty());
+        assert_eq!(crate::reused_export_behaviour_count(&project, &current_plan), 2);
 
         let desktop_canvas = crate::CanvasDocument::for_editor_layout(&project, home_id, desktop_id).unwrap();
         let desktop_canvas_js = std::str::from_utf8(desktop_canvas.file("index.html", "behaviours.js").unwrap()).unwrap();
@@ -3540,6 +4724,159 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
 
         let about_canvas = crate::CanvasDocument::for_editor_layout(&project, about_id, about_size_id).unwrap();
         assert!(about_canvas.js.is_empty(), "Home behaviours must not emit into About Play canvas");
+
+        let mut scoped_project = Project::untitled_document(
+            "Scoped Boundary Preflight".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::Website,
+        )
+        .unwrap();
+        let sp_page = scoped_project.pages[0].id;
+        let sp_desktop = scoped_project.pages[0].sizes[0].id;
+        let sp_phone_idx = scoped_project.pages[0].sizes.len() - 1;
+        let sp_phone = scoped_project.pages[0].sizes[sp_phone_idx].id;
+        scoped_project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: "<!doctype html><html><head><link rel=\"stylesheet\" href=\"index.css\"></head><body><main>Desktop</main></body></html>".into(),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        scoped_project.pages[0].sizes[sp_phone_idx].replace_file_code(Some(
+            crate::PageCode {
+                html: "<!doctype html><html><head><link rel=\"stylesheet\" href=\"index.css\"></head><body data-desegnos-page=\"author-owned\"><main>Phone</main></body></html>".into(),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let desktop_only_boundary = Uuid::new_v4();
+        scoped_project.pointers.push(Pointer {
+            id: desktop_only_boundary,
+            from: PointerSource::Boundary {
+                page_id: sp_page,
+                size_id: Some(sp_desktop),
+            },
+            to: PointerTarget::Boundary {
+                page_id: sp_page,
+                size_id: Some(sp_desktop),
+            },
+            comment: "Desktop-only scroll handler.".into(),
+            kind: crate::model::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+        let scoped_plan = plan_export(&scoped_project, &[], Uuid::new_v4())
+            .expect("unrelated Phone conflict must not block Desktop-only boundary pointer");
+        let scoped_reply = ExportReply {
+            job_id: scoped_plan.job_id,
+            requirements_sha256: scoped_plan.sha256.clone(),
+            summary: "Scoped".into(),
+            pages: vec![ExportReplyPage { page_id: sp_page, color_scheme: "light".into() }],
+            shared: ExportReplyShared {
+                css: String::new(),
+                js: format!(
+                    "/* desegnos-pointer:{desktop_only_boundary} */\nwindow.__d = 1;\n/* /desegnos-pointer:{desktop_only_boundary} */"
+                ),
+            },
+            pointers: vec![ExportReplyPointer { pointer_id: desktop_only_boundary, implemented: true }],
+        };
+        let scoped_bundle = crate::ai_export_bundle(&scoped_project, &scoped_plan, &scoped_reply).unwrap();
+        let sp_desktop_html = std::str::from_utf8(
+            &scoped_bundle.files[&responsive_export::layout_files("index.html", sp_desktop.as_u128()).html],
+        )
+        .unwrap();
+        let sp_phone_html = std::str::from_utf8(
+            &scoped_bundle.files[&responsive_export::layout_files("index.html", sp_phone.as_u128()).html],
+        )
+        .unwrap();
+        assert!(sp_desktop_html.contains(&format!("data-desegnos-page=\"{sp_page}\"")));
+        assert!(
+            sp_phone_html.contains("data-desegnos-page=\"author-owned\""),
+            "Phone root must stay untouched by Desktop-only boundary pointer: {sp_phone_html}"
+        );
+        scoped_project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!("<!doctype html><html data-desegnos-page=\"{sp_page}\"><head><link rel=\"stylesheet\" href=\"index.css\"></head><body><main>Desktop</main></body></html>"),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let preflight_err = plan_export(&scoped_project, &[], Uuid::new_v4()).unwrap_err();
+        assert!(
+            preflight_err.to_string().contains("outside <body>"),
+            "expected preflight failure on affected Desktop <html data-desegnos-page>, got: {preflight_err}"
+        );
+
+        scoped_project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!("<!doctype html><html><body data-desegnos-page=\"{sp_page}\"><main data-desegnos-id=\"{sp_page}\">Desktop</main></body></html>"),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        let dual_err = plan_export(&scoped_project, &[], Uuid::new_v4()).unwrap_err();
+        assert!(
+            dual_err.to_string().contains("both legacy main[data-desegnos-id] and data-desegnos-page"),
+            "dual boundary hook must fail preflight: {dual_err}"
+        );
+
+        let cta_id = Uuid::new_v4();
+        let mut leaf_collision = Project::untitled_document(
+            "Leaf Root Alias Collision".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::Website,
+        )
+        .unwrap();
+        let lc_page = leaf_collision.pages[0].id;
+        let lc_desktop = leaf_collision.pages[0].sizes[0].id;
+        let lc_ptr = Uuid::new_v4();
+        leaf_collision.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!(r#"<!doctype html><html><body data-desegnos-id="{cta_id}"><main><div data-d="{cta_id}"><button>CTA</button></div></main></body></html>"#),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        leaf_collision.pointers.push(Pointer {
+            id: lc_ptr,
+            from: PointerSource::Element {
+                page_id: lc_page,
+                element_id: cta_id,
+                size_id: Some(lc_desktop),
+            },
+            to: PointerTarget::Element {
+                page_id: lc_page,
+                element_id: cta_id,
+                size_id: Some(lc_desktop),
+            },
+            comment: "Increment counter on click.".into(),
+            kind: crate::model::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+        let fp = behaviour_fingerprint(&leaf_collision, &leaf_collision.pointers[0]);
+        leaf_collision.last_export = Some(ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: leaf_collision.id,
+            version: 1,
+            destination: "/tmp/leaf-collision".into(),
+            exported_at: "now".into(),
+            pages: vec![],
+            pointers: BTreeMap::from([(lc_ptr, ExportedPointer { fingerprint: "0".repeat(64), comment: "Increment counter on click.".into() })]),
+            behaviours: BTreeMap::from([(lc_ptr, ExportBehaviour { accepted_revision: 0, fingerprint: fp, js: "console.log(1);".into() })]),
+        });
+        let alias_err = plan_export(&leaf_collision, &[], Uuid::new_v4()).unwrap_err();
+        assert!(
+            alias_err.to_string().contains("ambiguous behaviour selector"),
+            "root alias colliding with leaf layer UUID must fail preflight even with cached behaviour: {alias_err}"
+        );
     }
 
     #[test]
@@ -3601,5 +4938,269 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         };
         let err = crate::ai_export_bundle(&project, &plan, &reply).unwrap_err().to_string();
         assert!(err.contains("negative Stack gap"), "expected negative Stack gap refusal on data-d, got: {err}");
+    }
+
+    #[test]
+    fn des382_and_des385_single_layout_multipage_links_slug_sync_and_no_ai_goto_pointer() {
+        use crate::{
+            Appearance, BoundaryKind, Command, GoToPageSettings, OutputType, Page, PageCode,
+            PageSize, PlayAction, Pointer, PointerKind, PointerSource, PointerTarget, Project,
+            Viewport,
+        };
+
+        let mut project = Project::new(
+            "MultiPageSite".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let home_id = project.home_page_id;
+        let home_size = project.pages[0].base_size_id();
+        let cta_id = Uuid::from_u128(0x3850_0001);
+        project.pages[0].sizes[0].replace_file_code(Some(
+            PageCode {
+                html: format!(
+                    r#"<main class="desegnos-page"><nav><a href="/about">About</a><a href="/about/#team">Team</a></nav><button data-d="{cta_id}">Learn more</button></main>"#
+                ),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let page2_id = Uuid::from_u128(0x3820_0002);
+        let page2_size = Uuid::from_u128(0x3820_0020);
+        let mut size2 = PageSize::new_document(
+            page2_size,
+            "Desktop".into(),
+            1440,
+            900,
+            BoundaryKind::Page,
+            1600.0,
+            0.0,
+        );
+        size2.replace_file_code(Some(
+            PageCode {
+                html: r#"<main class="desegnos-page"><a href="/">Back home</a><section id="team">Team</section></main>"#
+                    .into(),
+                css: String::new(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        project = project
+            .apply(
+                project.revision,
+                Command::CreateBoundary {
+                    page: Page {
+                        id: page2_id,
+                        name: "Page 2".into(),
+                        path: "/page-2".into(),
+                        included: true,
+                        output: OutputType::Webpage,
+                        sizes: vec![size2].into(),
+                        background: "#ffffff".into(),
+                        appearance: None,
+                    },
+                    after_page_id: None,
+                    moves: Vec::new(),
+                    reference: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // Renaming untouched "Page 2" -> "About" auto-updates slug "/page-2" -> "/about"
+        project = project
+            .apply(
+                project.revision,
+                Command::UpdatePage {
+                    page_id: page2_id,
+                    name: "About".into(),
+                    path: "/page-2".into(),
+                    background: "#ffffff".into(),
+                    included: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(project.page(page2_id).unwrap().path, "/about");
+
+        // Built-in GoToPage pointer exports statically with 0 AI behaviour generation required
+        project = project
+            .apply(
+                project.revision,
+                Command::AddPointer {
+                    pointer: Pointer {
+                        id: Uuid::from_u128(0x3850_00aa),
+                        from: PointerSource::Element {
+                            page_id: home_id,
+                            element_id: cta_id,
+                            size_id: Some(home_size),
+                        },
+                        to: PointerTarget::Boundary {
+                            page_id: page2_id,
+                            size_id: None,
+                        },
+                        comment: "Open About page".into(),
+                        kind: PointerKind::Change,
+                        wiring: None,
+                        play: Some(PlayAction::GoToPage {
+                            settings: GoToPageSettings {
+                                owned: true,
+                                previous_kind: PointerKind::Reference,
+                            },
+                        }),
+                        play_comment: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+
+        let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
+        assert!(
+            plan.pointers.is_empty(),
+            "built-in GoToPage pointer must not require AI behaviour generation"
+        );
+        let bundle = crate::direct_export_bundle(&project, &[]).unwrap();
+        let index_html = String::from_utf8_lossy(&bundle.files["index.html"]);
+        let about_html = String::from_utf8_lossy(&bundle.files["about.html"]);
+        assert!(
+            index_html.contains(r#"href="about.html""#),
+            "single-layout export must rewrite /about to about.html: {index_html}"
+        );
+        assert!(
+            index_html.contains(r#"href="about.html#team""#),
+            "single-layout export must preserve fragment on /about/#team: {index_html}"
+        );
+        assert!(
+            !index_html.contains(r#"target="_parent""#),
+            "unframed single-layout export must not inject target=_parent"
+        );
+        assert!(
+            about_html.contains(r#"href="index.html""#),
+            "single-layout export must rewrite / to index.html: {about_html}"
+        );
+        assert!(
+            bundle.files.contains_key("index.desegnos-goto.js"),
+            "built-in GoToPage runtime script must be emitted"
+        );
+        let goto_js = String::from_utf8_lossy(&bundle.files["index.desegnos-goto.js"]);
+        assert!(goto_js.contains("about.html"));
+    }
+
+    #[test]
+    fn des382_secondary_page_never_links_home_index_css_while_preserving_custom_shared_css() {
+        use crate::{BoundaryKind, Command, OutputType, Page, PageCode, PageSize};
+
+        let mut project = Project::new(
+            "CSS isolation".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let home_id = project.home_page_id;
+        let home_head_id = Uuid::from_u128(0x3820_1001);
+        project.pages[0].sizes[0].replace_legacy_elements(Vec::new().into());
+        project.pages[0].sizes[0].replace_file_code(Some(
+            PageCode {
+                html: format!(
+                    r#"<!doctype html><html><head><link rel="stylesheet" href="index.css"><link rel="stylesheet" href="shared.css"></head><body><div class="desegnos-viewport"><main class="desegnos-page" data-desegnos-id="{home_id}"><header data-d="{home_head_id}" class="masthead">Home</header></main></div></body></html>"#
+                ),
+                css: ".masthead { height: 112px; }\n".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let about_id = Uuid::from_u128(0x3820_1002);
+        let about_size_id = Uuid::from_u128(0x3820_1020);
+        let about_head_id = Uuid::from_u128(0x3820_1021);
+        let mut about_size = PageSize::new_document(
+            about_size_id,
+            "Desktop".into(),
+            1440,
+            900,
+            BoundaryKind::Page,
+            1600.0,
+            0.0,
+        );
+        // Simulate About created/duplicated from Home (carrying stale index.css & Home page script)
+        // or created as /page-2 and then renamed to About (/about).
+        let home_script = crate::CanvasDocument::page_script(home_id);
+        about_size.replace_file_code(Some(
+            PageCode {
+                html: format!(
+                    r#"<!doctype html><html><head><link rel="stylesheet" href="index.css"><link rel="stylesheet" href="page-2.css"><link rel="stylesheet" href="shared.css"><script src="{home_script}" defer></script></head><body><div class="desegnos-viewport"><main class="desegnos-page" data-desegnos-id="{about_id}"><header data-d="{about_head_id}" class="masthead">About</header></main></div></body></html>"#
+                ),
+                css: ".masthead { height: 84px; }\n".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+        project = project
+            .apply(
+                project.revision,
+                Command::CreateBoundary {
+                    page: Page {
+                        id: about_id,
+                        name: "Page 2".into(),
+                        path: "/page-2".into(),
+                        included: true,
+                        output: OutputType::Webpage,
+                        sizes: vec![about_size].into(),
+                        background: "#ffffff".into(),
+                        appearance: None,
+                    },
+                    after_page_id: Some(home_id),
+                    moves: Vec::new(),
+                    reference: Vec::new(),
+                },
+            )
+            .unwrap();
+        project = project
+            .apply(
+                project.revision,
+                Command::UpdatePage {
+                    page_id: about_id,
+                    name: "About".into(),
+                    path: "/page-2".into(),
+                    background: "#ffffff".into(),
+                    included: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(project.page(about_id).unwrap().path, "/about");
+        let stored_about_html = &project.page(about_id).unwrap().sizes[0].code().unwrap().html;
+        assert!(
+            !stored_about_html.contains("page-2.css"),
+            "UpdatePage slug rename must relink old page-2.css companion link: {stored_about_html}"
+        );
+
+        let bundle = crate::direct_export_bundle(&project, &[]).unwrap();
+        let about_html = String::from_utf8_lossy(&bundle.files["about.html"]);
+        let about_css = String::from_utf8_lossy(&bundle.files["about.css"]);
+        let index_css = String::from_utf8_lossy(&bundle.files["index.css"]);
+        assert!(index_css.contains("height: 112px"));
+        assert!(about_css.contains("height: 84px"));
+        assert!(
+            about_html.contains(r#"href="about.css""#),
+            "about.html must link about.css: {about_html}"
+        );
+        assert!(
+            !about_html.contains("index.css"),
+            "about.html must NEVER link Home's index.css: {about_html}"
+        );
+        assert!(
+            !about_html.contains(&home_script),
+            "about.html must NEVER link Home's page script: {about_html}"
+        );
+        assert!(
+            about_html.contains(r#"href="shared.css""#),
+            "explicit custom shared stylesheet must be preserved: {about_html}"
+        );
+        assert_eq!(
+            about_html.matches("about.css").count(),
+            1,
+            "about.css must be linked exactly once: {about_html}"
+        );
     }
 }

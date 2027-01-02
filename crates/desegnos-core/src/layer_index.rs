@@ -1,11 +1,8 @@
-//! Document-order edit metadata, never a second source of layout geometry or paint.
 use crate::{Error, Result};
-use dom_query::{Document, NodeRef};
+use dom_query::NodeRef;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Use this only when a historical author already uses the old name
-/// attribute for CSS or scripting. Retaining its spelling would repaint it.
 pub(crate) const ISOLATED_EDITOR_LABEL: &str = "data-desegnos-editor-label";
 pub(crate) const ISOLATED_EDITOR_LOCK: &str = "data-desegnos-editor-lock";
 pub(crate) const ISOLATED_EDITOR_KIND: &str = "data-desegnos-editor-kind";
@@ -13,19 +10,16 @@ pub(crate) const ISOLATED_EDITOR_VISIBLE: &str = "data-desegnos-editor-visible";
 pub(crate) const LOGICAL_GROUP_HIDDEN: &str = "data-desegnos-logical-hidden";
 pub(crate) const NATIVE_SWAP_PAINT: &str = "data-desegnos-native-swap-paint";
 
-/// Editor-only membership for legacy groups whose real DOM roots remain
-/// independent within a common tagged ancestor. No paint or geometry is stored here.
 pub type LogicalGroups = BTreeMap<Uuid, Vec<Uuid>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerIndexEntry {
     pub id: Uuid,
     pub parent: Option<Uuid>,
-    /// Immediate tagged DOM parent. Unlike editor/nearest tagged ancestry,
-    /// an untagged intervening element is not treated as this layer's parent.
     pub dom_parent: Option<Uuid>,
     pub children: Vec<Uuid>,
     pub tag: String,
+    pub virtual_group: bool,
     pub(crate) legacy_runtime_hook: bool,
     pub(crate) input_type: Option<String>,
     pub owned_textarea: bool,
@@ -36,13 +30,9 @@ pub struct LayerIndexEntry {
     pub(crate) isolated_name: bool,
     pub html_hidden: bool,
     pub(crate) hide_logical_members: bool,
-    /// Provenance for a checked native Play paint transfer across layouts.
     pub native_swap_paint: bool,
-    /// Optional pivot modifier is active even when its CSS value is center.
     pub transform_pivot_enabled: bool,
-    /// A physical clipping wrapper owns fixed geometry, not a fit-to-child union.
     pub mask_frame: bool,
-    /// A bundled icon is one real SVG layer, not a synthetic Pen path.
     pub ui_icon:bool,
     pub compound_vector:bool,
     pub parametric_shape:Option<String>,
@@ -54,21 +44,17 @@ pub struct LayerIndexEntry {
     pub url: Option<String>,
     pub(crate) embed_page: Option<Uuid>,
     pub(crate) embed_file: Option<String>,
-    /// A plain authored remote iframe, without inline source or managed routing.
     pub direct_remote_embed: bool,
-    /// Inline author content with no competing URL or sandbox permissions.
     pub(crate) inline_sandboxed_embed: bool,
     pub image_source: Option<String>,
     pub(crate) alt_text: Option<String>,
     pub(crate) link_new_tab: bool,
-    /// None denotes a legacy layer whose lock state has not been authored.
     pub editor_locked: Option<bool>,
     pub(crate) isolated_lock: bool,
+    pub aspect_ratio_locked: bool,
 }
 
 impl LayerIndexEntry {
-    /// Text shown by Properties belongs to the unique owned control, never
-    /// to a surrounding label, caption, or option list.
     pub fn property_control_text(&self, kind: &crate::ElementKind) -> Option<&str> {
         use crate::ElementKind;
         match kind {
@@ -80,9 +66,6 @@ impl LayerIndexEntry {
         }
     }
 
-    /// Inline text edits target the rendered layer itself. A control owned
-    /// by a wrapper is changed through Properties, never by replacing its
-    /// visible label; a select likewise edits its choice, not option text.
     pub fn control_text_is_property_only(&self, kind: &crate::ElementKind) -> bool {
         use crate::ElementKind;
         match kind {
@@ -105,9 +88,6 @@ pub struct LayerIndex {
     editor_parents: BTreeMap<Uuid, Uuid>,
 }
 
-/// Non-rendering editor properties for legacy hooks whose HTML attributes
-/// are part of the author's CSS or script contract. None leaves that property
-/// DOM-derived; an empty label is an explicit editor-side clear.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrivateLayerProperties {
@@ -119,10 +99,21 @@ pub struct PrivateLayerProperties {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
-    // Logical memberships are editor-only. This mask lets an explicit
-    // group visibility edit preserve legacy author-observed DOM attributes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio_locked: Option<bool>,
+}
+
+impl PrivateLayerProperties {
+    pub fn is_empty(&self) -> bool {
+        self.label.is_none()
+            && self.locked.is_none()
+            && self.kind.is_none()
+            && self.visible.is_none()
+            && self.logical_hidden.is_none()
+            && self.aspect_ratio_locked.is_none()
+    }
 }
 
 pub type PrivateLayerMetadata = BTreeMap<Uuid, PrivateLayerProperties>;
@@ -135,7 +126,7 @@ impl LayerIndex {
     pub(crate) fn parse_with_editor(
         html: &str, groups: &LogicalGroups, metadata: &PrivateLayerMetadata,
     ) -> Result<Self> {
-        let document = Document::from(html);
+        let document = crate::page_code::cached_dom_for_html(html);
         let mut index = Self::default();
         let mut owned_frames = BTreeMap::new();
         for frame in document.select("body iframe").nodes() {
@@ -204,9 +195,6 @@ impl LayerIndex {
             let media_kind = if matches!(tag.as_str(),"audio"|"video") { Some(tag.as_str()) }
                 else { editor_kind.as_deref().filter(|kind|matches!(*kind,"audio"|"video")) };
             let media = media_kind.and_then(|kind|unique_owned_semantic_node(*node,kind));
-            // Old wrapper hooks may not have an editor kind yet. Migration
-            // can query the owned frame's capabilities, but ordinary layers
-            // must not acquire a link from an iframe they merely contain.
             let frame = owned_frames.get(&node.id).copied().flatten();
             let expose_frame_url = tag == "iframe" || editor_kind.as_deref() == Some("embed");
             let snippet = (tag == "pre" || editor_kind.as_deref() == Some("code"))
@@ -236,6 +224,7 @@ impl LayerIndex {
                 dom_parent,
                 children: Vec::new(),
                 tag,
+                virtual_group: false,
                 legacy_runtime_hook: node.has_attr("data-desegnos-id"),
                 input_type: input.map(|input| input.attr("type")
                     .map_or_else(|| "text".into(), |value| value.to_ascii_lowercase())),
@@ -296,10 +285,6 @@ impl LayerIndex {
                     frame.has_attr("srcdoc") && frame.attr("src").is_none_or(|src|
                         src.trim().is_empty() || crate::limits::validate_http_url(&src).is_ok())
                     && !frame.has_attr("data-desegnos-embed-src") && !frame.has_attr("data-desegnos-embed-page")
-                    // Existing script/form srcdoc stays an opaque-origin
-                    // sandbox with precisely its original permissions.
-                    // Neither migration nor the URL inspector grants new
-                    // permissions or substitutes an external frame address.
                     && frame.attr("sandbox").is_some_and(|permissions|
                         permissions.split_ascii_whitespace().all(|permission|
                             permission.eq_ignore_ascii_case("allow-scripts")
@@ -314,6 +299,9 @@ impl LayerIndex {
                         _ => None,
                     })),
                 isolated_lock: node.has_attr(ISOLATED_EDITOR_LOCK),
+                aspect_ratio_locked: private
+                    .and_then(|props| props.aspect_ratio_locked)
+                    .unwrap_or(false),
             };
             if index.by_id.insert(id, entry).is_some() {
                 return Err(Error(format!(
@@ -330,32 +318,33 @@ impl LayerIndex {
                 index.roots.push(id);
             }
         }
+        let mut virtual_groups = Vec::new();
         for (&group, members) in groups {
-            let Some(owner) = index.get(group) else {
-                return Err(Error(format!("Logical group {group} has no document hook.")));
-            };
-            if owner.tag != "div" || owner.editor_kind.as_deref() != Some("group")
-                || !owner.children.is_empty() || !owner.text.trim().is_empty()
-                || owner.url.is_some() || members.is_empty() || members.len() > 32
-            {
-                return Err(Error(format!("Logical group {group} needs an empty Group hook and 1–32 members.")));
-            }
-            let owner_parent = owner.parent;
-            for &member in members {
-                let Some(entry) = index.get(member) else {
-                    return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
-                };
-                if owner_parent != entry.parent
-                    || index.editor_parents.insert(member, group).is_some()
+            if let Some(owner) = index.get(group) {
+                if owner.tag != "div" || owner.editor_kind.as_deref() != Some("group")
+                    || !owner.children.is_empty() || !owner.text.trim().is_empty()
+                    || owner.url.is_some() || members.is_empty() || members.len() > crate::limits::MAX_ELEMENTS
                 {
+                    return Err(Error(format!("Logical group {group} needs an empty Group hook and valid members.")));
+                }
+            } else {
+                if members.is_empty() || members.len() > crate::limits::MAX_ELEMENTS {
+                    return Err(Error(format!("Logical group {group} needs valid members.")));
+                }
+                virtual_groups.push(group);
+            }
+            for &member in members {
+                if member == group {
+                    return Err(Error("Logical group ancestry is cyclic or too deep.".into()));
+                }
+                if index.get(member).is_none() && !groups.contains_key(&member) {
+                    return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
+                }
+                if index.editor_parents.insert(member, group).is_some() {
                     return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
                 }
             }
         }
-        // Logical edges connect independent physical paint roots sharing a
-        // tagged ancestor; untagged author wrappers must stay in place.
-        // Validate each logical chain before any projection follows it; a multi-group
-        // cycle would otherwise have no root and silently lose all its art.
         for &member in index.editor_parents.keys() {
             let mut current = member;
             let mut seen = BTreeSet::new();
@@ -366,12 +355,112 @@ impl LayerIndex {
                 current = parent;
             }
         }
+        let mut remaining_virtual = virtual_groups;
+        while !remaining_virtual.is_empty() {
+            let mut progressed = false;
+            let mut next_round = Vec::new();
+            for group in remaining_virtual {
+                let members = &groups[&group];
+                if !members.iter().all(|member| index.by_id.contains_key(member)) {
+                    next_round.push(group);
+                    continue;
+                }
+                let first = &index.by_id[&members[0]];
+                let common_parent = first.parent;
+                let first_dom_parent = first.dom_parent;
+                if !members.iter().all(|member| index.by_id[member].parent == common_parent) {
+                    return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
+                }
+                let common_dom_parent = if members.iter().all(|member| index.by_id[member].dom_parent == first_dom_parent) {
+                    first_dom_parent
+                } else {
+                    common_parent
+                };
+                let private = metadata.get(&group);
+                let entry = LayerIndexEntry {
+                    id: group,
+                    parent: common_parent,
+                    dom_parent: common_dom_parent,
+                    children: Vec::new(),
+                    tag: String::new(),
+                    virtual_group: true,
+                    legacy_runtime_hook: false,
+                    input_type: None,
+                    owned_textarea: false,
+                    owned_media: None,
+                    option_count: None,
+                    options: Vec::new(),
+                    name: private.and_then(|props| props.label.as_ref())
+                        .filter(|label| !label.is_empty()).cloned(),
+                    isolated_name: false,
+                    html_hidden: private.and_then(|props| props.visible).is_some_and(|v| !v),
+                    hide_logical_members: private.and_then(|props| props.logical_hidden).unwrap_or(false),
+                    native_swap_paint: false,
+                    transform_pivot_enabled: false,
+                    mask_frame: false,
+                    ui_icon: false,
+                    compound_vector: false,
+                    parametric_shape: None,
+                    stroke_box_align: false,
+                    editor_kind: Some(private.and_then(|props| props.kind.clone()).unwrap_or_else(|| "group".into())),
+                    isolated_kind: false,
+                    code_language: None,
+                    text: String::new(),
+                    url: None,
+                    embed_page: None,
+                    embed_file: None,
+                    direct_remote_embed: false,
+                    inline_sandboxed_embed: false,
+                    image_source: None,
+                    alt_text: None,
+                    link_new_tab: false,
+                    editor_locked: private.and_then(|props| props.locked),
+                    isolated_lock: false,
+                    aspect_ratio_locked: private
+                        .and_then(|props| props.aspect_ratio_locked)
+                        .unwrap_or(false),
+                };
+                index.by_id.insert(group, entry);
+                let member_set: BTreeSet<Uuid> = members.iter().copied().collect();
+                let order_pos = index.order.iter().rposition(|id| member_set.contains(id))
+                    .map_or(index.order.len(), |pos| pos + 1);
+                index.order.insert(order_pos, group);
+                if let Some(parent_id) = common_parent {
+                    if let Some(parent_entry) = index.by_id.get_mut(&parent_id) {
+                        let child_pos = parent_entry.children.iter().rposition(|id| member_set.contains(id))
+                            .map_or(parent_entry.children.len(), |pos| pos + 1);
+                        parent_entry.children.insert(child_pos, group);
+                    }
+                } else {
+                    let root_pos = index.roots.iter().rposition(|id| member_set.contains(id))
+                        .map_or(index.roots.len(), |pos| pos + 1);
+                    index.roots.insert(root_pos, group);
+                }
+                progressed = true;
+            }
+            if !progressed {
+                return Err(Error("Logical group ancestry is cyclic or too deep.".into()));
+            }
+            remaining_virtual = next_round;
+        }
+        for (&group, members) in groups {
+            let owner = &index.by_id[&group];
+            if !owner.virtual_group {
+                let owner_parent = owner.parent;
+                for &member in members {
+                    let Some(entry) = index.get(member) else {
+                        return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
+                    };
+                    if owner_parent != entry.parent {
+                        return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
+                    }
+                }
+            }
+        }
         index.logical_groups = groups.clone();
         Ok(index)
     }
 
-    /// Editor ancestry for logical groups. The public entry parent and children
-    /// remain physical DOM ancestry for transforms, CSS and fragment extraction.
     pub fn editor_parent(&self, id: Uuid) -> Option<Uuid> {
         self.editor_parents.get(&id).copied().or_else(|| self.get(id)?.parent)
     }
@@ -380,8 +469,6 @@ impl LayerIndex {
         self.logical_groups.get(&group).map(Vec::as_slice)
     }
 
-    /// Includes the anchor and all nested logical members, but not actual
-    /// DOM descendants of physical children. Each is a separate paint root.
     pub fn logical_paint_roots(&self, root: Uuid) -> Vec<Uuid> {
         let mut roots = Vec::new();
         let mut pending = vec![root];
@@ -406,8 +493,6 @@ impl LayerIndex {
         Ok(seen)
     }
 
-    /// Old hidden anchors did not hide physical siblings. An explicit
-    /// visibility edit enables that behavior without rewriting child state.
     pub fn hides_logical_members(&self, id: Uuid) -> bool {
         self.logical_members(id).is_some() && self.get(id)
             .is_some_and(|entry| entry.html_hidden && entry.hide_logical_members)
@@ -434,7 +519,6 @@ impl LayerIndex {
         &self.order
     }
 
-    /// Untagged authored iframes are dependencies too; they aren't editor layers.
     pub fn embeds_page(&self, page: &crate::Page) -> bool {
         let file = crate::page_file(page);
         self.embedded_pages.contains(&page.id) || self.iframe_sources.iter().any(|source| {
@@ -469,13 +553,13 @@ pub(crate) fn unique_owned_semantic_node<'a>(node: NodeRef<'a>, tag: &str) -> Op
     candidates.next().is_none().then_some(first)
 }
 
-// Do not treat text in a child layer, script, or SVG defs as the
-// parent layer's own editable string.
 fn editor_text(node: &NodeRef<'_>) -> String {
     fn visit(node: &NodeRef<'_>, result: &mut String) {
         for child in node.children_it(false) {
             if child.is_text() {
                 result.push_str(&child.text());
+            } else if child.node_name().as_deref() == Some("br") {
+                result.push('\n');
             } else if !is_inert(&child) && !child.has_attr("data-d")
                 && !child.has_attr("data-desegnos-id") {
                 visit(&child, result);
@@ -494,17 +578,26 @@ fn is_inert(node: &NodeRef<'_>) -> bool {
     )
 }
 
-fn is_layer_node(node: &NodeRef<'_>) -> bool {
+pub(crate) fn is_layer_node(node: &NodeRef<'_>) -> bool {
     if is_inert(node) {
         return false;
     }
-    // The generated page viewport carries the page ID, not an artwork layer ID.
-    !((node.node_name().as_deref() == Some("main")
-        && node.has_class("desegnos-page")
+    if matches!(node.node_name().as_deref(), Some("html" | "body" | "head")) {
+        return false;
+    }
+    if node.has_class("desegnos-viewport")
         && node
             .parent()
-            .is_some_and(|parent| parent.has_class("desegnos-viewport")))
-        || matches!(node.node_name().as_deref(), Some("html" | "body" | "head")))
+            .is_some_and(|parent| parent.node_name().as_deref() == Some("body"))
+    {
+        return false;
+    }
+    !(matches!(node.node_name().as_deref(), Some("main" | "div"))
+        && node.has_class("desegnos-page")
+        && node.parent().is_some_and(|parent| {
+            parent.has_class("desegnos-viewport")
+                || parent.node_name().as_deref() == Some("body")
+        }))
 }
 
 pub(crate) fn layer_hook(node: &NodeRef<'_>) -> Result<Option<Uuid>> {

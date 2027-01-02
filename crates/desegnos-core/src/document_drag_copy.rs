@@ -1,5 +1,3 @@
-//! Prepared source-only duplication. IDs and clipboard rewrites are fixed once;
-//! only the measured parent-local offset changes during the pointer gesture.
 use crate::{Command, DocumentPlacement, Error, PageCode, Project, Result, SharedPageCode};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -15,12 +13,37 @@ pub struct DocumentDragCopyPlan {
 }
 
 impl Project {
+    pub fn html_layer_is_direct_child_of_page_root(html: &str, id: Uuid) -> bool {
+        crate::element_edit::html_node_is_direct_child_of_page_root(html, id)
+    }
+
     pub fn prepare_document_drag_copy(
         &self,
         page: Uuid,
         size: Uuid,
         parent: Option<Uuid>,
         source_ids: &[Uuid],
+    ) -> Result<DocumentDragCopyPlan> {
+        self.prepare_document_drag_copy_inner(page, size, parent, source_ids, false)
+    }
+
+    pub fn prepare_document_drag_copy_to_page_root(
+        &self,
+        page: Uuid,
+        size: Uuid,
+        parent: Option<Uuid>,
+        source_ids: &[Uuid],
+    ) -> Result<DocumentDragCopyPlan> {
+        self.prepare_document_drag_copy_inner(page, size, parent, source_ids, true)
+    }
+
+    fn prepare_document_drag_copy_inner(
+        &self,
+        page: Uuid,
+        size: Uuid,
+        parent: Option<Uuid>,
+        source_ids: &[Uuid],
+        to_page_root: bool,
     ) -> Result<DocumentDragCopyPlan> {
         let layout = self
             .page(page)?
@@ -65,21 +88,20 @@ impl Project {
             ));
         }
         let targets: Vec<_> = source_ids.iter().map(|&id| (page, size, id)).collect();
-        // This checked drag never leaves the live project. Reuse its image
-        // bytes without encoding them into a transferable clipboard payload.
         let bundle = self
             .capture_authored_copy_with_assets(&targets, false)?
             .ok_or_else(|| Error("This artwork has no copyable document source.".into()))?;
-        // Grouped clipboard fragments are ordered by the real DOM, not
-        // by the order in which the editor selection was assembled.
         let ordered_source = Self::authored_clipboard_selection(&bundle);
         if ordered_source.len() != ids.len()
             || ordered_source.iter().copied().collect::<BTreeSet<_>>() != ids
         {
             return Err(Error("Alt-drag distinct complete groups or ordinary sibling layers.".into()));
         }
-        let (commands, roots) =
-            self.plan_authored_paste_at(&bundle, page, size, parent, [0., 0.])?;
+        let (commands, roots) = if to_page_root {
+            self.plan_authored_paste_at_page_root(&bundle, page, size)?
+        } else {
+            self.plan_authored_paste_at(&bundle, page, size, parent, [0., 0.])?
+        };
         let [
             Command::RestoreAuthoredCut {
                 html,
@@ -113,12 +135,9 @@ impl Project {
             js: js
                 .as_ref()
                 .map_or_else(|| source.js.clone(), |draft| draft.text.clone()),
-        }).with_private_layer_metadata(metadata)?.with_logical_groups(memberships)?
+        }).with_editor_metadata(memberships, metadata)?
             .with_dormant_layers(archives)?;
 
-        // In-flow copies can shift siblings before they are translated and
-        // copying a nested authored layer under the wrong HTML wrapper can
-        // change its position even at zero offset. Don't offer a false preview.
         let document = dom_query::Document::from(copied.html.as_str());
         let actual_parent = |id: Uuid| {
             let selected =
@@ -170,6 +189,13 @@ impl Project {
             }
         }
         if layers.iter().any(|&(id, copy)| {
+            if index.get(id).is_some_and(|e| e.virtual_group) {
+                return false;
+            }
+            if to_page_root && ordered_source.contains(&id) {
+                return copy_index.get(copy).is_none_or(|entry| entry.parent.is_some())
+                    || !crate::element_edit::html_node_is_direct_child_of_page_root(&copied.html, copy);
+            }
             let from = actual_parent(id);
             from.is_none() || from != actual_parent(copy)
         }) || motion_pairs.iter().any(|&(id, _)| !stable_position(before_paint.get(&id)))
@@ -198,7 +224,6 @@ impl Project {
                     if from == to {
                         continue;
                     }
-                    // A copied vector clip has an isolated URL and retains its exact path.
                     let own_clip = |value: &str, id| {
                         let value = crate::css_ast::strip_css_important(value).trim();
                         value
@@ -297,9 +322,12 @@ impl DocumentDragCopyPlan {
         &self.roots
     }
 
-    /// Physical source/copy pairs, distinct from the selected copied roots.
     pub fn motion_pairs(&self) -> &[(Uuid, Uuid)] {
         &self.motion_pairs
+    }
+
+    pub fn source_is_direct_child_of_page_root(&self, id: Uuid) -> bool {
+        crate::element_edit::html_node_is_direct_child_of_page_root(&self.source.html, id)
     }
 
     pub fn contains_copy(&self, id: Uuid) -> bool {

@@ -69,7 +69,6 @@ im=Image.open(sys.argv[1]).convert('RGB');l,t,r,b=map(int,sys.argv[2:]);points=[
  await library('menu');const menuRegion=await search('hamburger');await seek('Menu','hamburger-result',menuRegion);await key('Return');await delay(450);
  const menu=world(230,170);await click(menu.x,menu.y);await delay(500);let one=await save();assert.match(source(one).h,/data-d-icon="lucide:menu"/);
  assert.equal(source(one).h.match(/data-d-icon=/g).length,1);await shot('menu-inserted');
- // Fresh search from the other public entry point, with a mouse arm and drag placement.
  await library('star','assets');const starRegion=await search('star');await at(await seek('Star','star-result',starRegion));await delay(350);
  const a=world(360,170),b=world(510,320);await input({action:'drag',from:a,to:b});await delay(650);
  let two=await save();assert.match(source(two).h,/data-d-icon="lucide:star"/);assert.equal(source(two).h.match(/data-d-icon=/g).length,2);
@@ -84,7 +83,6 @@ im=Image.open(sys.argv[1]).convert('RGB');l,t,r,b=map(int,sys.argv[2:]);points=[
  const standalone=await clipboardText();assert.ok(standalone.includes('<path')&&!standalone.includes('data:image/png'),'standalone icon remains real vector');
  await writeFile(join(folder,'selection.svg'),standalone);
 
- // Undo/redo the numeric edit without touching the other icon or layout.
  await click(canvas.right-35,canvas.bottom-35);await key('z',['Control']);await delay(350);assert.deepEqual(await save(),coloured);await key('z',['Control','Shift']);await delay(350);assert.deepEqual(await save(),edited);
  await library('cancel');const closeRegion=await search('close');await seek('X','close-result',closeRegion);await key('Return');await delay(350);await key('Escape');await delay(350);assert.deepEqual(await save(),edited);
  await library('logo');await at(await seek('Brand Logos','brand-route'));await delay(350);const brandRegion=await search('github');await seek('GitHub','brand-github',brandRegion);

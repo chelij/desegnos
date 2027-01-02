@@ -40,12 +40,6 @@ impl ChatgptState {
         Ok(*self.revocations.locked().get(&account).unwrap_or(&0))
     }
 
-    pub fn binding(&self, account: Option<Uuid>) -> NativeResult<Option<(Uuid, u64)>> {
-        account
-            .map(|id| self.epoch(id).map(|epoch| (id, epoch)))
-            .transpose()
-    }
-
     pub fn with_binding<T>(
         &self,
         binding: Option<(Uuid, u64)>,

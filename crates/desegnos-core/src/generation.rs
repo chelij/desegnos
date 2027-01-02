@@ -116,6 +116,7 @@ impl ElementUpdate {
             layout: self.layout,
             visible: self.visible,
             locked: self.locked,
+            aspect_ratio_locked: None,
             name: self.name.map(Some),
             linked_name: None,
             input_type: self.input_type,

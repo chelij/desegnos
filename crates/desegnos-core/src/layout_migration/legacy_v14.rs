@@ -1,4 +1,3 @@
-//! Read-only isolation for the old shared tree. Modern model types do not own overrides.
 use super::collect_ids;
 #[cfg(feature = "legacy-layout-fixtures")]
 use super::{
@@ -26,7 +25,6 @@ struct Override {
     layout: Option<ElementLayout>,
     hidden: bool,
     dismissed: bool,
-    // Saved packing provenance has no bearing on v14 rendering.
     #[serde(rename = "automatic")]
     _automatic: bool,
 }
@@ -120,8 +118,6 @@ fn collect_overrides(node: &mut Value, out: &mut Overrides) -> Result<()> {
     Ok(())
 }
 
-/// Take only legacy rendering data out of the JSON. Reuse strict modern serde
-/// for all shared fields instead of duplicating Project, Page, or Element.
 #[cfg(feature = "legacy-layout-fixtures")]
 pub fn decode_v14_layouts(mut raw: Value) -> Result<Project> {
     ensure(
@@ -272,8 +268,6 @@ fn projected(
                 resolve_styles(styles, &mut node.children);
             }
         }
-        // Instance children are synthesised. A legacy override belongs to its
-        // actual stored node, even if an old synthetic ID happens to match it.
         if let Some(styles) = styles {
             resolve_styles(styles, &mut result.children);
         }
@@ -288,8 +282,6 @@ fn projected(
     result
 }
 
-/// P2 allowed old reference overrides to survive a v14-to-v15 save. Convert
-/// that reference exactly once, before decoding the strict Phase 3 model.
 pub(super) fn freeze_v15_reference(
     kind: &mut Value,
     links: &BTreeMap<Uuid, LinkedDefinition>,
@@ -339,9 +331,6 @@ fn remap_reference_children(
     used: &mut BTreeSet<Uuid>,
 ) {
     for node in nodes {
-        // Legacy children derive only from the top 96 bits of their instance
-        // ID, so a reference can otherwise duplicate a layout child. Reference
-        // requests name the item, not these virtual IDs. Scope them to the item.
         node.id = (0..=u64::MAX)
             .map(|attempt| super::derived_id(project, item, Uuid::nil(), node.id, attempt))
             .find(|id| !reserved.contains(id) && used.insert(*id))

@@ -99,8 +99,6 @@ std::string Json(const Dict& object) {
   return CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
 }
 
-// Capture the original stdout pipe and move any Chromium or C runtime logging
-// off it before starting CEF (or spawning its subprocesses).
 FILE* ProtocolOutput() {
 #ifdef _WIN32
   const int descriptor = _dup(_fileno(stdout));
@@ -123,8 +121,6 @@ FILE* ProtocolOutput() {
 #endif
 }
 
-// No callback performs pipe I/O on CEF's UI thread. If the GPUI process cannot
-// keep up, replace queued paint with one complete frame, never a missing delta.
 class Wire {
  public:
   explicit Wire(FILE* output) : output_(output), writer_([this] { Write(); }) {}
@@ -584,8 +580,6 @@ class Mount {
     return entry != assets_.end() ? entry->second : Asset{};
   }
 
-  // Snapshot data is a private capture artifact, never a generic IPC blob.
-  // Only accept a generated basename in the capture root.
   bool WriteSnapshot(const std::string& name, CefRefPtr<CefBinaryValue> bytes) {
     if (!name.starts_with("snapshot-") || !name.ends_with(".png") ||
         name.size() > 80 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
@@ -780,11 +774,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
         std::getenv("DESEGNOS_CEF_SOFTWARE") ||
         (always_software && std::strcmp(always_software, "1") == 0);
 #if defined(__linux__)
-    // Native Wayland and X11 share the same OSR path. Default ANGLE/GLX tries
-    // to open X even with Ozone headless, so use ANGLE Vulkan for hardware.
     command->AppendSwitchWithValue("ozone-platform", "headless");
-    // Canvas state is private and ephemeral; never open a desktop keyring
-    // prompt.
     command->AppendSwitchWithValue("password-store", "basic");
     if (!software) {
       command->AppendSwitchWithValue("use-gl", "angle");
@@ -821,9 +811,6 @@ class App final : public CefApp, public CefRenderProcessHandler {
   IMPLEMENT_REFCOUNTING(App);
 };
 
-// Keep a tiny strip outside the artwork in the browser surface. A frame can
-// have the new size but still contain the old DOM placement. The strip proves
-// the renderer actually composited the new placement and is never sent to GPUI.
 constexpr int kViewportFenceDip = 8;
 constexpr char kViewportMarker[] = "__desegnos_viewport_marker__";
 
@@ -863,8 +850,6 @@ bool ReadView(const Dict& command, View& view) {
 }
 
 uint32_t ViewportColor(int generation) {
-  // RGB is lossless in Chromium's software BGRA surface; reverse the byte
-  // order when checking the paint. Include a nontrivial marker for early IDs.
   return (static_cast<uint32_t>(generation) ^ 0xa563c9u) & 0xffffffu;
 }
 
@@ -887,11 +872,18 @@ class PdfCallback final : public CefPdfPrintCallback {
   IMPLEMENT_REFCOUNTING(PdfCallback);
 };
 
+std::string StripUrlFragment(const std::string& url) {
+  const auto hash = url.find('#');
+  return hash == std::string::npos ? url : url.substr(0, hash);
+}
+
 std::string FindFrameIdByUrl(const Dict& tree, const std::string& target_url) {
   if (!tree)
     return {};
+  const auto target_base = StripUrlFragment(target_url);
   if (auto frame = tree->GetDictionary("frame")) {
-    if (Get(frame, "url") == target_url)
+    const auto frame_url = Get(frame, "url");
+    if (frame_url == target_url || StripUrlFragment(frame_url) == target_base)
       return Get(frame, "id");
   }
   if (auto children = tree->GetList("childFrames")) {
@@ -929,9 +921,6 @@ class Client final : public CefClient,
     browser_ = browser;
     dev_tools_registration_ =
         browser_->GetHost()->AddDevToolsMessageObserver(this);
-    // A known desktop preference must reach Chromium before author
-    // scripts or their first paint. Defer the first load until the real
-    // media emulation command has completed on the blank document.
     int method = ApplyAppearance();
     if (reduced_motion_ >= 0)
       initial_appearance_method_ = method;
@@ -1025,9 +1014,6 @@ class Client final : public CefClient,
     }
     if (IsPreviewUrl(url))
       return false;
-    // Native Play has one mounted artwork realm. A real navigation
-    // (including an author listener stopping click propagation) belongs
-    // to the native page router, not a replacement of that child frame.
     if (!play_token_.empty() && frame->GetParent() && frame->GetParent()->IsMain()) {
       const auto from = frame->GetURL().ToString();
       const auto current = EditorPath(from);
@@ -1075,7 +1061,6 @@ class Client final : public CefClient,
   void OnLoadStart(CefRefPtr<CefBrowser>,
                    CefRefPtr<CefFrame>,
                    TransitionType) override {
-    // New documents (including the artwork iframe) have their own timeline.
     if (!active_)
       SetAnimationRate(0.0);
   }
@@ -1247,8 +1232,6 @@ class Client final : public CefClient,
     } else if (cmd == "preview_escape") {
       auto frame = browser_->GetMainFrame();
       if (frame && IsPreviewUrl(frame->GetURL().ToString()) && !preview_token_.empty() && !preview_escape_method_) {
-        // Only a fixed, side-effect-limited DOM probe on the authorized
-        // preview site. No arbitrary JS/IPC access is granted to page content.
         auto params = CefDictionaryValue::Create();
         params->SetString("expression", R"JS((()=>{
           const visit=d=>{
@@ -1286,9 +1269,6 @@ class Client final : public CefClient,
       const auto ink = "rgb(" + std::to_string(color >> 16) + "," +
           std::to_string((color >> 8) & 255) + "," +
           std::to_string(color & 255) + ")";
-      // Both DOM mutations run in one task in the trusted top frame. Whatever
-      // order Chromium applies the resize and this task, only matching paints
-      // leave the worker.
       frame->ExecuteJavaScript(
           "window.placeCanvas(..." + CefWriteJSON(args, JSON_WRITER_DEFAULT).ToString() +
           ");(()=>{let e=document.getElementById('" + kViewportMarker +
@@ -1352,8 +1332,6 @@ class Client final : public CefClient,
       snapshot_.active = true;
       snapshot_.id = Get(command, "id");
       snapshot_.name = Get(command, "name");
-      // Keep transparent pixels. This is a compositor-only setting;
-      // authored CSS and HTML are not modified.
       auto color = CefDictionaryValue::Create();
       color->SetInt("r", 0); color->SetInt("g", 0); color->SetInt("b", 0);
       color->SetDouble("a", 0.0);
@@ -1376,7 +1354,6 @@ class Client final : public CefClient,
         if (initial_appearance_method_) {
           if (method)
             initial_appearance_method_ = method;
-          // Otherwise let the outstanding initial command complete.
         }
       }
     } else if (cmd == "activation") {
@@ -1454,8 +1431,6 @@ class Client final : public CefClient,
   }
 
   void ApplyActivation() {
-    // Keep the last GPUI texture while Chromium stops painting and running
-    // requestAnimationFrame. Pause the document timelines as well.
     auto host = browser_->GetHost();
     if (!active_) {
       resume_method_ = 0;
@@ -1466,8 +1441,6 @@ class Client final : public CefClient,
 
     host->WasHidden(false);
     host->Invalidate(PET_VIEW);
-    // Invalidate can paint cached content before the renderer's clock ticks.
-    // Resume on a real animation frame so hidden time isn't added to playback.
     auto params = CefDictionaryValue::Create();
     params->SetString("expression",
                       "new Promise(resolve => requestAnimationFrame(() => resolve()))");
@@ -1631,8 +1604,6 @@ class Client final : public CefClient,
       if (!snapshot_.message_id) FinishSnapshot(false, "Could not request current compositor surface");
       return;
     }
-    // DevTools returns base64, which can be much larger than the generic
-    // JSON wire payload. Bound it and write decoded PNG in the private root.
     if (!result || size > kMaxPaintBytes / 3 * 4 + 4096) {
       FinishSnapshot(false, "CEF snapshot exceeded the capture size limit");
       return;
@@ -1656,7 +1627,7 @@ class Client final : public CefClient,
   int view_generation_ = 0;
   int fence_generation_ = 0;
   bool dark_;
-  int reduced_motion_; // -1 = platform default
+  int reduced_motion_;
   int initial_appearance_method_ = 0;
   Dict pending_initial_load_;
   bool active_;
@@ -1704,7 +1675,6 @@ Dict ReadCommand(bool& eof) {
 }
 
 #ifdef __linux__
-// Keep the browser's ordinary stack protection even with CEF's release LTO.
 [[gnu::noinline]]
 #endif
 int RunBrowser(const CefMainArgs& args, CefRefPtr<App> app, void* sandbox) {
@@ -1824,8 +1794,6 @@ int RunBrowser(const CefMainArgs& args, CefRefPtr<App> app, void* sandbox) {
   return 0;
 }
 
-// Chromium changes the stack canary in forked Linux zygote children. Only
-// these entry frames can outlive that change (CEF annotates its own frames).
 #ifdef __linux__
 NO_STACK_PROTECTOR
 #endif
@@ -1836,7 +1804,7 @@ NO_STACK_PROTECTOR
     return subprocess;
   return RunBrowser(args, std::move(app), sandbox);
 }
-}  // namespace
+}
 
 #ifdef _WIN32
 CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance,

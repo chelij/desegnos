@@ -3,7 +3,7 @@ use crate::{
     model::GridSettings, model::Project, model::ProjectStyles, model::SCHEMA_VERSION,
     model::Viewport, model::size_label,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 impl Project {
@@ -33,8 +33,6 @@ impl Project {
         Self::untitled(name, appearance, CanvasTemplate::Blank)
     }
 
-    /// Production starters are new documents, not v14/v15 artwork to migrate.
-    /// Empty artboards get their HTML and CSS directly from the boundary generator.
     pub fn untitled_document(
         name: String, appearance: Appearance, template: CanvasTemplate,
     ) -> Result<Self> {
@@ -82,6 +80,7 @@ impl Project {
             brief: Brief::default(),
             imported_identity: None,
             pictures: BTreeMap::new(),
+            staged_picture_ids: BTreeSet::new(),
             reference: vec![],
             pointers: vec![],
             styles: ProjectStyles::default(),

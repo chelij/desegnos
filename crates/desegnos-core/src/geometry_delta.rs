@@ -96,6 +96,7 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         layout,
         visible,
         locked,
+        aspect_ratio_locked,
         name,
         linked_name,
         input_type,
@@ -116,6 +117,7 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         && layout.is_none()
         && visible.is_none()
         && locked.is_none()
+        && aspect_ratio_locked.is_none()
         && name.is_none()
         && linked_name.is_none()
         && input_type.is_none()
@@ -322,6 +324,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
         brief,
         imported_identity,
         pictures,
+        staged_picture_ids,
         reference,
         pointers,
         linked,
@@ -352,6 +355,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
             .iter()
             .zip(&b.pictures)
             .all(|((a_id, a), (b_id, b))| a_id == b_id && (a.ptr_eq(b) || a == b))
+        && staged_picture_ids == &b.staged_picture_ids
         && reference == &b.reference
         && pointers == &b.pointers
         && linked == &b.linked
@@ -401,8 +405,6 @@ mod tests {
                 height: 100.0,
             },
         );
-        // Perspective matrix valid at 100x100 (1 - 0.01*100/2 = 0.5 >= 0.15),
-        // but invalid at width = 300 (1 - 0.01*300/2 = -0.5 < 0.15).
         let matrix = ArtworkTransform::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]);
         assert!(matrix.fits(100.0, 100.0));
         assert!(!matrix.fits(300.0, 100.0));

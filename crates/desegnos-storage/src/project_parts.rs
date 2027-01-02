@@ -122,6 +122,8 @@ struct ProjectSettings<'a> {
     decisions: &'a [Decision],
     exceptions: &'a [DesignException],
     applied_job_ids: &'a [Uuid],
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    staged_picture_ids: &'a BTreeSet<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_export: Option<&'a ExportRecord>,
 }
@@ -192,8 +194,6 @@ pub(crate) fn add_code_parts(project: &Project, parts: &mut BTreeMap<String, Par
     }
 }
 
-/// Keep source ownership and non-rendered memberships together, rather than
-/// writing independently optional metadata parts for each layout.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct IndexedLayoutDocuments {
@@ -239,6 +239,7 @@ fn split_header(
         brief,
         imported_identity,
         pictures,
+        staged_picture_ids,
         reference,
         pointers,
         linked,
@@ -258,8 +259,6 @@ fn split_header(
     parts.insert(IDENTITY.to_owned(), canonical_part(imported_identity)?);
     parts.insert(DOSSIER.to_owned(), canonical_part(latest_generation)?);
 
-    // Optional editor metadata: old readers can still open the artwork, and
-    // projects with no guides keep their existing canonical settings bytes.
     if !ruler_guides.is_empty() {
         parts.insert(RULER_GUIDES.to_owned(), canonical_part(ruler_guides)?);
     }
@@ -268,8 +267,6 @@ fn split_header(
         parts.insert(DOCUMENT_LAYER_NOTES.to_owned(), canonical_part(document_layer_notes)?);
     }
 
-    // Keep this index independent of the code paths and of the boundary cache:
-    // losing all three paths for one layout must not turn it into a native layout.
     let documents: BTreeSet<_> = project.pages.iter().flat_map(|page| &page.sizes)
         .filter(|size| size.code().is_some()).map(|size| size.id).collect();
     if !documents.is_empty() {
@@ -314,6 +311,7 @@ fn split_header(
         decisions,
         exceptions,
         applied_job_ids,
+        staged_picture_ids,
         last_export: last_export.as_ref(),
     };
     parts.insert(SETTINGS.to_owned(), canonical_part(&settings)?);
@@ -471,8 +469,6 @@ pub(crate) fn join_project_with_schema(
                         .map_err(json)?;
                 if let Some(code) = take_code(page_id)? {
                     if let Some(existing) = fields.get("code") {
-                        // The previous typed Page decode checked inline shape before
-                        // reattaching external text. Do not mask malformed inline JSON.
                         let _: Option<PageCode> =
                             serde_json::from_value(existing.clone()).map_err(json)?;
                     }
@@ -487,9 +483,6 @@ pub(crate) fn join_project_with_schema(
         )?;
         root.insert("pages".into(), Value::Array(raw_pages));
         if !pictures.is_empty() {
-            // Very old data put pictures in settings; real blob parts override
-            // that map exactly as before. Only v14 pays this temporary copy, and
-            // the output can still reuse the original Arc allocations.
             root.insert(
                 "pictures".into(),
                 serde_json::to_value(&pictures).map_err(json)?,
@@ -503,13 +496,12 @@ pub(crate) fn join_project_with_schema(
             for size in &mut page.sizes {
                 if let Some(code) = take_code(size.id)? {
                     let code = desegnos_core::SharedPageCode::new(code);
-                    let code = match layout_labels.remove(&size.id) {
-                        Some(labels) => code.with_private_layer_metadata(labels)?,
-                        None => code,
-                    };
-                    let code = match layout_groups.remove(&size.id) {
-                        Some(groups) => code.with_logical_groups(groups)?,
-                        None => code,
+                    let labels = layout_labels.remove(&size.id).unwrap_or_default();
+                    let groups = layout_groups.remove(&size.id).unwrap_or_default();
+                    let code = if !labels.is_empty() || !groups.is_empty() {
+                        code.with_editor_metadata(groups, labels)?
+                    } else {
+                        code
                     };
                     size.try_replace_file_code(Some(match layout_dormant.remove(&size.id) {
                         Some(layers) => code.with_dormant_layers(layers)?,
@@ -777,13 +769,11 @@ mod tests {
         project.pages[0].sizes[0].legacy_elements_mut().push(img);
         project.pictures.insert(id, empty_png.clone());
 
-        // Save (split_project) must reject an empty image/png blob.
         assert!(
             split_project(&project).is_err(),
             "split_project must reject invalid empty image/png picture"
         );
 
-        // Build a valid parts map, then swap in the invalid empty image/png blob.
         let mut valid_project = sample_project();
         let valid_gif = PictureData::from_bytes(
             "image/gif",
@@ -795,13 +785,11 @@ mod tests {
         let mut parts = split_project(&valid_project).unwrap();
         parts.insert(picture_part(id), PartData::Picture(empty_png));
 
-        // Load (join_project) must reject the invalid empty image/png blob.
         assert!(
             join_project(&parts).is_err(),
             "join_project must reject invalid empty image/png picture"
         );
 
-        // When a required part is also missing, the missing-part error must take precedence.
         parts.remove(REFERENCE);
         let err = join_project(&parts).unwrap_err().to_string();
         assert!(

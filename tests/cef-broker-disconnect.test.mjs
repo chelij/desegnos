@@ -1,4 +1,3 @@
-// Regression: never turn the documented CEF broker EOF status into a blanket exception.
 import assert from 'node:assert/strict';
 import {expectedGpuBrokerDisconnect} from './native/gpui-cef-lifecycle.mjs';
 const stage='Selecting reopened page', closing=new Set([stage,'Return Home']);

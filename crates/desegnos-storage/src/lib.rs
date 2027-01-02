@@ -23,7 +23,7 @@ pub use project_folder::{create_project_folder, project_in_folder, sanitize_proj
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 pub use website_export::{
     WrittenWebsiteExport, read_export_folder, write_export_into, write_export_named,
@@ -34,8 +34,81 @@ pub use website_snapshot::{
 
 pub const PROJECT_FILE_EXTENSIONS: [&str; 1] = ["desegnos"];
 
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        let cleaned = format!(r"\\{unc}");
+        if cleaned.len() < 248 {
+            return PathBuf::from(cleaned);
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.len() < 248
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+pub fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+pub fn humanize_io_error(error: &std::io::Error) -> String {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(32) {
+        return "This file is currently in use by another program. Close it and try again.".into();
+    }
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "The file or folder could not be found.".into(),
+        std::io::ErrorKind::PermissionDenied => {
+            "Permission was denied while accessing this file. Check folder permissions or close other apps using it."
+                .into()
+        }
+        std::io::ErrorKind::AlreadyExists => "A file or folder with that name already exists.".into(),
+        std::io::ErrorKind::InvalidInput => "The file path or name is not valid.".into(),
+        std::io::ErrorKind::WriteZero | std::io::ErrorKind::UnexpectedEof => {
+            "Could not finish reading or writing the file.".into()
+        }
+        _ => "A filesystem error occurred while accessing this file.".into(),
+    }
+}
+
 pub(crate) fn io(error: impl std::fmt::Display) -> Error {
-    Error(error.to_string())
+    let raw = error.to_string();
+    if raw.contains("(os error 32)") {
+        return Error(
+            "This file is currently in use by another program. Close it and try again.".into(),
+        );
+    }
+    if raw.contains("(os error 2)") || raw.contains("No such file or directory") {
+        return Error("The file or folder could not be found.".into());
+    }
+    if raw.contains("(os error 5)") || raw.contains("Permission denied") || raw.contains("Access is denied") {
+        return Error(
+            "Permission was denied while accessing this file. Check folder permissions or close other apps using it."
+                .into(),
+        );
+    }
+    if raw.contains("readonly database") {
+        return Error("This project file is read-only and cannot be modified.".into());
+    }
+    if raw.contains("database is locked") || raw.contains("database table is locked") {
+        return Error("This project file is busy in another process. Try again in a moment.".into());
+    }
+    if raw.contains("database disk image is malformed") || raw.contains("file is not a database") {
+        return Error("This file is not a valid Desegnos project or is damaged.".into());
+    }
+    if raw.contains("(os error ") {
+        return Error("A filesystem error occurred while accessing this file.".into());
+    }
+    Error(raw)
 }
 
 pub(crate) fn ensure(condition: bool, message: impl Into<String>) -> Result<()> {
@@ -88,7 +161,7 @@ fn atomic_write_unsynced(
         if backup && path.exists() {
             backup_file(path)?;
         }
-        fs::rename(&temporary, path).map_err(io)
+        rename_with_retry(&temporary, path).map_err(|e| Error(humanize_io_error(&e)))
     })();
     match operation {
         Err(error) => {
@@ -102,6 +175,34 @@ fn atomic_write_unsynced(
             Err(error)
         }
         result => result,
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let transient = {
+                    #[cfg(windows)]
+                    {
+                        error.raw_os_error() == Some(32)
+                            || error.kind() == std::io::ErrorKind::PermissionDenied
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                };
+                if transient && attempt < 5 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (1u64 << (attempt - 1))));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
     }
 }
 

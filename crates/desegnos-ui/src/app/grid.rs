@@ -947,11 +947,14 @@ impl AppView {
                             .child(crate::ui::field_input(&input, cx)),
                     )
                     .child(
-                        crate::ui::close_button(&format!("guide-remove-{id}"), cx)
-                            .tooltip(crate::ui::tip("Remove guide"))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.remove_ruler_guide(id, cx);
-                            })),
+                        crate::ui::close_button_with_tip(
+                            format!("guide-remove-{id}"),
+                            "Remove guide",
+                            cx,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.remove_ruler_guide(id, cx);
+                        })),
                     );
                 list = list.child(row);
             }
@@ -1407,9 +1410,6 @@ fn physical_image_bounds(
     h_phys: i32,
     scale: f32,
 ) -> Bounds<Pixels> {
-    // GPUI paint_image scales bounds by scale_factor and applies origin.floor() / size.ceil().
-    // Bias origin by +0.25 dev px and size by -0.25 dev px so floor/ceil always recover
-    // the exact integer physical rectangle (x_phys, y_phys, w_phys, h_phys) at fractional DPR.
     Bounds::new(
         point(
             px((x_phys as f32 + 0.25) / scale),
@@ -1801,7 +1801,6 @@ mod tests {
         for row in rows {
             let (clip_top, clip_bottom) = row.clip_y_phys.unwrap_or((0, height_phys));
             for (chunk_x, chunk_w, buf) in &chunks {
-                // Simulate GPUI window.rs:3179-3181 origin.floor() / size.ceil() after scaling.
                 let bounds = physical_image_bounds(
                     origin_x_phys + *chunk_x,
                     row.top_phys,
@@ -1836,8 +1835,6 @@ mod tests {
 
     #[test]
     fn composed_tiles_match_legacy_across_seams_at_fractional_dpr_and_overlapping_crosses() {
-        // Repro 1 (DES-81 P2): 125% DPR, step 4.013, phase 0.4 — global dot 93 must land at x=462,
-        // matching legacy raster across forced horizontal chunk seams and vertical row seams.
         let scale = 1.25_f32;
         let factor = f64::from(scale);
         let step = 4.013_f64;
@@ -1848,7 +1845,6 @@ mod tests {
         let origin_y_phys = ((phase - step) * factor).round() as i32;
         let colour = [57, 88, 121, 180];
 
-        // Force multiple horizontal chunks (small byte cap) so dot 93 crosses chunk seams.
         let tiled_dots = compose_tiled_viewport(
             width_phys,
             height_phys,
@@ -1873,15 +1869,11 @@ mod tests {
             GridKind::Dots,
         );
         assert_eq!(tiled_dots, legacy_dots);
-        // Verify global dot 93 center lands at x=462 (not drifted to 461).
         let dot93_x = origin_x_phys + (93.0 * step * factor).round() as i32;
         assert_eq!(dot93_x, 462);
         let row1_y = origin_y_phys + (1.0 * step * factor).round() as i32;
         assert_eq!(tiled_dots.get_pixel(462, row1_y as u32).0[3], 180);
 
-        // Repro 2 (DES-81 P2): 1x DPR, 4 px pitch, semi-transparent crosses (alpha 96) —
-        // adjacent cross arms overlap by 3 px horizontally and vertically, but composed tiles
-        // must never double-blend seam pixels (alpha stays 96, never 156).
         let cross_colour = [100, 110, 120, 96];
         let tiled_crosses = compose_tiled_viewport(
             256,
@@ -1966,7 +1958,6 @@ mod tests {
             let horiz_ys = grid_line_positions(origin_y_phys, 0, height_phys, step_y * factor);
             assert!(vert_xs.len() >= 4 && horiz_ys.len() >= 4);
 
-            // Legacy single-write mask composed once over the background.
             let mut legacy = image::RgbaImage::from_pixel(
                 width_phys as u32,
                 height_phys as u32,
@@ -1980,7 +1971,6 @@ mod tests {
                 }
             }
 
-            // 1. Direct disjoint quads path.
             let mut direct = image::RgbaImage::from_pixel(
                 width_phys as u32,
                 height_phys as u32,
@@ -1998,7 +1988,6 @@ mod tests {
             }
             assert_eq!(direct, legacy);
 
-            // 2. Dense tiled lines path (horizontal quads + clipped vertical-lines strip chunks).
             let mut tiled = image::RgbaImage::from_pixel(
                 width_phys as u32,
                 height_phys as u32,
@@ -2063,7 +2052,6 @@ mod tests {
             }
             assert_eq!(tiled, legacy);
 
-            // Spot-check arm pixels and intersection pixels explicitly.
             for &vx in &vert_xs {
                 for &hy in &horiz_ys {
                     assert_eq!(direct.get_pixel(vx as u32, hy as u32).0, expected_single);

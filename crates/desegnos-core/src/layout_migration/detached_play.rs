@@ -1,5 +1,3 @@
-//! Transient document paint for migrated native Play swaps across artboards.
-//! This reader does not construct Elements or modify either source document.
 use crate::SharedPageCode;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -23,8 +21,6 @@ struct DetachedPlayChild {
     svg: Option<DetachedPlaySvg>,
 }
 
-// Carry the original simple native SVG shape, not a reconstructed vector.
-// No IDs, definitions, event attributes, external references or animations.
 #[derive(serde::Serialize)]
 struct DetachedPlaySvg {
     attributes: Vec<(String,String)>,
@@ -38,8 +34,6 @@ fn recipient_value(value: &str, donor_width: u32) -> String {
         .replace(&format!("calc(100cqw / {donor_width})"), "var(--desegnos-unit)")
 }
 
-/// Detached text can use the same installed generic font families. A
-/// bundled/site face would need its original font asset and loading contract.
 pub(super) fn portable_play_font(value: &str) -> bool {
     value.split(',').all(|family| matches!(
         family.trim().to_ascii_lowercase().as_str(),
@@ -48,9 +42,6 @@ pub(super) fn portable_play_font(value: &str) -> bool {
     ))
 }
 
-/// A checked, paint-only tree. Native local asset references and static
-/// SVG primitives may cross artboards; interaction, IDs, arbitrary markup,
-/// external resources and author script never do.
 pub fn detached_native_play(
     code: &SharedPageCode, root: Uuid, width: u32, project: Option<&crate::Project>,
 ) -> Option<DetachedNativePlay> {
@@ -102,7 +93,6 @@ pub fn detached_native_play(
         for attr in leaf.attrs() {
             let key=attr.name.local.to_string();
             let value=attr.value.to_string();
-            // Native editing receipts don't participate in transient paint.
             if matches!(key.as_str(),"data-d-pen-end-handles"|"data-d-pen-corners"|"data-d-pen-closed-fill"){
                 continue;
             }
@@ -117,8 +107,6 @@ pub fn detached_native_play(
 
     fn local_image(node:dom_query::NodeRef<'_>,project:Option<&crate::Project>)->Option<String>{
         let src=node.attr("src")?;
-        // The native exporter uses reserved project picture paths. Validate
-        // the actual asset again after Code edits; never fetch remote URLs.
         let basename=src.strip_prefix("assets/")?;
         let (stem,ext)=basename.split_once('.')?;
         if stem.len()!=32 {return None;}
@@ -198,8 +186,6 @@ pub fn detached_native_play(
     let (leading,children) = children(*node, &declarations, width, 0, &mut 64, project)?;
     let properties = declarations.get(&root)?;
     if !scoped_values(properties) { return None; }
-    // Rebind the donor's responsive unit to the receiving artboard. Reset
-    // broader paint families first; individual sides then win independently.
     let paint = [
         ("background",Some("transparent")),("background-color",None),("background-image",None),
         ("background-size",None),("background-position",None),("background-repeat",None),
@@ -218,8 +204,6 @@ pub fn detached_native_play(
     Some(DetachedNativePlay { paint, leading, children })
 }
 
-/// Distinguish an ordinary Swap from a migrated remote Swap whose attached
-/// source can no longer be transferred. Never replace it with partial paint.
 pub fn detached_native_play_swap(
     project: &crate::Project, target: Uuid, donor: Uuid,
 ) -> crate::Result<Option<DetachedNativePlay>> {

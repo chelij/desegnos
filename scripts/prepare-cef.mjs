@@ -10,7 +10,6 @@ import { verifyMacCefRuntime } from './verify-cef-macos.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const cefVersion = '156.0.34+g69a489b+chromium-156.0.8078.129';
-// Official CEF minimal archives: https://cef-builds.spotifycdn.com/index.json
 const checksums = {
   linux64: '2ea87b60d94d0612bbbdcc6705f90008d92ec984',
   linuxarm64: '274275f5d80b9bda445efafc82b45371509f47f3',
@@ -42,8 +41,6 @@ export function cefBundleConfig(runtime, target) {
     } }
     : {
       resources,
-      // libcef is a bundled shared library, so the launcher's link scan
-      // does not see these runtime dependencies.
       linux: {
         deb: { depends: ['libasound2 | libasound2t64', 'libcups2 | libcups2t64', 'libgbm1',
           'libnspr4', 'libnss3', 'libudev1', 'libxcomposite1', 'libxdamage1', 'libxrandr2', 'libxkbcommon0'] },
@@ -156,8 +153,22 @@ const entry = process.argv[1] && resolve(process.argv[1]);
 if (entry && (process.platform === 'win32' ? entry.toLowerCase() === fileURLToPath(import.meta.url).toLowerCase() : entry === fileURLToPath(import.meta.url))) {
   try {
     const arguments_ = process.argv.slice(2);
-    if (arguments_.some(argument => argument !== '--fetch')) throw new Error('Usage: npm run prepare:cef -- [--fetch]');
-    console.log(`CEF SDK: ${await prepareCef({ required: true, fetchSdk: arguments_.includes('--fetch') })}`);
+    let fetchSdk = false;
+    let destination;
+    for (let i = 0; i < arguments_.length; i++) {
+      const argument = arguments_[i];
+      if (argument === '--fetch') {
+        fetchSdk = true;
+      } else if (argument === '--dest') {
+        const value = arguments_[++i];
+        if (!value || value.startsWith('--')) throw new Error('Usage: npm run prepare:cef -- [--fetch] [--dest <dir>]');
+        destination = resolve(value);
+      } else {
+        throw new Error('Usage: npm run prepare:cef -- [--fetch] [--dest <dir>]');
+      }
+    }
+    const output = await prepareCef({ required: true, fetchSdk, destination });
+    console.log(`${destination ? 'CEF worker' : 'CEF SDK'}: ${output}`);
   } catch (error) {
     console.error(`Desegnos CEF: ${error.message}`);
     process.exitCode = error.exitCode ?? 1;

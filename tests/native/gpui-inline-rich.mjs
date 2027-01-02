@@ -1,4 +1,3 @@
-// Actual substring formatting, toolbar focus, project history, and source isolation.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
@@ -93,8 +92,6 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
     await key('Home',['Control']);await input({action:'key',key:'Right',modifiers:['Shift'],count:5});
     await locate('Italic');
     await key('i',['Control']);
-    // The click must commit the old same-ID layout before switching; an
-    // immediate Save must queue after that edit, not read the old revision.
     await input({action:'click',point});const state=await read();
     assert.equal(state[htmlKey],pinned[htmlKey],'Desktop source unchanged by Phone edit');
     assert.ok(state[phoneKey].includes(i%2===0?'<em>Phone</em> sample text':'Phone sample text'),`Rapid layout toggle ${i+1}: ${state[phoneKey]}`);

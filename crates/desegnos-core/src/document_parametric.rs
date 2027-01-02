@@ -1,5 +1,3 @@
-//! Parametric intent is validated against the actual SVG path. The path is
-//! the artwork; metadata is discarded when authored geometry no longer agrees.
 use super::*;
 use serde::{Deserialize,Serialize};
 const PARAMETRIC:&str="data-d-parametric-shape";
@@ -26,8 +24,6 @@ impl ParametricShape{
         crate::validation::ensure(self.size.iter().all(|v|v.is_finite()&&*v>0.),"Choose measurable shape bounds.")?;
         crate::elements::CornerRadii::uniform(self.corner_radius).validate()
     }
-    /// The unrounded contour is inscribed in the SVG viewport. A square
-    /// viewport is a regular polygon/star, even with an odd number of sides.
     pub fn path(self)->Result<VectorPath>{
         self.validate()?;
         let n=if self.kind==ParametricKind::Star{self.count*2}else{self.count};
@@ -38,9 +34,6 @@ impl ParametricShape{
         }).collect();
         let path=VectorPath{nodes,closed:true};
         let mut rounded=path.rounded(self.size[0],self.size[1],crate::elements::CornerRadii::uniform(self.corner_radius));
-        // At the maximum non-overlapping radius neighbouring tangent points
-        // coincide. Merge them, retaining both tangent controls and the exact
-        // painted curves, so Edit Points never shows stacked duplicate anchors.
         let near=|a:&PathNode,b:&PathNode|(a.x-b.x).hypot(a.y-b.y)<1e-10;
         let mut clean:Vec<PathNode>=Vec::with_capacity(rounded.nodes.len());
         for node in rounded.nodes{
@@ -89,7 +82,6 @@ pub fn update_document_parametric_shape(code:&PageCode,id:Uuid,intent:Parametric
     let svg=pen_svg(owner).ok_or_else(invalid)?;let node=pen_path(svg).ok_or_else(invalid)?;let units=Units::from_viewbox(svg)?;
     let d=svg_d(&intent.path()?,units);let metadata=serde_json::to_string(&intent).map_err(|_|invalid())?;
     let mut draft=code.clone();draft.html=patch_svg_attrs(&code.html,layer_range(&code.html,id)?,&doc,node,None,&[("d",Some(&d)),(PARAMETRIC,Some(&metadata))])?;
-    // Outside stroke masks depend on the measured viewport.
     refresh_vector_markers(&draft,id,Rect{x:0.,y:0.,width:intent.size[0],height:intent.size[1]})
 }
 pub fn convert_document_parametric_shape(code:&PageCode,id:Uuid)->Result<PageCode>{

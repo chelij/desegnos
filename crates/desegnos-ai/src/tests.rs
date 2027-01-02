@@ -4263,7 +4263,7 @@ async fn local_discovery_authentication_failure_asks_for_a_key() {
 
 fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
     use desegnos_core::{
-        Appearance, BoundaryKind, Command, Element, ElementKind, PageSize, Pointer, PointerKind,
+        Appearance, BoundaryKind, Command, Element, ElementKind, Pointer, PointerKind,
         PointerSource, PointerTarget, Project, Rect, Viewport, empty_element,
     };
     let project = Project::new(
@@ -4406,8 +4406,6 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
 
 #[test]
 fn large_export_behaviour_request_fits_a_million_token_context_window() {
-    // Layout-local packets repeat less responsive metadata. Use enough real
-    // layers to keep exercising the output clamp against the same window.
     let (project, page_ids) = large_export_page(936);
     let plan = desegnos_core::plan_export(&project, &page_ids, Uuid::new_v4()).unwrap();
     assert_eq!(plan.pointers.len(), 9, "every section keeps its behaviour");

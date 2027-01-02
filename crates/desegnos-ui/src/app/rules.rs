@@ -254,19 +254,18 @@ impl AppView {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| decision.as_ref().is_some_and(|d| d.protected));
         if !exception {
-            content = content.child(self.button(
-                "rule-input-protected",
-                if protected {
-                    "✓ Protected"
-                } else {
-                    "Protect this rule"
-                },
-                move |s, _, cx| {
+            content = content.child(
+                crate::ui::check_row(
+                    "rule-input-protected",
+                    "Protect this rule",
+                    protected,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
                     s.cache.insert("rule-protected".into(), json!(!protected));
                     cx.notify();
-                },
-                cx,
-            ));
+                })),
+            );
         }
         content.child(self.button(
             "rule-save",

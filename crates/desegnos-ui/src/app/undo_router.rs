@@ -1,8 +1,6 @@
 use super::*;
 use super::input_router::{FocusScope, resolve_focus_scope};
 
-/// The editor never stores a draft gesture in project history. Each draft
-/// keeps just the data its tool edits and swaps snapshots on Undo/Redo.
 #[derive(Debug, Clone)]
 pub(super) struct DraftHistory<T> {
     past: Vec<T>,
@@ -19,8 +17,6 @@ impl<T: PartialEq> DraftHistory<T> {
         self.past.push(before);
         self.future.clear();
         if self.past.len() > 512 {
-            // Retain the original empty draft even if older intermediate
-            // drag snapshots are pruned.
             self.past.remove(1);
         }
     }
@@ -47,7 +43,6 @@ impl AppView {
     pub(super) fn restore_history_trigger_focus(&mut self, window: &mut Window) {
         self.history_trigger_local = false;
         if let Some(focus) = self.history_trigger_focus.take() {
-            // The menu/palette is a command surface, never the history owner.
             window.focus(&focus);
         }
     }
@@ -149,8 +144,6 @@ impl AppView {
         ids.retain(|id| document_index.as_ref().is_some_and(|index| index.get(*id).is_some())
             || size.document_source().is_some_and(|code| code.has_dormant_hook(*id))
             || history_element(size.elements().as_slice(), *id).is_some());
-        // Do not turn an explicit surviving multi-selection into its logical
-        // ancestor when all of those selected roots were affected.
         let selected_roots: BTreeSet<_> = self.selected.into_iter().chain(self.additional.iter().copied())
             .filter_map(|(p,id,s)| ((p,s)==layout).then_some(id)).collect();
         let explicit_multi = selected_roots.len()>1 && selected_roots.is_subset(&ids);
@@ -189,9 +182,6 @@ impl AppView {
         }
     }
 
-    /// Keyboard, palette, menu and toolbar share the same ownership order.
-    /// For keyboard input the normal key dispatch owns local history; other
-    /// entry points dispatch the exact same input actions to that owner.
     pub(super) fn route_history(&mut self, redo: bool, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.play.is_some(){
             if keyboard&&self.focus.is_focused(window){return false;}
@@ -215,8 +205,9 @@ impl AppView {
                 if preview {
                     if let Some(key) = keystroke() {
                         if let Some(preview) = &self.preview_cef {
-                            preview.send_key(&key, false);
-                            preview.send_key(&key, true);
+                            let capslock = window.capslock().on;
+                            preview.send_key(&key, false, capslock);
+                            preview.send_key(&key, true, capslock);
                         }
                     }
                 } else if self.cef_inline_editing() {
@@ -238,7 +229,6 @@ impl AppView {
         }
         if self.home || self.workspace["project"].is_null() { return false; }
         if !self.step_canvas_draft(redo, cx) {
-            // No project step may be fired under an active draft.
             if redo {
                 if self.can_redo_action() { self.invoke("redo_project", json!({}), cx); }
             } else if self.can_undo_action() {
@@ -263,9 +253,6 @@ fn collapse_history_logical_groups(
     width: f64,
     selected: Option<Uuid>,
 ) {
-    // History reports changed physical placements. A boxless nested group
-    // has no placement of its own; requiring its ID would turn Undo into
-    // a loose multi-selection and break the next group resize.
     let groups: BTreeMap<_, _> = code.logical_groups().keys().filter_map(|&group| {
         let roots = index.logical_paint_roots(group);
         let painted: Vec<_> = roots.iter().copied().filter(|&id|
@@ -294,11 +281,6 @@ fn collapse_history_logical_groups(
     }
 }
 
-/// A restored subtree is one selection target, not every physical DOM node.
-/// Structural siblings and enclosing containers may change their index entries
-/// as a consequence of restoring/removing children, without being edited by
-/// the history action. Use the editor ancestry so boxless logical groups and
-/// physical Fit/mask groups reconcile through the same rule.
 fn history_restored_roots(
     ids: &mut BTreeSet<Uuid>,
     previous: Option<&desegnos_core::LayerIndex>,
@@ -311,9 +293,6 @@ fn history_restored_roots(
         |parent| current.editor_parent(*parent));
     let roots: BTreeSet<_> = restored.iter().copied()
         .filter(|&id| !ancestors(id).any(|parent| restored.contains(&parent))).collect();
-    // Existing ancestors of a restored target can have structural metadata or
-    // derived CSS changes; select the target itself. Existing descendants of
-    // a newly restored group (e.g. redo Group) likewise belong to that root.
     let enclosing: BTreeSet<_> = roots.iter().flat_map(|&root| ancestors(root)).collect();
     ids.retain(|id| roots.contains(id) || (!enclosing.contains(id)
         && !ancestors(*id).any(|parent| roots.contains(&parent))));
@@ -356,8 +335,6 @@ fn changed_history_layers(previous: Option<&desegnos_core::PageSize>, current: &
                     let old = old_index.as_ref().and_then(|index| index.get(id));
                     if old == Some(entry) { continue; }
                     if structural_presence_changed && let Some(old) = old {
-                        // Removing or restoring a child changes the parent's
-                        // children list, not its own paint/style/identity.
                         let mut own = entry.clone();
                         own.children.clone_from(&old.children);
                         if &own == old { continue; }
@@ -417,8 +394,6 @@ mod tests {
         assert_eq!(changed_history_layers(Some(&missing_multi),&rhs),(BTreeSet::from([group,peer]),true),"disjoint restored roots");
         let leaf=size(full.clone(),css.replace("width:10px","width:20px"));
         assert_eq!(changed_history_layers(Some(&leaf),&rhs),(BTreeSet::from([b]),false),"ordinary leaf edit keeps leaf selection");
-        // An independent surviving edit in the same history step remains a
-        // selection target, and a new logical parent owns its restored members.
         let independent=size(missing_group.replace("Peer</p>","Old</p>"),String::new());
         assert_eq!(changed_history_layers(Some(&independent),&rhs),(BTreeSet::from([group,other]),true));
         let mut logical=size(format!("<div data-d='{group}' data-d-kind='group'></div><i data-d='{a}'></i><i data-d='{b}'></i>"),String::new());
